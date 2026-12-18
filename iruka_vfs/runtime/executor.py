@@ -31,6 +31,7 @@ Supported commands:
 - mv <source> <target>
 - rm <file>
 - head [-n <count>] [file...]
+- tail [-n <count>] [file...]
 - sed -n 'START,ENDp' <file>   (inclusive line range read; no other sed forms)
 - sort [file...]
 - basename <path>
@@ -348,6 +349,8 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
         return service._exec_rm(db, session, args)
     if name == "head":
         return service._exec_head(db, session, args, input_text=input_text)
+    if name == "tail":
+        return service._exec_tail(db, session, args, input_text=input_text)
     if name == "sort":
         return service._exec_sort(db, session, args, input_text=input_text)
     if name == "sed":
@@ -393,6 +396,7 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
                     "mv",
                     "rm",
                     "head",
+                    "tail",
                     "sort",
                     "sed",
                     "basename",

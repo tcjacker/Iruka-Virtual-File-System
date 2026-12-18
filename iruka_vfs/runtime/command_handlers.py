@@ -7,6 +7,7 @@ from iruka_vfs.runtime.fs_commands import (
     exec_cp,
     exec_dirname,
     exec_head,
+    exec_tail,
     exec_mkdir,
     exec_mv,
     exec_rm,

@@ -58,6 +58,20 @@ def evict_cache_if_needed_locked() -> None:
         cache_metric_inc("evicted")
 
 
+def drop_cache_entries(file_ids) -> int:
+    """Forget cached content for the given node ids, dirty or not. Returns how many were dropped."""
+    dropped = 0
+    with state.mem_cache_lock:
+        for file_id in file_ids:
+            entry = state.mem_cache_entries.pop(int(file_id), None)
+            state.mem_cache_lru.pop(int(file_id), None)
+            state.mem_cache_dirty_ids.discard(int(file_id))
+            if entry is not None:
+                state.mem_cache_current_bytes -= entry.size_bytes
+                dropped += 1
+    return dropped
+
+
 def load_cache_entry_from_node_locked(node) -> FileCacheEntry:
     now_ts = time.time()
     existing = state.mem_cache_entries.get(node.id)

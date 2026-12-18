@@ -206,7 +206,7 @@ def _summarize_command(command: str, artifacts: dict[str, Any]) -> dict[str, lis
     source = artifacts.get("source")
     target = artifacts.get("target")
 
-    if command in {"cat", "head", "sed", "wc", "sort", "verify"}:
+    if command in {"cat", "head", "tail", "sed", "wc", "sort", "verify"}:
         read_paths.extend(files)
         verification_reads.extend(files)
         target_candidates.extend(files)

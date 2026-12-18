@@ -254,6 +254,36 @@ class EphemeralRedisFlowTest(unittest.TestCase):
             self.assertTrue(written["ok"])
             self.assertEqual(workspace.read_file(db, "/workspace/files/demo.txt"), "host-updated")
 
+    def test_append_during_agent_session_and_close_in_redis_mode(self) -> None:
+        workspace_row = VFSWorkspace(id=431, tenant_id="test-tenant", runtime_key="runtime:redis-append", metadata_json={})
+        workspace = create_workspace(
+            workspace=workspace_row,
+            tenant_id="test-tenant",
+            workspace_seed=build_workspace_seed(
+                runtime_key="runtime:redis-append",
+                tenant_id="test-tenant",
+                workspace_files={"/workspace/files/demo.txt": "hello"},
+            ),
+        )
+        with self.SessionLocal() as db:
+            workspace.append(db, "/workspace/meeting/transcript.md", "one\n")
+            with workspace.agent_session(db) as shell:
+                workspace.append(db, "/workspace/meeting/transcript.md", "two\n")
+                shell.run("edit /workspace/meeting/transcript.md --find one --replace ONE")
+                workspace.append(db, "/workspace/meeting/transcript.md", "three\n")
+                self.assertEqual(shell.run("tail -n 1 /workspace/meeting/transcript.md")["stdout"], "three")
+            self.assertEqual(workspace.read_file(db, "/workspace/meeting/transcript.md"), "ONE\ntwo\nthree\n")
+
+            marker = ":workspace:431"
+            self.assertTrue(any(marker in str(key) for key in self.redis_client.store))
+            payload = workspace.close(db)
+            self.assertTrue(payload["released"])
+            self.assertGreater(payload["purged"]["nodes"], 0)
+            leftovers = [str(key) for key in self.redis_client.store if marker in str(key) and not str(key).endswith(":lock")]
+            self.assertEqual(leftovers, [])
+            with self.assertRaisesRegex(RuntimeError, "is closed"):
+                workspace.read_file(db, "/workspace/files/demo.txt")
+
     def test_single_command_chain_reads_back_redis_persisted_edit(self) -> None:
         workspace = VFSWorkspace(id=403, tenant_id="test-tenant", runtime_key="runtime:e2e-403", metadata_json={})
         runtime_seed = RuntimeSeed(

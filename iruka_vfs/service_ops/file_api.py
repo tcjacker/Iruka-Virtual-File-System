@@ -5,7 +5,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from iruka_vfs.memory_cache import get_node_content
+from iruka_vfs.memory_cache import get_node_content, get_node_version
 from iruka_vfs.constants import (
     VFS_ACCESS_MODE_HOST,
     VFS_ROOT,
@@ -120,8 +120,83 @@ def tool_write_workspace_file(
         "path": str(payload["path"]),
         "version": int(payload["version"]),
         "created": bool(payload["created"]),
-        "bytes_written": len(content),
+        "bytes_written": len(content.encode("utf-8")),
     }
+
+
+def append_workspace_file(
+    db: Session,
+    workspace: Any,
+    path: str,
+    content: str,
+    *,
+    workspace_seed: WorkspaceSeed,
+    tenant_id: str | None = None,
+) -> dict[str, Any]:
+    """Append ``content`` to ``path``, creating the file if needed.
+
+    Unlike the other host writes this works in both access modes, so the host can keep
+    feeding a file (a live transcript, an event log) while an agent turn is open. The
+    read-modify-write runs under the workspace lock, so it cannot interleave with a
+    running command or lose a concurrent edit.
+    """
+    from iruka_vfs.mirror.mutation import execute_workspace_mirror_transaction
+
+    tenant_key = assert_workspace_tenant(workspace, tenant_id)
+    scope_key = workspace_scope_for_db(db)
+    try:
+        ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
+        assert_workspace_readable(
+            workspace,
+            tenant_key=tenant_key,
+            scope_key=scope_key,
+        )
+        set_active_workspace_tenant(tenant_key)
+        set_active_workspace_scope(scope_key)
+        try:
+            normalized = normalize_workspace_path(path, require_file=True)
+        except ValueError as exc:
+            if "must stay under" in str(exc):
+                raise PermissionError(f"append: {exc}") from exc
+            raise
+
+        def execute(_mirror, _workspace_ref) -> dict[str, Any]:
+            session = get_or_create_session(db, int(workspace.id))
+            allowed, deny_reason = allow_write_path(db, session, normalized)
+            if not allowed:
+                raise PermissionError(f"append: {deny_reason}")
+            node = resolve_path(db, int(workspace.id), int(session.cwd_node_id), normalized)
+            if node is not None and node.node_type != "file":
+                raise IsADirectoryError(f"append: workspace path is a directory: {normalized}")
+            if node is None:
+                conflict = detect_ambiguous_create_target(db, session, normalized)
+                if conflict is not None:
+                    raise FileExistsError(format_ambiguous_create_target_message(conflict, source="append"))
+                seeded = seed_workspace_file(db, int(workspace.id), normalized, content, op="host_append")
+                return {"version": int(seeded["version"]), "created": True}
+            if not content:
+                return {"version": int(get_node_version(db, node)), "created": False}
+            version_no = write_file(db, node, get_node_content(db, node) + content, op="host_append")
+            return {"version": int(version_no), "created": False}
+
+        outcome = execute_workspace_mirror_transaction(
+            int(workspace.id),
+            tenant_key=tenant_key,
+            scope_key=scope_key,
+            execute=execute,
+        )
+        if outcome is None:
+            raise ValueError(f"workspace mirror missing for workspace {workspace.id}")
+        return {
+            "operation": "host_append",
+            "path": normalized,
+            "version": outcome["version"],
+            "created": outcome["created"],
+            "bytes_appended": len(content.encode("utf-8")),
+        }
+    finally:
+        set_active_workspace_tenant(None)
+        set_active_workspace_scope(None)
 
 
 def tool_edit_workspace_file(

@@ -100,6 +100,7 @@ class VirtualWorkspace:
     workspace_seed: WorkspaceSeed
     tenant_id: str
     persistence_binding: str | None = None
+    closed: bool = False
 
     @property
     def workspace_id(self) -> int:
@@ -188,6 +189,42 @@ class VirtualWorkspace:
                 overwrite=overwrite,
             ),
         )
+
+    def append(self, db: Session, path: str, content: str) -> dict[str, Any]:
+        """Append ``content`` to ``path``, creating the file if needed.
+
+        Works in both access modes and never switches mode, so the host can keep feeding
+        a file (a live transcript, an event log) while an agent session is open. The
+        append is atomic with respect to commands running on the workspace.
+        """
+        from iruka_vfs import service
+
+        self._assert_bound_db(db)
+        return service.append_workspace_file(
+            db,
+            self.workspace,
+            path,
+            content,
+            workspace_seed=self.workspace_seed,
+            tenant_id=self.tenant_id,
+        )
+
+    def close(self, db: Session) -> dict[str, Any]:
+        """End the workspace's life in this process and free what it holds.
+
+        Durable repositories get a final flush (a failed flush raises and nothing is
+        released); in-memory repositories drop the workspace's data. The handle is
+        unusable afterwards; build a new one with ``create_workspace`` to reopen a
+        durable workspace.
+        """
+        from iruka_vfs import service
+
+        if self.closed:
+            return {"operation": "close", "workspace_id": self.workspace_id, "released": False, "purged": None}
+        self._assert_bound_db(db)
+        payload = service.close_workspace(db, self.workspace, tenant_id=self.tenant_id)
+        object.__setattr__(self, "closed", True)
+        return payload
 
     def edit(
         self,
@@ -360,6 +397,8 @@ class VirtualWorkspace:
     def flush(self) -> bool:
         from iruka_vfs import service
 
+        if self.closed:
+            return True
         return service.flush_workspace(self.workspace_id, tenant_id=self.tenant_id)
 
     def enter_agent_mode(self, db: Session, *, flush: bool = True) -> str:
@@ -453,6 +492,8 @@ class VirtualWorkspace:
     def _assert_bound_db(self, db: Session) -> str:
         from iruka_vfs.service_ops.bootstrap import persistence_binding_for_db
 
+        if self.closed:
+            raise RuntimeError(f"workspace handle for workspace {self.workspace_id} is closed")
         current_binding = persistence_binding_for_db(db)
         if self.persistence_binding and self.persistence_binding != current_binding:
             raise ValueError(

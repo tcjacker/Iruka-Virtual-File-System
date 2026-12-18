@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import tempfile
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 
 from sqlalchemy import create_engine, select
@@ -230,6 +231,70 @@ class WorkspaceRefreshTest(unittest.TestCase):
             self.assertIsNotNone(node)
             self.assertEqual(node.content_text, "host-updated")
             self.assertEqual(int(node.version_no), 2)
+
+    def _durable_workspace(self, db, runtime_key: str):
+        workspace_row = VFSWorkspace(tenant_id="test-tenant", runtime_key=runtime_key, metadata_json={})
+        db.add(workspace_row)
+        db.commit()
+        db.refresh(workspace_row)
+        workspace = create_workspace(
+            workspace=workspace_row,
+            tenant_id="test-tenant",
+            workspace_seed=build_workspace_seed(
+                runtime_key=runtime_key,
+                tenant_id="test-tenant",
+                workspace_files={"/workspace/files/demo.txt": "host-seed"},
+            ),
+        )
+        return workspace_row, workspace
+
+    def test_close_flushes_to_database_and_releases_live_state(self) -> None:
+        from iruka_vfs import runtime_state
+
+        with self.SessionLocal() as db:
+            workspace_row, workspace = self._durable_workspace(db, "runtime:close-1")
+            workspace.write(db, "/workspace/files/demo.txt", "host-updated")
+            workspace.append(db, "/workspace/meeting/transcript.md", "one\n")
+
+            payload = workspace.close(db)
+
+            self.assertTrue(payload["released"])
+            self.assertIsNone(payload["purged"])
+            marker = f":workspace:{int(workspace_row.id)}"
+            self.assertFalse(any(marker in key for key in runtime_state.local_workspace_mirrors))
+            db.expire_all()
+            stored = {
+                node.name: node.content_text
+                for node in db.scalars(
+                    select(VFSFileNode).where(
+                        VFSFileNode.workspace_id == int(workspace_row.id),
+                        VFSFileNode.node_type == "file",
+                    )
+                )
+            }
+            self.assertEqual(stored, {"demo.txt": "host-updated", "transcript.md": "one\n"})
+
+            reopened = create_workspace(
+                workspace=workspace_row,
+                tenant_id="test-tenant",
+                workspace_seed=workspace.workspace_seed,
+            )
+            self.assertEqual(reopened.read_file(db, "/workspace/files/demo.txt"), "host-updated")
+            self.assertEqual(reopened.read_file(db, "/workspace/meeting/transcript.md"), "one\n")
+            reopened.close(db)
+
+    def test_close_keeps_live_state_when_the_flush_fails(self) -> None:
+        from iruka_vfs.mirror import checkpoint
+
+        with self.SessionLocal() as db:
+            _, workspace = self._durable_workspace(db, "runtime:close-2")
+            workspace.write(db, "/workspace/files/demo.txt", "unsaved")
+            with patch.object(checkpoint, "run_checkpoint_cycle", return_value=(False, True)):
+                with self.assertRaisesRegex(RuntimeError, "could not flush"):
+                    workspace.close(db)
+            self.assertFalse(workspace.closed)
+            self.assertEqual(workspace.read_file(db, "/workspace/files/demo.txt"), "unsaved")
+            self.assertTrue(workspace.close(db)["released"])
 
     def test_workspace_handle_rejects_different_persistence_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

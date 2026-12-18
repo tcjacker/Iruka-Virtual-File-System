@@ -294,6 +294,14 @@ def exec_sort(db: Session, session, args: list[str], *, input_text: str) -> Virt
 
 
 def exec_head(db: Session, session, args: list[str], *, input_text: str) -> VirtualCommandResult:
+    return _exec_head_or_tail(db, session, args, input_text=input_text, name="head")
+
+
+def exec_tail(db: Session, session, args: list[str], *, input_text: str) -> VirtualCommandResult:
+    return _exec_head_or_tail(db, session, args, input_text=input_text, name="tail")
+
+
+def _exec_head_or_tail(db: Session, session, args: list[str], *, input_text: str, name: str) -> VirtualCommandResult:
     from iruka_vfs import service
 
     line_count = 10
@@ -303,13 +311,13 @@ def exec_head(db: Session, session, args: list[str], *, input_text: str) -> Virt
         token = args[idx]
         if token == "-n":
             if idx + 1 >= len(args):
-                return VirtualCommandResult("", "head: missing line count after -n", 1, {})
+                return VirtualCommandResult("", f"{name}: missing line count after -n", 1, {})
             try:
                 line_count = int(args[idx + 1])
             except ValueError:
-                return VirtualCommandResult("", f"head: invalid line count: {args[idx + 1]}", 1, {})
+                return VirtualCommandResult("", f"{name}: invalid line count: {args[idx + 1]}", 1, {})
             if line_count < 0:
-                return VirtualCommandResult("", f"head: invalid line count: {args[idx + 1]}", 1, {})
+                return VirtualCommandResult("", f"{name}: invalid line count: {args[idx + 1]}", 1, {})
             idx += 2
             continue
         if token.startswith("-") and len(token) > 1 and token[1:].isdigit():
@@ -317,13 +325,18 @@ def exec_head(db: Session, session, args: list[str], *, input_text: str) -> Virt
             idx += 1
             continue
         if token.startswith("-"):
-            return VirtualCommandResult("", f"head: unsupported option: {token}", 1, {})
+            return VirtualCommandResult("", f"{name}: unsupported option: {token}", 1, {})
         targets.append(token)
         idx += 1
 
+    def take(lines: list[str]) -> list[str]:
+        if name == "head":
+            return lines[:line_count]
+        return lines[-line_count:] if line_count else []
+
     if not targets:
         return VirtualCommandResult(
-            "\n".join(input_text.splitlines()[:line_count]),
+            "\n".join(take(input_text.splitlines())),
             "",
             0,
             {"source": "stdin", "line_count": line_count},
@@ -334,11 +347,11 @@ def exec_head(db: Session, session, args: list[str], *, input_text: str) -> Virt
     for target in targets:
         node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
         if not node or node.node_type != "file":
-            return VirtualCommandResult("", service._format_missing_path_error("head", target, db=db, session=session), 1, {})
+            return VirtualCommandResult("", service._format_missing_path_error(name, target, db=db, session=session), 1, {})
         gathered.extend(service._get_node_content(db, node).splitlines())
         files.append(service._node_path(db, node))
     return VirtualCommandResult(
-        "\n".join(gathered[:line_count]),
+        "\n".join(take(gathered)),
         "",
         0,
         {"files": files, "line_count": line_count},

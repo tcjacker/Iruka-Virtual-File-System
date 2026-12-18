@@ -23,6 +23,9 @@ def _construct_row(row_type: type[Any], **payload: Any) -> Any:
         return row_type(**filtered)
 
 
+_PURGED_SESSION_MEMORY = 4096
+
+
 @dataclass
 class _InMemoryRepoState:
     next_session_id: int = 1
@@ -32,6 +35,9 @@ class _InMemoryRepoState:
     sessions: dict[int, Any] | None = None
     nodes: dict[int, Any] | None = None
     command_logs: dict[int, dict[str, Any]] | None = None
+    # Recently purged session ids, newest last. Bounded: it only has to outlive the
+    # async log queue, which drains within moments.
+    purged_session_ids: dict[int, None] | None = None
     lock: Lock | None = None
 
     def __post_init__(self) -> None:
@@ -43,6 +49,8 @@ class _InMemoryRepoState:
             self.nodes = {}
         if self.command_logs is None:
             self.command_logs = {}
+        if self.purged_session_ids is None:
+            self.purged_session_ids = {}
         if self.lock is None:
             self.lock = Lock()
 
@@ -54,6 +62,40 @@ class InMemoryWorkspaceRepository:
 
     def get_workspace(self, db, workspace_id: int, tenant_key: str) -> Any | None:
         return self.state.workspaces.get((tenant_key, int(workspace_id)))
+
+    def purge_workspace(self, db, *, workspace_id: int, tenant_key: str) -> dict[str, int]:
+        """Drop everything these repositories hold for one workspace.
+
+        Only the in-memory repositories offer this: their data cannot outlive the process
+        and nothing else would ever free it.
+        """
+        state = self.state
+        target = int(workspace_id)
+
+        def owned(row: Any) -> bool:
+            return int(getattr(row, "workspace_id", -1)) == target and str(getattr(row, "tenant_id", "")) == str(tenant_key)
+
+        with state.lock:
+            node_ids = [node_id for node_id, node in state.nodes.items() if owned(node)]
+            session_ids = {session_id for session_id, session in state.sessions.items() if owned(session)}
+            log_ids = [
+                log_id
+                for log_id, payload in state.command_logs.items()
+                if payload.get("session_id") is not None and int(payload["session_id"]) in session_ids
+            ]
+            for node_id in node_ids:
+                state.nodes.pop(node_id, None)
+            for session_id in session_ids:
+                state.sessions.pop(session_id, None)
+            for log_id in log_ids:
+                state.command_logs.pop(log_id, None)
+            state.workspaces.pop((tenant_key, target), None)
+            # Logs still queued for the async writer must not land after the purge.
+            for session_id in session_ids:
+                state.purged_session_ids[int(session_id)] = None
+            while len(state.purged_session_ids) > _PURGED_SESSION_MEMORY:
+                state.purged_session_ids.pop(next(iter(state.purged_session_ids)))
+        return {"nodes": len(node_ids), "sessions": len(session_ids), "command_logs": len(log_ids)}
 
     def update_workspace_metadata(
         self,
@@ -331,10 +373,18 @@ class InMemoryCommandLogRepository:
     state: _InMemoryRepoState
 
     def create_command_log(self, db, payload: dict[str, Any]) -> int:
+        from iruka_vfs.constants import VFS_IN_MEMORY_COMMAND_LOG_MAX
+
+        session_id = payload.get("session_id")
         with self.state.lock:
             command_log_id = self.state.next_command_log_id
             self.state.next_command_log_id += 1
-        self.state.command_logs[int(command_log_id)] = {"id": int(command_log_id), **dict(payload)}
+            if session_id is not None and int(session_id) in self.state.purged_session_ids:
+                return int(command_log_id)
+            self.state.command_logs[int(command_log_id)] = {"id": int(command_log_id), **dict(payload)}
+            # Keep the newest entries only: this store has no other way to shrink.
+            while VFS_IN_MEMORY_COMMAND_LOG_MAX > 0 and len(self.state.command_logs) > VFS_IN_MEMORY_COMMAND_LOG_MAX:
+                self.state.command_logs.pop(next(iter(self.state.command_logs)))
         return int(command_log_id)
 
     def bulk_insert_command_logs(self, db, payloads: list[dict[str, Any]]) -> None:

@@ -34,6 +34,7 @@ from iruka_vfs.runtime import (
     exec_edit as _exec_edit,
     exec_find as _exec_find,
     exec_head as _exec_head,
+    exec_tail as _exec_tail,
     exec_mkdir as _exec_mkdir,
     exec_mv as _exec_mv,
     exec_patch as _exec_patch,
@@ -80,6 +81,7 @@ from iruka_vfs.service_ops.bootstrap import (
     seed_workspace_file as _seed_workspace_file,
     workspace_access_mode_from_metadata as _workspace_access_mode_from_metadata,
 )
+from iruka_vfs.service_ops.lifecycle import close_workspace
 from iruka_vfs.service_ops.file_api import (
     allow_write_path as _allow_write_path,
     detect_ambiguous_create_target as _detect_ambiguous_create_target,
@@ -91,6 +93,7 @@ from iruka_vfs.service_ops.file_api import (
     read_workspace_file,
     resolve_target_path_for_write as _resolve_target_path_for_write,
     tool_edit_workspace_file,
+    append_workspace_file,
     tool_write_workspace_file,
     write_workspace_file,
 )
@@ -156,6 +159,8 @@ __all__ = [
     "set_workspace_access_mode",
     "snapshot_virtual_fs_cache_metrics",
     "tool_edit_workspace_file",
+    "append_workspace_file",
+    "close_workspace",
     "tool_write_workspace_file",
     "write_workspace_file",
     "RuntimeSeed",

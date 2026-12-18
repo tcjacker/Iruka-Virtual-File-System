@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import unittest
 import warnings
 from unittest.mock import patch
@@ -191,6 +192,238 @@ class AgentSessionTest(ConvergedApiTestBase):
                 with self.assertRaises(PermissionError):
                     shell.run("pwd")
             self.assertEqual(self._mode(db, handle), "host")
+
+
+class AppendTest(ConvergedApiTestBase):
+    def test_append_creates_then_extends_a_file(self) -> None:
+        handle = self._handle(971)
+        with self.SessionLocal() as db:
+            first = handle.append(db, "/workspace/meeting/transcript.md", "[00:01] A: 你好\n")
+            self.assertEqual(
+                first,
+                {
+                    "operation": "host_append",
+                    "path": "/workspace/meeting/transcript.md",
+                    "version": 1,
+                    "created": True,
+                    "bytes_appended": len("[00:01] A: 你好\n".encode("utf-8")),
+                },
+            )
+            second = handle.append(db, "/workspace/meeting/transcript.md", "[00:02] B: hi\n")
+            self.assertFalse(second["created"])
+            self.assertEqual(second["version"], 2)
+            self.assertEqual(
+                handle.read_file(db, "/workspace/meeting/transcript.md"),
+                "[00:01] A: 你好\n[00:02] B: hi\n",
+            )
+            self.assertEqual(self._mode(db, handle), "host")
+
+    def test_append_works_while_an_agent_session_is_open(self) -> None:
+        handle = self._handle(972)
+        with self.SessionLocal() as db:
+            with handle.agent_session(db) as shell:
+                handle.append(db, "/workspace/meeting/transcript.md", "line a\n")
+                self.assertEqual(self._mode(db, handle), "agent")
+                self.assertEqual(shell.run("cat /workspace/meeting/transcript.md")["stdout"], "line a")
+                shell.run("edit /workspace/meeting/transcript.md --find 'line a' --replace 'LINE A'")
+                handle.append(db, "/workspace/meeting/transcript.md", "line b\n")
+                self.assertEqual(shell.run("tail -n 1 /workspace/meeting/transcript.md")["stdout"], "line b")
+            self.assertEqual(handle.read_file(db, "/workspace/meeting/transcript.md"), "LINE A\nline b\n")
+            self.assertEqual(self._mode(db, handle), "host")
+
+    def test_append_from_another_thread_during_an_agent_session(self) -> None:
+        handle = self._handle(973)
+        errors: list[BaseException] = []
+
+        def feed() -> None:
+            try:
+                with self.SessionLocal() as other_db:
+                    for index in range(20):
+                        handle.append(other_db, "/workspace/meeting/transcript.md", f"utterance {index}\n")
+            except BaseException as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+
+        with self.SessionLocal() as db:
+            with handle.agent_session(db) as shell:
+                feeder = threading.Thread(target=feed)
+                feeder.start()
+                for _ in range(20):
+                    self.assertEqual(shell.run("ls /workspace")["exit_code"], 0)
+                feeder.join(timeout=10)
+                self.assertFalse(feeder.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(
+                handle.read_file(db, "/workspace/meeting/transcript.md"),
+                "".join(f"utterance {index}\n" for index in range(20)),
+            )
+
+    def test_concurrent_appends_lose_nothing(self) -> None:
+        handle = self._handle(974)
+        with self.SessionLocal() as db:
+            handle.append(db, "/workspace/log.txt", "")
+        errors: list[BaseException] = []
+
+        def feed(worker: int) -> None:
+            try:
+                with self.SessionLocal() as other_db:
+                    for index in range(50):
+                        handle.append(other_db, "/workspace/log.txt", f"{worker}:{index}\n")
+            except BaseException as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=feed, args=(worker,)) for worker in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(errors, [])
+        with self.SessionLocal() as db:
+            lines = handle.read_file(db, "/workspace/log.txt").splitlines()
+        self.assertEqual(sorted(lines), sorted(f"{worker}:{index}" for worker in range(4) for index in range(50)))
+        for worker in range(4):
+            own = [line for line in lines if line.startswith(f"{worker}:")]
+            self.assertEqual(own, [f"{worker}:{index}" for index in range(50)])
+
+    def test_append_rejects_bad_targets(self) -> None:
+        handle = self._handle(975)
+        with self.SessionLocal() as db:
+            with self.assertRaises(PermissionError):
+                handle.append(db, "/etc/passwd", "x")
+            with self.assertRaises(IsADirectoryError):
+                handle.append(db, "/workspace/files", "x")
+            with self.assertRaises(ValueError):
+                handle.append(db, "/workspace/../escape.txt", "x")
+
+    def test_appended_content_is_checkpointed(self) -> None:
+        handle = self._handle(976)
+        with self.SessionLocal() as db:
+            handle.append(db, "/workspace/meeting/transcript.md", "one\n")
+            handle.append(db, "/workspace/meeting/transcript.md", "two\n")
+            self.assertTrue(handle.flush())
+            repositories = self.dependency_resolution.resolve_vfs_repositories()
+            stored = [
+                node.content_text
+                for node in repositories.node.list_workspace_nodes(db, 976, "test-tenant")
+                if node.name == "transcript.md"
+            ]
+            self.assertEqual(stored, ["one\ntwo\n"])
+
+
+class TailTest(ConvergedApiTestBase):
+    def test_tail_prints_last_lines(self) -> None:
+        handle = self._handle(981)
+        with self.SessionLocal() as db:
+            self.assertEqual(handle.run(db, "tail -n 2 /workspace/files/demo.txt")["stdout"], "line3\nline4")
+            self.assertEqual(handle.run(db, "tail -1 /workspace/files/demo.txt")["stdout"], "line4")
+            self.assertEqual(handle.run(db, "tail /workspace/files/demo.txt")["stdout"], "line1\nline2\nline3\nline4")
+            self.assertEqual(handle.run(db, "tail -n 0 /workspace/files/demo.txt")["stdout"], "")
+            self.assertEqual(handle.run(db, "cat /workspace/files/demo.txt | tail -n 1")["stdout"], "line4")
+
+    def test_tail_reports_errors_under_its_own_name(self) -> None:
+        handle = self._handle(982)
+        with self.SessionLocal() as db:
+            missing = handle.run(db, "tail -n 2 /workspace/files/nope.txt")
+            self.assertEqual(missing["exit_code"], 1)
+            self.assertIn("tail:", missing["stderr"])
+            bad = handle.run(db, "tail -n x /workspace/files/demo.txt")
+            self.assertEqual(bad["stderr"], "tail: invalid line count: x")
+
+    def test_tail_counts_as_a_read(self) -> None:
+        handle = self._handle(983)
+        with self.SessionLocal() as db:
+            result = handle.run(db, "tail -n 1 /workspace/files/demo.txt")
+            self.assertEqual(result["artifacts"]["files"], ["/workspace/files/demo.txt"])
+
+
+class CloseTest(ConvergedApiTestBase):
+    def _repo_state(self):
+        return self.dependency_resolution.resolve_vfs_repositories().workspace.state
+
+    def _owned(self, rows, workspace_id: int) -> list:
+        return [row for row in rows.values() if int(row.workspace_id) == workspace_id]
+
+    def test_close_frees_everything_held_for_the_workspace(self) -> None:
+        from iruka_vfs import runtime_state
+
+        handle = self._handle(991)
+        other = self._handle(992)
+        with self.SessionLocal() as db:
+            handle.write(db, "/workspace/notes/a.md", "a")
+            with handle.agent_session(db) as shell:
+                shell.run("cat /workspace/notes/a.md")
+            other.write(db, "/workspace/notes/b.md", "b")
+            _harness.EphemeralLocalFlowTest._wait_for_command_logs(self, 1)
+            state = self._repo_state()
+            self.assertTrue(self._owned(state.nodes, 991))
+
+            payload = handle.close(db)
+
+            self.assertEqual(payload["operation"], "close")
+            self.assertTrue(payload["released"])
+            self.assertGreater(payload["purged"]["nodes"], 0)
+            self.assertEqual(payload["purged"]["sessions"], 1)
+            self.assertEqual(self._owned(state.nodes, 991), [])
+            self.assertEqual(self._owned(state.sessions, 991), [])
+            self.assertEqual(state.command_logs, {})
+            self.assertNotIn(("test-tenant", 991), state.workspaces)
+            self.assertNotIn(("test-tenant", 991), runtime_state.runtime_seeds)
+            self.assertFalse(any(":workspace:991" in key for key in runtime_state.local_workspace_mirrors))
+            self.assertFalse(any(key[1] == 991 for key in runtime_state.local_workspace_indexes))
+            self.assertFalse(any(":workspace:991" in key for key in runtime_state.local_workspace_locks))
+            self.assertFalse(any(":workspace:991" in key for key in runtime_state.local_dirty_workspaces))
+
+            self.assertEqual(other.read_file(db, "/workspace/notes/b.md"), "b")
+            self.assertTrue(self._owned(state.nodes, 992))
+
+    def test_closed_handle_refuses_further_use(self) -> None:
+        handle = self._handle(993)
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            handle.close(db)
+            with self.assertRaisesRegex(RuntimeError, "is closed"):
+                handle.read_file(db, "/workspace/files/demo.txt")
+            with self.assertRaisesRegex(RuntimeError, "is closed"):
+                handle.run(db, "pwd")
+            self.assertTrue(handle.flush())
+            again = handle.close(db)
+            self.assertFalse(again["released"])
+
+    def test_close_before_first_use_is_a_noop(self) -> None:
+        handle = self._handle(994)
+        with self.SessionLocal() as db:
+            payload = handle.close(db)
+            self.assertFalse(payload["released"])
+            self.assertEqual(payload["purged"], {"nodes": 0, "sessions": 0, "command_logs": 0})
+
+    def test_new_handle_after_close_starts_from_the_seed(self) -> None:
+        handle = self._handle(995)
+        with self.SessionLocal() as db:
+            handle.write(db, "/workspace/files/demo.txt", "changed")
+            handle.close(db)
+            reopened = self._handle(995)
+            self.assertEqual(reopened.read_file(db, "/workspace/files/demo.txt"), "line1\nline2\nline3\nline4\n")
+
+    def test_logs_arriving_after_close_are_dropped(self) -> None:
+        handle = self._handle(996)
+        with self.SessionLocal() as db:
+            handle.run(db, "pwd")
+            _harness.EphemeralLocalFlowTest._wait_for_command_logs(self, 1)
+            state = self._repo_state()
+            (session_id,) = [int(session.id) for session in self._owned(state.sessions, 996)]
+            handle.close(db)
+            repositories = self.dependency_resolution.resolve_vfs_repositories()
+            repositories.command_log.create_command_log(db, {"session_id": session_id, "raw_cmd": "late"})
+            self.assertEqual(state.command_logs, {})
+
+    def test_in_memory_command_log_keeps_only_the_newest_entries(self) -> None:
+        from iruka_vfs import constants
+
+        repositories = self.dependency_resolution.resolve_vfs_repositories()
+        with self.SessionLocal() as db, patch.object(constants, "VFS_IN_MEMORY_COMMAND_LOG_MAX", 3):
+            for index in range(5):
+                repositories.command_log.create_command_log(db, {"session_id": 1, "raw_cmd": f"cmd {index}"})
+        kept = [payload["raw_cmd"] for payload in repositories.command_log.state.command_logs.values()]
+        self.assertEqual(kept, ["cmd 2", "cmd 3", "cmd 4"])
 
 
 class SedRangeTest(ConvergedApiTestBase):

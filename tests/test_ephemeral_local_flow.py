@@ -930,6 +930,7 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                     "mv",
                     "rm",
                     "head",
+                    "tail",
                     "sort",
                     "sed",
                     "basename",
