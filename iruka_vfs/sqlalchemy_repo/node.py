@@ -67,6 +67,31 @@ class SQLAlchemyNodeRepository:
         db.flush()
         return node
 
+    def bulk_create_nodes(
+        self,
+        db: Session,
+        *,
+        tenant_key: str,
+        workspace_id: int,
+        payloads: list[dict[str, Any]],
+    ) -> list[Any]:
+        rows = [
+            self.VirtualFileNode(
+                tenant_id=tenant_key,
+                workspace_id=workspace_id,
+                parent_id=payload.get("parent_id"),
+                name=str(payload.get("name") or ""),
+                node_type=str(payload.get("node_type") or "file"),
+                content_text=str(payload.get("content_text") or ""),
+                version_no=int(payload.get("version_no") or 1),
+            )
+            for payload in payloads
+        ]
+        if rows:
+            db.add_all(rows)
+            db.flush()
+        return rows
+
     def get_node(self, db: Session, node_id: int, tenant_key: str) -> Any | None:
         return db.scalars(
             select(self.VirtualFileNode).where(

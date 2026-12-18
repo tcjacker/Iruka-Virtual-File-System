@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -122,43 +123,227 @@ def ensure_virtual_workspace(
                 overwrite_existing=False,
             )
 
-        metadata = dict(workspace.metadata_json or {})
-        metadata["tenant_id"] = tenant_key
-        metadata["virtual_writable_roots"] = [VFS_ROOT]
-        metadata["virtual_readonly_roots"] = []
-        metadata["virtual_access_mode"] = workspace_access_mode_from_metadata(metadata)
-        metadata["virtual_workspace_files"] = sorted(
-            normalize_workspace_path(path, require_file=True) for path in workspace_seed.workspace_files
+        return _finalize_workspace_bootstrap(
+            db,
+            workspace,
+            workspace_seed,
+            tenant_key=tenant_key,
+            scope_key=scope_key,
+            persistence_binding=persistence_binding,
+            include_tree=include_tree,
         )
-        if persistence_binding:
-            metadata[VIRTUAL_PERSISTENCE_BINDING_KEY] = persistence_binding
-        metadata["virtual_workspace_ready"] = True
-        metadata.update(workspace_seed.metadata)
-        if workspace.metadata_json != metadata or str(getattr(workspace, "tenant_id", "") or "") != tenant_key:
-            _repositories().workspace.update_workspace_metadata(
-                db,
-                workspace_id=int(workspace.id),
-                tenant_key=tenant_key,
-                metadata_json=metadata,
-            )
-            workspace.metadata_json = dict(metadata)
-            if hasattr(workspace, "tenant_id"):
-                workspace.tenant_id = tenant_key
-
-        session = get_or_create_session(db, workspace.id)
-        mirror = build_workspace_mirror(db, workspace, session=session)
-        set_workspace_mirror(mirror)
-        snapshot = {
-            "workspace_id": workspace.id,
-            "session_id": session.id,
-        }
-        set_cached_workspace_state(scope_key, workspace.id, snapshot)
-        if include_tree:
-            snapshot["tree"] = render_virtual_tree(db, workspace.id)
-        return snapshot
     finally:
         set_active_workspace_tenant(None)
         set_active_workspace_scope(None)
+
+
+def _finalize_workspace_bootstrap(
+    db: Session,
+    workspace: Any,
+    workspace_seed: WorkspaceSeed,
+    *,
+    tenant_key: str,
+    scope_key: str,
+    persistence_binding: str,
+    include_tree: bool,
+) -> dict[str, Any]:
+    """Persist workspace metadata, open the shell session, and publish the mirror."""
+    metadata = dict(workspace.metadata_json or {})
+    metadata["tenant_id"] = tenant_key
+    metadata["virtual_writable_roots"] = [VFS_ROOT]
+    metadata["virtual_readonly_roots"] = []
+    metadata["virtual_access_mode"] = workspace_access_mode_from_metadata(metadata)
+    metadata["virtual_workspace_files"] = sorted(
+        normalize_workspace_path(path, require_file=True) for path in workspace_seed.workspace_files
+    )
+    if persistence_binding:
+        metadata[VIRTUAL_PERSISTENCE_BINDING_KEY] = persistence_binding
+    metadata["virtual_workspace_ready"] = True
+    metadata.update(workspace_seed.metadata)
+    if workspace.metadata_json != metadata or str(getattr(workspace, "tenant_id", "") or "") != tenant_key:
+        _repositories().workspace.update_workspace_metadata(
+            db,
+            workspace_id=int(workspace.id),
+            tenant_key=tenant_key,
+            metadata_json=metadata,
+        )
+        workspace.metadata_json = dict(metadata)
+        if hasattr(workspace, "tenant_id"):
+            workspace.tenant_id = tenant_key
+
+    session = get_or_create_session(db, workspace.id)
+    mirror = build_workspace_mirror(db, workspace, session=session)
+    set_workspace_mirror(mirror)
+    snapshot = {
+        "workspace_id": workspace.id,
+        "session_id": session.id,
+    }
+    set_cached_workspace_state(scope_key, workspace.id, snapshot)
+    if include_tree:
+        snapshot["tree"] = render_virtual_tree(db, workspace.id)
+    return snapshot
+
+
+@dataclass(frozen=True)
+class PlannedBootstrapNode:
+    parent_path: str | None
+    path: str
+    name: str
+    node_type: str
+    content_text: str
+
+
+def plan_workspace_snapshot(workspace_seed: WorkspaceSeed) -> list[PlannedBootstrapNode]:
+    """Return every node the seed implies, parents before children."""
+    nodes: dict[str, PlannedBootstrapNode] = {
+        "/": PlannedBootstrapNode(parent_path=None, path="/", name="", node_type="dir", content_text=""),
+    }
+    _plan_dir_node(nodes, VFS_ROOT)
+    for raw_path, content in workspace_seed.workspace_files.items():
+        normalized = normalize_workspace_path(raw_path, require_file=True)
+        existing = nodes.get(normalized)
+        if existing is not None and existing.node_type == "dir":
+            raise ValueError(f"workspace path exists as directory: {normalized}")
+        parent_path, _, name = normalized.rpartition("/")
+        _plan_dir_node(nodes, parent_path or "/")
+        nodes[normalized] = PlannedBootstrapNode(
+            parent_path=parent_path or "/",
+            path=normalized,
+            name=name,
+            node_type="file",
+            content_text=str(content),
+        )
+    return sorted(nodes.values(), key=lambda item: (_planned_path_depth(item.path), item.path))
+
+
+def _plan_dir_node(nodes: dict[str, PlannedBootstrapNode], path: str) -> None:
+    existing = nodes.get(path)
+    if existing is not None:
+        if existing.node_type != "dir":
+            raise ValueError(f"workspace path exists as file: {path}")
+        return
+    parent_path, _, name = path.rpartition("/")
+    resolved_parent = parent_path or "/"
+    _plan_dir_node(nodes, resolved_parent)
+    nodes[path] = PlannedBootstrapNode(
+        parent_path=resolved_parent,
+        path=path,
+        name=name,
+        node_type="dir",
+        content_text="",
+    )
+
+
+def _planned_path_depth(path: str) -> int:
+    return len([part for part in path.split("/") if part])
+
+
+def _bulk_insert_bootstrap_nodes(
+    db: Session,
+    *,
+    workspace_id: int,
+    tenant_key: str,
+    plan: list[PlannedBootstrapNode],
+    chunk_size: int,
+) -> int:
+    """Insert the plan one tree level at a time so each batch knows its parents' ids."""
+    batch_size = max(int(chunk_size), 1)
+    created_by_path: dict[str, Any] = {}
+    levels: dict[int, list[PlannedBootstrapNode]] = {}
+    for item in plan:
+        levels.setdefault(_planned_path_depth(item.path), []).append(item)
+
+    for depth in sorted(levels):
+        pending = levels[depth]
+        for offset in range(0, len(pending), batch_size):
+            batch = pending[offset : offset + batch_size]
+            payloads = [
+                {
+                    "parent_id": None if item.parent_path is None else int(created_by_path[item.parent_path].id),
+                    "name": item.name,
+                    "node_type": item.node_type,
+                    "content_text": item.content_text,
+                    "version_no": 1,
+                }
+                for item in batch
+            ]
+            rows = _create_bootstrap_batch(db, tenant_key=tenant_key, workspace_id=workspace_id, payloads=payloads)
+            if len(rows) != len(batch):
+                raise ValueError(f"bulk bootstrap created {len(rows)} nodes, expected {len(batch)}")
+            for item, row in zip(batch, rows):
+                created_by_path[item.path] = row
+    return len(created_by_path)
+
+
+def _create_bootstrap_batch(
+    db: Session,
+    *,
+    tenant_key: str,
+    workspace_id: int,
+    payloads: list[dict[str, Any]],
+) -> list[Any]:
+    node_repository = _repositories().node
+    bulk_create = getattr(node_repository, "bulk_create_nodes", None)
+    if bulk_create is not None:
+        return list(bulk_create(db, tenant_key=tenant_key, workspace_id=workspace_id, payloads=payloads))
+    # Host-supplied repositories written before bulk_create_nodes existed.
+    return [
+        node_repository.create_node(db, tenant_key=tenant_key, workspace_id=workspace_id, **payload)
+        for payload in payloads
+    ]
+
+
+def bootstrap_workspace_snapshot(
+    db: Session,
+    workspace: Any,
+    workspace_seed: WorkspaceSeed,
+    *,
+    include_tree: bool = True,
+    tenant_id: str | None = None,
+    chunk_size: int = 1000,
+) -> dict[str, Any]:
+    """Materialize a brand-new workspace with batched inserts.
+
+    Same result as ``ensure_virtual_workspace``, which creates nodes one at a time. A
+    workspace that already has nodes is handed to ``ensure_virtual_workspace`` unchanged.
+    """
+    tenant_key = assert_workspace_tenant(workspace, tenant_id)
+    scope_key = workspace_scope_for_db(db)
+    persistence_binding = _assert_workspace_persistence_binding(db, workspace)
+    _ensure_checkpoint_worker_for_db(db)
+    register_runtime_seed(int(workspace.id), tenant_key, workspace_seed)
+    set_active_workspace_tenant(tenant_key)
+    set_active_workspace_scope(scope_key)
+    try:
+        mirror = get_workspace_mirror(workspace.id, tenant_key=tenant_key, scope_key=scope_key)
+        has_nodes = mirror is not None or _repositories().node.get_root(db, int(workspace.id), tenant_key) is not None
+        if not has_nodes:
+            _bulk_insert_bootstrap_nodes(
+                db,
+                workspace_id=int(workspace.id),
+                tenant_key=tenant_key,
+                plan=plan_workspace_snapshot(workspace_seed),
+                chunk_size=chunk_size,
+            )
+            return _finalize_workspace_bootstrap(
+                db,
+                workspace,
+                workspace_seed,
+                tenant_key=tenant_key,
+                scope_key=scope_key,
+                persistence_binding=persistence_binding,
+                include_tree=include_tree,
+            )
+    finally:
+        set_active_workspace_tenant(None)
+        set_active_workspace_scope(None)
+    return ensure_virtual_workspace(
+        db,
+        workspace,
+        workspace_seed,
+        include_tree=include_tree,
+        tenant_id=tenant_key,
+    )
 
 
 def refresh_virtual_workspace(

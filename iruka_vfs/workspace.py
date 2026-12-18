@@ -1,14 +1,23 @@
 from __future__ import annotations
 
-from iruka_vfs.sdk.workspace_factory import create_workspace_handle
-from iruka_vfs.sdk.workspace_handle import VirtualWorkspace
+import warnings
 
-create_workspace = create_workspace_handle
-VirtualWorkspaceHandle = VirtualWorkspace
+from iruka_vfs.sdk.workspace_factory import create_workspace, create_workspace_handle
+from iruka_vfs.sdk.workspace_handle import VirtualWorkspace
 
 __all__ = [
     "VirtualWorkspace",
-    "VirtualWorkspaceHandle",
     "create_workspace",
-    "create_workspace_handle",
 ]
+
+
+def __getattr__(name: str):
+    if name == "VirtualWorkspaceHandle":
+        warnings.warn(
+            "iruka_vfs.workspace.VirtualWorkspaceHandle is deprecated and will be removed in 0.3; "
+            "use iruka_vfs.workspace.VirtualWorkspace instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return VirtualWorkspace
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

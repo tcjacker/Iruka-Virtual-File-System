@@ -70,6 +70,17 @@ class NodeRepository(Protocol):
         version_no: int,
     ) -> Any: ...
 
+    def bulk_create_nodes(
+        self,
+        db: Session,
+        *,
+        tenant_key: str,
+        workspace_id: int,
+        payloads: list[dict[str, Any]],
+    ) -> list[Any]:
+        """Create one node per payload (parent_id, name, node_type, content_text, version_no), in order, with ids assigned."""
+        ...
+
     def get_node(self, db: Session, node_id: int, tenant_key: str) -> Any | None: ...
 
     def list_workspace_nodes(self, db: Session, workspace_id: int, tenant_key: str) -> list[Any]: ...

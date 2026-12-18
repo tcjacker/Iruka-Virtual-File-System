@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from typing import Any
 
@@ -42,6 +43,9 @@ from iruka_vfs.workspace_mirror import (
     ensure_workspace_checkpoint_worker,
 )
 from iruka_vfs.integrations.agent.access_mode import assert_workspace_access_mode
+
+
+logger = logging.getLogger(__name__)
 
 
 def _repositories():
@@ -93,6 +97,17 @@ def run_virtual_bash(
         started_at = transaction["started_at"]
         ended_at = transaction["ended_at"]
         task_guidance = transaction["task_guidance"]
+        if result.exit_code != 0:
+            logger.error(
+                "virtual bash command failed: cmd=%r exit_code=%s tenant_id=%s workspace_id=%s session_id=%s cwd=%s stderr=%r",
+                raw_cmd,
+                result.exit_code,
+                tenant_key,
+                workspace.id,
+                session.id,
+                cwd_path,
+                result.stderr,
+            )
         workspace_outline = service.render_virtual_tree(db, workspace.id, max_depth=3)
         path_guidance = build_workspace_path_guidance(
             service,

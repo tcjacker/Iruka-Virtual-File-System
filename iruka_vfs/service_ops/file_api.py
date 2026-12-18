@@ -12,6 +12,8 @@ from iruka_vfs.constants import (
 )
 from iruka_vfs.pathing import list_children, node_path, path_is_under, resolve_parent_for_create, resolve_path
 from iruka_vfs.runtime import collect_files, must_get_node
+from iruka_vfs.runtime.editing import apply_text_edit
+from iruka_vfs.runtime.filesystem import write_file
 from iruka_vfs.runtime.filesystem import get_or_create_session
 from iruka_vfs.runtime_seed import WorkspaceSeed
 from iruka_vfs.integrations.agent.access_mode import assert_workspace_access_mode, assert_workspace_readable
@@ -22,6 +24,7 @@ from iruka_vfs.workspace_mirror import (
     assert_workspace_tenant,
     effective_tenant_key,
     flush_workspace_mirror,
+    get_workspace_mirror,
     set_active_workspace_scope,
     set_active_workspace_tenant,
     workspace_scope_for_db,
@@ -82,6 +85,145 @@ def write_workspace_file(
             overwrite_existing=overwrite,
             conflict_if_exists=True,
         )
+    finally:
+        set_active_workspace_tenant(None)
+        set_active_workspace_scope(None)
+
+
+def tool_write_workspace_file(
+    db: Session,
+    workspace: Any,
+    path: str,
+    content: str,
+    *,
+    workspace_seed: WorkspaceSeed,
+    tenant_id: str | None = None,
+) -> dict[str, Any]:
+    """Structured full-file write: create the file or replace its whole content."""
+    payload = write_workspace_file(
+        db,
+        workspace,
+        path,
+        content,
+        workspace_seed=workspace_seed,
+        tenant_id=tenant_id,
+        overwrite=True,
+    )
+    return {
+        "operation": "tool_write",
+        "path": str(payload["path"]),
+        "version": int(payload["version"]),
+        "created": bool(payload["created"]),
+        "bytes_written": len(content),
+    }
+
+
+def tool_edit_workspace_file(
+    db: Session,
+    workspace: Any,
+    path: str,
+    old_text: str,
+    new_text: str,
+    *,
+    replace_all: bool = False,
+    workspace_seed: WorkspaceSeed,
+    tenant_id: str | None = None,
+) -> dict[str, Any]:
+    """Structured targeted edit: ``old_text`` must match once unless ``replace_all``."""
+    tenant_key = assert_workspace_tenant(workspace, tenant_id)
+    scope_key = workspace_scope_for_db(db)
+    try:
+        ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
+        assert_workspace_access_mode(
+            workspace,
+            tenant_key=tenant_key,
+            required_mode=VFS_ACCESS_MODE_HOST,
+            scope_key=scope_key,
+        )
+        set_active_workspace_tenant(tenant_key)
+        set_active_workspace_scope(scope_key)
+        normalized = normalize_workspace_path(path, require_file=True)
+        session = get_or_create_session(db, int(workspace.id))
+        node = resolve_path(db, int(workspace.id), int(session.cwd_node_id), normalized)
+        if not node or node.node_type != "file":
+            raise FileNotFoundError(f"tool_edit: workspace file not found: {normalized}")
+        resolved_node_path = node_path(db, node)
+        allowed, deny_reason = allow_write_path(db, session, resolved_node_path)
+        if not allowed:
+            raise PermissionError(f"tool_edit: {deny_reason}")
+        before = get_node_content(db, node)
+        try:
+            after, replacements = apply_text_edit(before, old_text, new_text, replace_all=replace_all)
+        except ValueError as exc:
+            raise ValueError(f"tool_edit: {exc}") from exc
+        version_no = write_file(db, node, after, op="tool_edit")
+        return {
+            "operation": "tool_edit",
+            "path": resolved_node_path,
+            "version": int(version_no),
+            "replacements": int(replacements),
+        }
+    finally:
+        set_active_workspace_tenant(None)
+        set_active_workspace_scope(None)
+
+
+def _build_file_tree_from_mirror(mirror, node_id: int, current_path: str) -> dict[str, Any]:
+    node = mirror.nodes[int(node_id)]
+    payload: dict[str, Any] = {
+        "path": current_path,
+        "name": str(node.name),
+        "type": str(node.node_type),
+    }
+    if str(node.node_type) != "dir":
+        return payload
+    children: list[dict[str, Any]] = []
+    # Same order as `ls`: directories first, then by name.
+    ordered = sorted(
+        (mirror.nodes[int(child_id)] for child_id in mirror.children_by_parent.get(int(node_id), [])),
+        key=lambda child: (str(child.node_type), str(child.name)),
+    )
+    for child in ordered:
+        child_path = f"{current_path.rstrip('/')}/{child.name}" if current_path != "/" else f"/{child.name}"
+        children.append(_build_file_tree_from_mirror(mirror, int(child.id), child_path))
+    payload["children"] = children
+    return payload
+
+
+def get_workspace_file_tree(
+    db: Session,
+    workspace: Any,
+    path: str = VFS_ROOT,
+    *,
+    workspace_seed: WorkspaceSeed,
+    tenant_id: str | None = None,
+) -> dict[str, Any]:
+    """Return the nested ``{path, name, type, children}`` tree under ``path`` from the live mirror."""
+    tenant_key = assert_workspace_tenant(workspace, tenant_id)
+    scope_key = workspace_scope_for_db(db)
+    try:
+        ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
+        assert_workspace_readable(
+            workspace,
+            tenant_key=tenant_key,
+            scope_key=scope_key,
+        )
+        set_active_workspace_tenant(tenant_key)
+        set_active_workspace_scope(scope_key)
+        try:
+            normalized = normalize_workspace_path(path)
+        except ValueError as exc:
+            if "must stay under" in str(exc):
+                raise PermissionError(str(exc)) from exc
+            raise
+        mirror = get_workspace_mirror(int(workspace.id), tenant_key=tenant_key, scope_key=scope_key)
+        if not mirror:
+            raise ValueError(f"workspace mirror missing for workspace {workspace.id}")
+        with mirror.lock:
+            node_id = mirror.path_to_id.get(normalized)
+            if node_id is None:
+                raise FileNotFoundError(f"workspace path not found: {normalized}")
+            return _build_file_tree_from_mirror(mirror, int(node_id), normalized)
     finally:
         set_active_workspace_tenant(None)
         set_active_workspace_scope(None)

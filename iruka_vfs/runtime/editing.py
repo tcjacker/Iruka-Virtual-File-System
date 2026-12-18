@@ -16,6 +16,20 @@ def _usage_example(command: str) -> str:
     return "patch --path /workspace/file.txt --find old --replace new"
 
 
+def apply_text_edit(before: str, find_text: str, replace_text: str, *, replace_all: bool = False) -> tuple[str, int]:
+    """Replace ``find_text`` in ``before``; without ``replace_all`` the match must be unique."""
+    if not find_text:
+        raise ValueError("target text must not be empty")
+    count = before.count(find_text)
+    if count == 0:
+        raise ValueError("target text not found")
+    if replace_all:
+        return before.replace(find_text, replace_text), count
+    if count > 1:
+        raise ValueError("target text matches multiple times")
+    return before.replace(find_text, replace_text, 1), 1
+
+
 def exec_edit(db: Session, session, args: list[str], *, input_text: str = "") -> VirtualCommandResult:
     from iruka_vfs import service
 

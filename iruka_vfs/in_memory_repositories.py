@@ -212,6 +212,28 @@ class InMemoryNodeRepository:
         self.state.nodes[int(node_id)] = node
         return node
 
+    def bulk_create_nodes(
+        self,
+        db,
+        *,
+        tenant_key: str,
+        workspace_id: int,
+        payloads: list[dict[str, Any]],
+    ) -> list[Any]:
+        return [
+            self.create_node(
+                db,
+                tenant_key=tenant_key,
+                workspace_id=workspace_id,
+                parent_id=payload.get("parent_id"),
+                name=str(payload.get("name") or ""),
+                node_type=str(payload.get("node_type") or "file"),
+                content_text=str(payload.get("content_text") or ""),
+                version_no=int(payload.get("version_no") or 1),
+            )
+            for payload in payloads
+        ]
+
     def get_node(self, db, node_id: int, tenant_key: str) -> Any | None:
         node = self.state.nodes.get(int(node_id))
         if not node or str(getattr(node, "tenant_id", "") or "") != tenant_key:

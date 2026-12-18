@@ -931,6 +931,7 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                     "rm",
                     "head",
                     "sort",
+                    "sed",
                     "basename",
                     "dirname",
                     "edit",

@@ -72,6 +72,7 @@ from iruka_vfs.integrations.agent.access_mode import (
 )
 from iruka_vfs.integrations.agent.shell import run_virtual_bash
 from iruka_vfs.service_ops.bootstrap import (
+    bootstrap_workspace_snapshot,
     ensure_virtual_dir_path as _ensure_virtual_dir_path,
     refresh_virtual_workspace,
     ensure_virtual_workspace,
@@ -83,11 +84,14 @@ from iruka_vfs.service_ops.file_api import (
     allow_write_path as _allow_write_path,
     detect_ambiguous_create_target as _detect_ambiguous_create_target,
     flush_workspace,
+    get_workspace_file_tree,
     format_ambiguous_create_target_message as _format_ambiguous_create_target_message,
     normalize_virtual_path as _normalize_virtual_path,
     read_workspace_directory,
     read_workspace_file,
     resolve_target_path_for_write as _resolve_target_path_for_write,
+    tool_edit_workspace_file,
+    tool_write_workspace_file,
     write_workspace_file,
 )
 from iruka_vfs.service_ops.state import (
@@ -139,9 +143,11 @@ __all__ = [
     "VirtualShellSession",
     "WorkspaceSeed",
     "WorkspaceMirror",
+    "bootstrap_workspace_snapshot",
     "ensure_virtual_workspace",
     "flush_workspace",
     "get_workspace_access_mode",
+    "get_workspace_file_tree",
     "read_workspace_directory",
     "read_workspace_file",
     "refresh_virtual_workspace",
@@ -149,6 +155,8 @@ __all__ = [
     "run_virtual_bash",
     "set_workspace_access_mode",
     "snapshot_virtual_fs_cache_metrics",
+    "tool_edit_workspace_file",
+    "tool_write_workspace_file",
     "write_workspace_file",
     "RuntimeSeed",
 ]
