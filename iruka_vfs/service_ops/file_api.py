@@ -46,6 +46,29 @@ def flush_workspace(workspace_id: int, tenant_id: str | None = None) -> bool:
     return ok
 
 
+def _run_locked(workspace: Any, tenant_key: str, scope_key: str | None, action):
+    """Run ``action`` while holding the workspace lock (re-entrant for nested mirror mutations)."""
+    from iruka_vfs.mirror.mutation import execute_workspace_mirror_transaction
+
+    ran = False
+    outcome = None
+
+    def execute(_mirror, _workspace_ref):
+        nonlocal ran, outcome
+        ran = True
+        outcome = action()
+
+    execute_workspace_mirror_transaction(
+        int(workspace.id),
+        tenant_key=tenant_key,
+        scope_key=scope_key,
+        execute=execute,
+    )
+    if not ran:
+        raise ValueError(f"workspace mirror missing for workspace {workspace.id}")
+    return outcome
+
+
 def write_workspace_file(
     db: Session,
     workspace: Any,
@@ -76,14 +99,22 @@ def write_workspace_file(
         allowed, deny_reason = allow_write_path(db, session, normalized)
         if not allowed:
             raise PermissionError(f"write_file: {deny_reason}")
-        return seed_workspace_file(
-            db,
-            int(workspace.id),
-            normalized,
-            content,
-            op="python_write_file",
-            overwrite_existing=overwrite,
-            conflict_if_exists=True,
+        # Creating missing parents and then the file is several mirror mutations. Hold
+        # the workspace lock across them so a background checkpoint cannot remap the
+        # temporary ids of the new parents in between.
+        return _run_locked(
+            workspace,
+            tenant_key,
+            scope_key,
+            lambda: seed_workspace_file(
+                db,
+                int(workspace.id),
+                normalized,
+                content,
+                op="python_write_file",
+                overwrite_existing=overwrite,
+                conflict_if_exists=True,
+            ),
         )
     finally:
         set_active_workspace_tenant(None)
@@ -224,26 +255,32 @@ def tool_edit_workspace_file(
         set_active_workspace_tenant(tenant_key)
         set_active_workspace_scope(scope_key)
         normalized = normalize_workspace_path(path, require_file=True)
-        session = get_or_create_session(db, int(workspace.id))
-        node = resolve_path(db, int(workspace.id), int(session.cwd_node_id), normalized)
-        if not node or node.node_type != "file":
-            raise FileNotFoundError(f"tool_edit: workspace file not found: {normalized}")
-        resolved_node_path = node_path(db, node)
-        allowed, deny_reason = allow_write_path(db, session, resolved_node_path)
-        if not allowed:
-            raise PermissionError(f"tool_edit: {deny_reason}")
-        before = get_node_content(db, node)
-        try:
-            after, replacements = apply_text_edit(before, old_text, new_text, replace_all=replace_all)
-        except ValueError as exc:
-            raise ValueError(f"tool_edit: {exc}") from exc
-        version_no = write_file(db, node, after, op="tool_edit")
-        return {
-            "operation": "tool_edit",
-            "path": resolved_node_path,
-            "version": int(version_no),
-            "replacements": int(replacements),
-        }
+
+        def apply_edit() -> dict[str, Any]:
+            session = get_or_create_session(db, int(workspace.id))
+            node = resolve_path(db, int(workspace.id), int(session.cwd_node_id), normalized)
+            if not node or node.node_type != "file":
+                raise FileNotFoundError(f"tool_edit: workspace file not found: {normalized}")
+            resolved_node_path = node_path(db, node)
+            allowed, deny_reason = allow_write_path(db, session, resolved_node_path)
+            if not allowed:
+                raise PermissionError(f"tool_edit: {deny_reason}")
+            before = get_node_content(db, node)
+            try:
+                after, replacements = apply_text_edit(before, old_text, new_text, replace_all=replace_all)
+            except ValueError as exc:
+                raise ValueError(f"tool_edit: {exc}") from exc
+            version_no = write_file(db, node, after, op="tool_edit")
+            return {
+                "operation": "tool_edit",
+                "path": resolved_node_path,
+                "version": int(version_no),
+                "replacements": int(replacements),
+            }
+
+        # Read-modify-write under the workspace lock, so a concurrent append or a
+        # background checkpoint cannot slip in between the read and the write.
+        return _run_locked(workspace, tenant_key, scope_key, apply_edit)
     finally:
         set_active_workspace_tenant(None)
         set_active_workspace_scope(None)

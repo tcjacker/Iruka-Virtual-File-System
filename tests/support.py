@@ -81,10 +81,12 @@ class InMemoryRedis:
 
     def set(self, key: str, value) -> None:
         self.store[key] = value
+        self.__dict__.setdefault("ttls", {}).pop(key, None)
 
     def delete(self, key: str) -> None:
         self.store.pop(key, None)
         self.sets.pop(key, None)
+        self.__dict__.setdefault("ttls", {}).pop(key, None)
 
     def sadd(self, key: str, value: str) -> int:
         bucket = self.sets.setdefault(key, set())
@@ -126,6 +128,21 @@ class InMemoryRedis:
         value = int(self.store.get(key) or 0) + 1
         self.store[key] = value
         return value
+
+    # TTLs are recorded, not enforced: tests read them back with ttl().
+    def expire(self, key: str, seconds: int) -> bool:
+        if key not in self.store:
+            return False
+        self.__dict__.setdefault("ttls", {})[key] = int(seconds)
+        return True
+
+    def persist(self, key: str) -> bool:
+        return self.__dict__.setdefault("ttls", {}).pop(key, None) is not None
+
+    def ttl(self, key: str) -> int:
+        if key not in self.store:
+            return -2
+        return int(self.__dict__.setdefault("ttls", {}).get(key, -1))
 
     def lock(self, key: str, timeout: int = 30, blocking_timeout: int = 5) -> InMemoryLock:
         return InMemoryLock(self.locks.setdefault(key, threading.Lock()))

@@ -82,6 +82,7 @@ def configure_vfs_dependencies(dependencies: VFSDependencies) -> None:
             "evicted": 0,
         }
 
+        runtime_state.worker_generation += 1
         runtime_state.workspace_checkpoint_worker_started = False
         runtime_state.workspace_checkpoint_session_maker = None
 

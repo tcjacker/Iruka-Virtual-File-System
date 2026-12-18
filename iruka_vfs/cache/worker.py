@@ -21,16 +21,25 @@ def ensure_mem_cache_worker(engine: Engine) -> None:
         state.mem_cache_session_maker = sessionmaker(bind=engine, autoflush=False, autocommit=False, class_=Session)
         import threading
 
-        worker = threading.Thread(target=mem_cache_flush_worker, name="vfs-mem-cache-flush-worker", daemon=True)
+        worker = threading.Thread(
+            target=mem_cache_flush_worker,
+            args=(state.worker_generation,),
+            name="vfs-mem-cache-flush-worker",
+            daemon=True,
+        )
         worker.start()
         state.mem_cache_worker_started = True
 
 
-def mem_cache_flush_worker() -> None:
+def mem_cache_flush_worker(generation: int | None = None) -> None:
     if state.mem_cache_session_maker is None:
         return
-    while True:
+    if generation is None:
+        generation = state.worker_generation
+    while state.worker_generation == generation:
         time.sleep(MEMORY_CACHE_FLUSH_INTERVAL_SECONDS)
+        if state.worker_generation != generation:
+            return
         with state.mem_cache_lock:
             dirty_ids = list(state.mem_cache_dirty_ids)[:MEMORY_CACHE_FLUSH_BATCH]
         if not dirty_ids:

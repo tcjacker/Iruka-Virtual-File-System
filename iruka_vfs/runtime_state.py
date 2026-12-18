@@ -26,6 +26,11 @@ ephemeral_command_id = 1_000_000_000
 ephemeral_patch_lock = threading.Lock()
 ephemeral_patch_id = 2_000_000_000
 
+# Bumped by configure_vfs_dependencies. A background worker remembers the value it was
+# started with and exits once it changes, so a reconfigured process is not left with
+# workers still acting on the previous store, engine or session maker.
+worker_generation = 0
+
 workspace_checkpoint_worker_started = False
 workspace_checkpoint_session_maker: sessionmaker | None = None
 redis_client_lock = threading.Lock()

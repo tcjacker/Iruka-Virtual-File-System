@@ -212,19 +212,18 @@ class RedisWorkspaceStateStore:
             base_key = client.get(workspace_latest_index_key(resolved_tenant_key, workspace_id))
         if not base_key:
             return None
-        return self.load_workspace_mirror(
-            WorkspaceStateRef(
-                tenant_key=resolved_tenant_key,
-                workspace_id=int(workspace_id),
-                scope_key=resolved_scope_key,
-            )
-        )
+        # Load from the key the index points at. When the lookup fell back to the
+        # latest-index (no scope given), that key belongs to the scope the mirror was
+        # stored under, which is not necessarily the default scope resolved above.
+        return self._load_mirror_at(str(base_key))
 
     def load_workspace_mirror(self, workspace_ref: WorkspaceStateRef) -> WorkspaceMirror | None:
+        return self._load_mirror_at(self._base_key(workspace_ref))
+
+    def _load_mirror_at(self, base_key: str) -> WorkspaceMirror | None:
         from iruka_vfs.mirror.keys import workspace_mirror_dirty_nodes_key, workspace_mirror_key, workspace_mirror_nodes_key
 
         client = self._client()
-        base_key = self._base_key(workspace_ref)
         raw_value = client.get(workspace_mirror_key(base_key))
         if not raw_value:
             return None
@@ -259,12 +258,44 @@ class RedisWorkspaceStateStore:
                 workspace_mirror_dirty_nodes_key(base_key),
                 _serialize_nodes_payload(mirror, dirty_node_ids),
             )
-        if _mirror_has_dirty_state(mirror):
+        dirty = _mirror_has_dirty_state(mirror)
+        self._apply_mirror_ttl(
+            client,
+            [
+                _workspace_index_key(workspace_ref.tenant_key, workspace_ref.workspace_id, workspace_ref.scope_key),
+                workspace_latest_index_key(workspace_ref.tenant_key, workspace_ref.workspace_id),
+                workspace_mirror_key(base_key),
+                workspace_mirror_nodes_key(base_key),
+                workspace_mirror_dirty_nodes_key(base_key),
+            ],
+            dirty=dirty,
+        )
+        if dirty:
             self.mark_workspace_dirty(workspace_ref)
             self.enqueue_workspace_checkpoint(workspace_ref)
         else:
             self.clear_workspace_dirty(workspace_ref)
         return workspace_ref
+
+    @staticmethod
+    def _apply_mirror_ttl(client, keys: list[str], *, dirty: bool) -> None:
+        """Let a clean mirror expire; keep one with unsaved changes until it is checkpointed.
+
+        A clean mirror can always be rebuilt from the repository, so letting it lapse only
+        costs a reload. A dirty one holds the only copy of its changes, so it never expires.
+        Every write renews the timer, so only idle workspaces lapse.
+        """
+        from iruka_vfs import constants
+
+        ttl = int(constants.VFS_REDIS_MIRROR_TTL_SECONDS)
+        if dirty or ttl <= 0:
+            if hasattr(client, "persist"):
+                for key in keys:
+                    client.persist(key)
+            return
+        if hasattr(client, "expire"):
+            for key in keys:
+                client.expire(key, ttl)
 
     def delete_workspace_mirror(
         self,

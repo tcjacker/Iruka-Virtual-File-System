@@ -26,6 +26,8 @@ VFS_OUTLINE_MAX_ENTRIES = int(os.getenv("VFS_OUTLINE_MAX_ENTRIES", "80"))
 VFS_REGEX_MAX_PATTERN_CHARS = int(os.getenv("VFS_REGEX_MAX_PATTERN_CHARS", "512"))
 VFS_REGEX_REJECT_NESTED_REPEAT = os.getenv("VFS_REGEX_REJECT_NESTED_REPEAT", "1") != "0"
 VFS_SEARCH_TIME_BUDGET_SECONDS = float(os.getenv("VFS_SEARCH_TIME_BUDGET_SECONDS", "5.0"))
+# How long a clean (fully checkpointed) mirror may sit in Redis untouched. 0 keeps it forever.
+VFS_REDIS_MIRROR_TTL_SECONDS = int(os.getenv("VFS_REDIS_MIRROR_TTL_SECONDS", str(7 * 24 * 3600)))
 VFS_FAILURE_LOG_MAX_CHARS = int(os.getenv("VFS_FAILURE_LOG_MAX_CHARS", "300"))
 VFS_ROOT = "/workspace"
 VFS_ACCESS_MODE_HOST = "host"

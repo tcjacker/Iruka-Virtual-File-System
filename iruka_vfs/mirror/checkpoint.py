@@ -218,6 +218,16 @@ def _confirm_flushed_snapshot_locked(
 
     mirror_api.rebuild_workspace_mirror_indexes_locked(current)
 
+    # The dirty sets still name the temporary ids. Move them to the real ids, otherwise
+    # the discards below miss and a workspace that ever created a node stays dirty forever.
+    # An id with no node behind it has nothing left to write, so it is dropped as well.
+    current.dirty_content_node_ids = {
+        remap.get(int(node_id), int(node_id)) for node_id in current.dirty_content_node_ids
+    } & set(current.nodes)
+    current.dirty_structure_node_ids = {
+        remap.get(int(node_id), int(node_id)) for node_id in current.dirty_structure_node_ids
+    } & set(current.nodes)
+
     for payload in flushed_payloads:
         node_id = int(payload["node_id"])
         current_node = current.nodes.get(node_id)
@@ -250,6 +260,7 @@ def ensure_workspace_checkpoint_worker(engine: Engine) -> None:
 
         worker = threading.Thread(
             target=workspace_checkpoint_worker,
+            args=(runtime_state.worker_generation,),
             name="vfs-workspace-checkpoint-worker",
             daemon=True,
         )
@@ -257,21 +268,34 @@ def ensure_workspace_checkpoint_worker(engine: Engine) -> None:
         runtime_state.workspace_checkpoint_worker_started = True
 
 
-def workspace_checkpoint_worker() -> None:
+def workspace_checkpoint_worker(generation: int | None = None) -> None:
     from iruka_vfs import service
     from iruka_vfs import workspace_mirror as mirror_api
 
     if runtime_state.workspace_checkpoint_session_maker is None:
         return
+    if generation is None:
+        generation = runtime_state.worker_generation
+
+    def superseded() -> bool:
+        return runtime_state.worker_generation != generation
 
     store = get_workspace_state_store()
-    while True:
+    while not superseded():
         try:
             workspace_ref = store.pop_checkpoint(timeout_seconds=max(int(MEMORY_CACHE_FLUSH_INTERVAL_SECONDS), 1))
         except Exception:
             continue
         if not workspace_ref:
             continue
+        if superseded():
+            # Dependencies were reconfigured while this worker waited: hand the request
+            # back untouched and let the worker of the new configuration deal with it.
+            try:
+                store.requeue_checkpoint(workspace_ref)
+            except Exception:
+                pass
+            return
         try:
             if store.get_dead_letter_payload(workspace_ref):
                 store.clear_checkpoint_schedule(workspace_ref)

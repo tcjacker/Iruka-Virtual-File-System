@@ -284,6 +284,110 @@ class EphemeralRedisFlowTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "is closed"):
                 workspace.read_file(db, "/workspace/files/demo.txt")
 
+    def _without_background_checkpoints(self):
+        """Keep the checkpoint worker from starting, so only workspace.flush() persists."""
+        from contextlib import ExitStack
+        from unittest.mock import patch
+
+        from iruka_vfs import runtime_state
+
+        stack = ExitStack()
+        for module_name in ("iruka_vfs.mirror.checkpoint", "iruka_vfs.integrations.agent.shell"):
+            module = importlib.import_module(module_name)
+            stack.enter_context(patch.object(module, "ensure_workspace_checkpoint_worker", lambda engine: None))
+        runtime_state.workspace_checkpoint_session_maker = self.SessionLocal
+        return stack
+
+    def _mirror_keys(self, workspace_id: int) -> list[str]:
+        marker = f":workspace:{workspace_id}"
+        return [
+            str(key)
+            for key in self.redis_client.store
+            if marker in str(key) and str(key).rsplit(":", 1)[-1] in {"mirror", "mirror-nodes", "mirror-dirty-nodes"}
+        ]
+
+    def test_clean_mirror_expires_and_dirty_mirror_does_not(self) -> None:
+        from iruka_vfs import constants
+
+        workspace_row = VFSWorkspace(id=441, tenant_id="test-tenant", runtime_key="runtime:redis-ttl", metadata_json={})
+        workspace = create_workspace(
+            workspace=workspace_row,
+            tenant_id="test-tenant",
+            workspace_seed=build_workspace_seed(
+                runtime_key="runtime:redis-ttl",
+                tenant_id="test-tenant",
+                workspace_files={"/workspace/files/demo.txt": "hello"},
+            ),
+        )
+        with self._without_background_checkpoints(), self.SessionLocal() as db:
+            workspace.ensure(db, include_tree=False)
+            self.assertTrue(workspace.flush())
+            keys = self._mirror_keys(441)
+            self.assertTrue(keys)
+            ttls = {key: self.redis_client.ttl(key) for key in keys}
+            self.assertEqual(set(ttls.values()), {constants.VFS_REDIS_MIRROR_TTL_SECONDS}, ttls)
+
+            workspace.write(db, "/workspace/files/demo.txt", "changed")
+            ttls = {key: self.redis_client.ttl(key) for key in self._mirror_keys(441)}
+            self.assertEqual(set(ttls.values()), {-1}, ttls)
+
+            self.assertTrue(workspace.flush())
+            ttls = {key: self.redis_client.ttl(key) for key in self._mirror_keys(441)}
+            self.assertEqual(set(ttls.values()), {constants.VFS_REDIS_MIRROR_TTL_SECONDS}, ttls)
+            workspace.close(db)
+
+    def test_flush_without_a_db_session_finds_the_mirror_and_persists(self) -> None:
+        workspace_row = VFSWorkspace(id=443, tenant_id="test-tenant", runtime_key="runtime:redis-flush", metadata_json={})
+        workspace = create_workspace(
+            workspace=workspace_row,
+            tenant_id="test-tenant",
+            workspace_seed=build_workspace_seed(
+                runtime_key="runtime:redis-flush",
+                tenant_id="test-tenant",
+                workspace_files={"/workspace/files/demo.txt": "hello"},
+            ),
+        )
+        with self._without_background_checkpoints(), self.SessionLocal() as db:
+            workspace.write(db, "/workspace/files/demo.txt", "changed")
+            workspace.write(db, "/workspace/notes/new.md", "new")
+            self.assertTrue(workspace.flush())
+            # A second flush has nothing left to do: the first one cleared every dirty mark.
+            self.assertTrue(workspace.flush())
+            repositories = self.dependency_resolution.resolve_vfs_repositories()
+            stored = {
+                node.name: node.content_text
+                for node in repositories.node.list_workspace_nodes(db, 443, "test-tenant")
+                if node.node_type == "file"
+            }
+            self.assertEqual(stored, {"demo.txt": "changed", "new.md": "new"})
+            store = self.service_state.get_workspace_state_store()
+            mirror = store.get_workspace_mirror(443, tenant_key="test-tenant")
+            self.assertIsNotNone(mirror)
+            self.assertFalse(mirror.dirty_content_node_ids or mirror.dirty_structure_node_ids)
+            workspace.close(db)
+
+    def test_mirror_ttl_can_be_switched_off(self) -> None:
+        from unittest.mock import patch
+
+        from iruka_vfs import constants
+
+        workspace_row = VFSWorkspace(id=442, tenant_id="test-tenant", runtime_key="runtime:redis-nottl", metadata_json={})
+        workspace = create_workspace(
+            workspace=workspace_row,
+            tenant_id="test-tenant",
+            workspace_seed=build_workspace_seed(
+                runtime_key="runtime:redis-nottl",
+                tenant_id="test-tenant",
+                workspace_files={"/workspace/files/demo.txt": "hello"},
+            ),
+        )
+        with self.SessionLocal() as db, patch.object(constants, "VFS_REDIS_MIRROR_TTL_SECONDS", 0):
+            workspace.ensure(db, include_tree=False)
+            self.assertTrue(workspace.flush())
+            ttls = {key: self.redis_client.ttl(key) for key in self._mirror_keys(442)}
+            self.assertEqual(set(ttls.values()), {-1}, ttls)
+            workspace.close(db)
+
     def test_single_command_chain_reads_back_redis_persisted_edit(self) -> None:
         workspace = VFSWorkspace(id=403, tenant_id="test-tenant", runtime_key="runtime:e2e-403", metadata_json={})
         runtime_seed = RuntimeSeed(
