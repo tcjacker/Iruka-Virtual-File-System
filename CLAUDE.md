@@ -25,7 +25,7 @@ There is no linter or formatter configured. For behavioural changes, run the sui
 
 CI (`.github/workflows/ci.yml`) runs compileall, the suite and the standalone demo on Python 3.11–3.13, plus the two integration files against PostgreSQL 16 and Redis 7 service containers.
 
-A test that asserts on dirty state or key TTLs must keep the checkpoint worker from starting, or the worker may flush between two assertions: see `_without_background_checkpoints` in `tests/test_ephemeral_redis_flow.py`.
+A test that asserts on dirty state or key TTLs must keep the checkpoint worker from starting, or the worker may flush between two assertions: use `without_background_checkpoints` from `tests/support.py`.
 
 `scripts/` holds PostgreSQL benchmarks and profilers that need a real database and Redis. `sql/virtual_fs_pg_search_indexes.sql` is the optional Postgres search index DDL.
 

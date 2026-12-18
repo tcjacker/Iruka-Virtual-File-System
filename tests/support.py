@@ -166,3 +166,23 @@ def configure_test_dependencies(*, runtime_profile: str = "persistent") -> None:
             runtime_profile=runtime_profile,
         )
     )
+
+
+def without_background_checkpoints(session_maker):
+    """Keep the checkpoint worker from starting, so only an explicit flush persists.
+
+    A test that asserts on dirty state or key TTLs needs this: otherwise the worker may
+    flush between two assertions. Returns an ExitStack; close it (addCleanup) when done.
+    """
+    import importlib
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    from iruka_vfs import runtime_state
+
+    stack = ExitStack()
+    for module_name in ("iruka_vfs.mirror.checkpoint", "iruka_vfs.integrations.agent.shell"):
+        module = importlib.import_module(module_name)
+        stack.enter_context(patch.object(module, "ensure_workspace_checkpoint_worker", lambda engine: None))
+    runtime_state.workspace_checkpoint_session_maker = session_maker
+    return stack

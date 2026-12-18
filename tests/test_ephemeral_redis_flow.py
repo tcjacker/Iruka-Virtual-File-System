@@ -14,6 +14,7 @@ from iruka_vfs.dependencies import VFSDependencies, configure_vfs_dependencies
 from iruka_vfs.runtime_seed import RuntimeSeed
 from iruka_vfs.sqlalchemy_models import Base, VFSFileNode, VFSShellCommand, VFSShellSession, VFSWorkspace
 from tests.support import InMemoryRedis
+from tests.support import without_background_checkpoints as _no_background_checkpoints
 
 
 def _reload(module_name: str):
@@ -88,6 +89,7 @@ class EphemeralRedisFlowTest(unittest.TestCase):
         return logs
 
     def test_ephemeral_redis_flow_bootstrap_edit_and_command_logging(self) -> None:
+        self.addCleanup(_no_background_checkpoints(self.SessionLocal).close)
         workspace = VFSWorkspace(id=401, tenant_id="test-tenant", runtime_key="runtime:e2e-401", metadata_json={})
         runtime_seed = RuntimeSeed(
             runtime_key="runtime:e2e-401",
@@ -418,6 +420,7 @@ class EphemeralRedisFlowTest(unittest.TestCase):
             self.assertEqual(result["stdout"], "edited 1 occurrence(s) in /workspace/files/demo.txt -> version 2\nhello-redis")
 
     def test_high_level_flush_workspace_uses_active_scope(self) -> None:
+        self.addCleanup(_no_background_checkpoints(self.SessionLocal).close)
         workspace = VFSWorkspace(id=402, tenant_id="test-tenant", runtime_key="runtime:e2e-402", metadata_json={})
         runtime_seed = RuntimeSeed(
             runtime_key="runtime:e2e-402",
