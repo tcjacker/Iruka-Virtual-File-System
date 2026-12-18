@@ -136,6 +136,25 @@ with workspace.agent_session(db) as shell:
 
 后台落盘失败现在会在 `iruka_vfs.mirror.checkpoint` 上记录日志：每次重试一条 WARNING，进入死信时一条 ERROR。
 
+### Redis 键过期
+
+使用 Redis 状态存储时，workspace 的镜像键在 `VFS_REDIS_MIRROR_TTL_SECONDS`（默认 7 天）内没有写入就会过期。没有调用 `close` 的 workspace 不会一直占着 Redis 内存。
+
+- 只有干净的镜像会过期。workspace 里还有未落盘的修改时，它的键不带 TTL，未保存的内容不会被丢掉。
+- 每次写入镜像都会重新计时。
+- `persistent` 模式下，过期的镜像会在下一次调用时从数据库重建。
+- `ephemeral-redis` 模式下，仓储在单个进程的内存里。过期之后只有那个进程还能重建这个 workspace，对其他进程来说它已经不存在。
+- 把该变量设为 `0`，镜像会一直保留到 `close`。
+
+结束一个 workspace 仍然应该调用 `workspace.close(db)`。过期只是给被遗弃的 workspace 兜底。
+
+### 会改变可观察行为的修复
+
+- 使用 Redis 存储时，`workspace.flush()` 可能按错误的 scope 查找镜像，找不到就直接返回 `True` 而什么都没写。现在它从索引指向的键加载镜像。
+- 落盘插入了新文件或目录之后，workspace 会一直保持“脏”状态，后台线程会不停地把它重新入队。现在脏标记会被清掉。
+- `write` 和 `edit` 全程持有 workspace 锁。后台落盘不会再插到需要创建父目录的 `write` 的两步之间（之前可能报 `invalid virtual parent`）。
+- `configure_vfs_dependencies` 现在会让上一套配置的后台线程退出。
+
 这些限额会改变已有宿主看到的行为：原来能成功的超过 8 MiB 的写入现在会失败，超过 100000 字符的输出会被截断，目录概览最多 80 行，嵌套重复的搜索模式会被拒绝。把对应变量设为 `0` 可以恢复原来的行为。
 
 ## Shell 新增能力

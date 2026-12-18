@@ -286,6 +286,18 @@ with workspace.agent_session(db) as shell:
 
 后台落盘失败现在会在 `iruka_vfs.mirror.checkpoint` 上记录日志：每次重试一条 WARNING，进入死信时一条 ERROR。
 
+### Redis 键过期
+
+使用 Redis 状态存储时，workspace 的镜像键在 `VFS_REDIS_MIRROR_TTL_SECONDS`（默认 7 天）内没有写入就会过期。没有调用 `close` 的 workspace 不会一直占着 Redis 内存。
+
+- 只有干净的镜像会过期。workspace 里还有未落盘的修改时，它的键不带 TTL，未保存的内容不会被丢掉。
+- 每次写入镜像都会重新计时。
+- `persistent` 模式下，过期的镜像会在下一次调用时从数据库重建。
+- `ephemeral-redis` 模式下，仓储在单个进程的内存里。过期之后只有那个进程还能重建这个 workspace，对其他进程来说它已经不存在。
+- 把该变量设为 `0`，镜像会一直保留到 `close`。
+
+结束一个 workspace 仍然应该调用 `workspace.close(db)`。过期只是给被遗弃的 workspace 兜底。
+
 ## 宿主文件 API
 
 除了 `workspace.run(...)` 以外，宿主也可以直接通过 Python API 管理虚拟 workspace 内的文件。
@@ -354,6 +366,22 @@ python examples/standalone_sqlite_demo.py
 - 内存版 fake Redis
 
 它会创建一个 workspace，注入初始文件，执行 `cat` 和 `edit`，然后 flush。
+
+测试：
+
+```bash
+pip install -e ".[dev]"
+python -m pytest -q
+```
+
+测试套件不需要数据库和 Redis。有两个文件跑在真实服务上，没有设置对应变量时会跳过：
+
+```bash
+VFS_TEST_DATABASE_URL=postgresql+psycopg://user:pass@localhost:5432/db python -m pytest tests/test_pgsql_integration.py
+VFS_TEST_REDIS_URL=redis://localhost:6379/0 python -m pytest tests/test_redis_integration.py
+```
+
+两者都使用临时的 schema 或键命名空间，跑完后清理。CI（`.github/workflows/ci.yml`）在 Python 3.11、3.12、3.13 上运行测试套件，并在 PostgreSQL 16 和 Redis 7 上运行这两个文件。
 
 更完整的页面 demo：
 

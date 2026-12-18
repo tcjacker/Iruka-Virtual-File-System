@@ -15,6 +15,7 @@ python -m pytest tests/test_workspace_converged_api.py -q        # one file
 python -m pytest tests/test_workspace_converged_api.py::SedRangeTest::test_sed_prints_inclusive_range
 
 VFS_TEST_DATABASE_URL=<postgres-url> python -m pytest tests/test_pgsql_integration.py   # skipped unless set
+VFS_TEST_REDIS_URL=<redis-url> python -m pytest tests/test_redis_integration.py         # skipped unless set
 
 python examples/standalone_sqlite_demo.py                        # end-to-end: SQLite + in-memory fake Redis
 python -m compileall iruka_vfs examples/standalone_sqlite_demo.py
@@ -22,7 +23,9 @@ python -m compileall iruka_vfs examples/standalone_sqlite_demo.py
 
 There is no linter or formatter configured. For behavioural changes, run the suite and the standalone demo.
 
-`tests/test_ephemeral_redis_flow.py` is flaky when the whole suite runs (roughly one run in five fails one of its tests, with errors like `virtual node not found` or a checkpoint ref from another workspace). The cause is the background checkpoint worker: it is a daemon thread started once per process, so one started by an earlier test keeps running against later tests' state. Re-run before assuming a change broke it; the file passes reliably on its own.
+CI (`.github/workflows/ci.yml`) runs compileall, the suite and the standalone demo on Python 3.11–3.13, plus the two integration files against PostgreSQL 16 and Redis 7 service containers.
+
+A test that asserts on dirty state or key TTLs must keep the checkpoint worker from starting, or the worker may flush between two assertions: see `_without_background_checkpoints` in `tests/test_ephemeral_redis_flow.py`.
 
 `scripts/` holds PostgreSQL benchmarks and profilers that need a real database and Redis. `sql/virtual_fs_pg_search_indexes.sql` is the optional Postgres search index DDL.
 
@@ -90,7 +93,8 @@ Workspace metadata carries `virtual_access_mode`: `host` or `agent`. `run_virtua
 ### Keys, tenancy, background threads
 
 - Store keys are `{namespace}:vfs:scope:{scope}:tenant:{tenant}:workspace:{id}:…` (`mirror/keys.py`). `scope` hashes the DB URL (or the engine identity for in-memory SQLite), so two databases sharing one Redis do not collide.
-- Three daemon workers start lazily and live for the process: async command-log writer (`service_ops/state.py`), checkpoint worker (`mirror/checkpoint.py`, started from `ensure`), memory-cache flusher (`cache/worker.py`). Each uses a sessionmaker bound to the engine of the first `db` it saw.
+- Three daemon workers start lazily: async command-log writer (`service_ops/state.py`), checkpoint worker (`mirror/checkpoint.py`, started from `ensure`), memory-cache flusher (`cache/worker.py`). Each uses a sessionmaker bound to the engine of the first `db` it saw. `configure_vfs_dependencies` bumps `runtime_state.worker_generation`; the checkpoint worker and cache flusher exit when they see it change (within one poll interval), and the next `ensure` starts new ones.
+- `RedisWorkspaceStateStore.set_workspace_mirror` gives the mirror keys a sliding TTL (`VFS_REDIS_MIRROR_TTL_SECONDS`, 7 days, `0` = never) only while the mirror is clean, and removes it while anything is dirty. Fake Redis clients without `expire`/`persist` are tolerated.
 - Tunables are `VFS_*` environment variables read once at import in `constants.py`. The limits in `limits.py` (file size, output cap, outline cap, search-pattern checks, search time budget) read them as `constants.X` at call time, so tests change them with `patch.object(constants, ...)`. A `WorkspaceLimitError` raised inside a shell command is turned into exit code 1 by `run_single_command`; from the host file API it propagates.
 - `run_virtual_bash(..., guidance="compact")` skips the outline and path guidance; `"full"` (default) still puts those fields both at the top level of the result and inside `artifacts`.
 

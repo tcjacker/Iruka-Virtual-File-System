@@ -136,6 +136,25 @@ The pattern check is a heuristic. It refuses some harmless patterns, and it does
 
 A failed background checkpoint now logs a WARNING on `iruka_vfs.mirror.checkpoint` for each retry and an ERROR when the workspace is dead-lettered.
 
+### Redis key expiry
+
+With a Redis state store, a workspace's mirror keys expire after `VFS_REDIS_MIRROR_TTL_SECONDS` (default 7 days) without a write. A workspace that was never closed therefore stops taking up Redis memory on its own.
+
+- Only a clean mirror expires. While a workspace holds changes that have not been checkpointed, its keys have no TTL, so unsaved work is never dropped.
+- Every write to the mirror renews the timer.
+- With the `persistent` profile an expired mirror is rebuilt from the database on the next call.
+- With `ephemeral-redis` the repository lives in one process's memory. After expiry, only that process can still rebuild the workspace; for any other process it is gone.
+- Set the variable to `0` to keep mirrors until `close`.
+
+`workspace.close(db)` is still the right way to end a workspace. Expiry is the safety net for the ones that were abandoned.
+
+### Fixes that change what you may observe
+
+- `workspace.flush()` with a Redis store could look up the mirror under the wrong scope, find nothing, and return `True` without writing. It now loads the mirror from the key the index points at.
+- After a checkpoint inserted new files or directories, the workspace stayed marked dirty for good, so the background worker kept re-queuing it. The dirty marks are now cleared.
+- `write` and `edit` run under the workspace lock from start to finish. A background checkpoint can no longer land between the steps of a `write` that creates parent directories (which could fail with `invalid virtual parent`).
+- `configure_vfs_dependencies` now stops the background workers of the previous configuration.
+
 These limits change behaviour for existing hosts: a write past 8 MiB that used to succeed now fails, output past 100000 characters is cut, the outline is cut at 80 lines, and nested-repetition search patterns are refused. Set the matching variable to `0` to get the old behaviour.
 
 ## Shell Additions

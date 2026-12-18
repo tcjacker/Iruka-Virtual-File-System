@@ -285,6 +285,18 @@ The pattern check is a heuristic. It refuses some harmless patterns, and it does
 
 A failed background checkpoint now logs a WARNING on `iruka_vfs.mirror.checkpoint` for each retry and an ERROR when the workspace is dead-lettered.
 
+### Redis key expiry
+
+With a Redis state store, a workspace's mirror keys expire after `VFS_REDIS_MIRROR_TTL_SECONDS` (default 7 days) without a write. A workspace that was never closed therefore stops taking up Redis memory on its own.
+
+- Only a clean mirror expires. While a workspace holds changes that have not been checkpointed, its keys have no TTL, so unsaved work is never dropped.
+- Every write to the mirror renews the timer.
+- With the `persistent` profile an expired mirror is rebuilt from the database on the next call.
+- With `ephemeral-redis` the repository lives in one process's memory. After expiry, only that process can still rebuild the workspace; for any other process it is gone.
+- Set the variable to `0` to keep mirrors until `close`.
+
+`workspace.close(db)` is still the right way to end a workspace. Expiry is the safety net for the ones that were abandoned.
+
 ## Host File API
 
 Besides `workspace.run(...)`, the host can manage virtual workspace files directly through Python APIs.
@@ -353,6 +365,22 @@ The demo uses:
 - an in-memory fake Redis
 
 It creates one workspace, seeds files into the VFS, runs `cat` and `edit`, and then flushes the workspace.
+
+## Tests
+
+```bash
+pip install -e ".[dev]"
+python -m pytest -q
+```
+
+The suite needs no database or Redis. Two files run against real services and are skipped unless their variable is set:
+
+```bash
+VFS_TEST_DATABASE_URL=postgresql+psycopg://user:pass@localhost:5432/db python -m pytest tests/test_pgsql_integration.py
+VFS_TEST_REDIS_URL=redis://localhost:6379/0 python -m pytest tests/test_redis_integration.py
+```
+
+Both use a throwaway schema or key namespace and remove it afterwards. CI (`.github/workflows/ci.yml`) runs the suite on Python 3.11, 3.12 and 3.13, and these two files against PostgreSQL 16 and Redis 7.
 
 Web demo:
 
