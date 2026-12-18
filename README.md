@@ -262,6 +262,29 @@ The in-memory command log keeps the newest `VFS_IN_MEMORY_COMMAND_LOG_MAX` entri
 On the host path, a successful `ensure(db)` also prepares the checkpoint persistence path used by later `workspace.flush()` calls.
 The handle also binds to the first real persistence target it sees. After the first successful `ensure/read/write/run` with a real DB session, the same workspace handle must not be reused against a different database target.
 
+## Limits And Result Size
+
+Every command result carries a workspace outline and path hints. They help an agent find files, and they cost tokens on every call. Two controls:
+
+- `guidance="compact"` on `workspace.run(...)`, `workspace.agent_session(...)`, `shell.run(...)`, or `workspace.bash(...)` leaves the outline and path hints out. The result keeps `stdout`, `stderr`, `exit_code`, `cwd`, the command's own `artifacts`, and the task-tracking fields (`task_guidance`, `verification_hint`, `modified_paths`). A typical pattern is one `"full"` call at the start of a turn and `"compact"` after that.
+- In `"full"` mode the outline stops at `VFS_OUTLINE_MAX_ENTRIES` lines and says so.
+
+Limits, all set through environment variables read at import; `0` disables a limit:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `VFS_MAX_FILE_BYTES` | 8 MiB | A write that would make a file larger fails. Host calls raise `WorkspaceLimitError` (a `ValueError`); shell commands exit 1 |
+| `VFS_COMMAND_MAX_OUTPUT_CHARS` | 100000 | Returned `stdout` / `stderr` are cut there, with a notice and `artifacts["output_truncated"]`. Pipes inside the command see the full text |
+| `VFS_OUTLINE_MAX_ENTRIES` | 80 | Lines in `workspace_outline` |
+| `VFS_REGEX_MAX_PATTERN_CHARS` | 512 | Longest `rg` / `grep` pattern |
+| `VFS_REGEX_REJECT_NESTED_REPEAT` | on | Rejects a repetition nested in a repeated group, such as `(a+)+` or `(.*a){20}` |
+| `VFS_SEARCH_TIME_BUDGET_SECONDS` | 5 | A search checks this deadline between lines and stops with exit 1 |
+| `VFS_FAILURE_LOG_MAX_CHARS` | 300 | Command and stderr length in the ERROR log line for a failed command |
+
+The pattern check is a heuristic. It refuses some harmless patterns, and it does not catch every slow one: overlapping alternatives such as `(a|aa)+$` pass, and the time budget cannot interrupt a match that is stuck inside a single line.
+
+A failed background checkpoint now logs a WARNING on `iruka_vfs.mirror.checkpoint` for each retry and an ERROR when the workspace is dead-lettered.
+
 ## Host File API
 
 Besides `workspace.run(...)`, the host can manage virtual workspace files directly through Python APIs.

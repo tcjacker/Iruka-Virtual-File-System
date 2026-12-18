@@ -113,6 +113,31 @@ with workspace.agent_session(db) as shell:
 
 `read_file`、`read_directory`、`file_tree` 在两种访问模式下都可用，不会切换模式。
 
+## 限额与返回值大小
+
+每条命令的返回值都带着目录概览和路径提示。它们帮助 agent 找文件，但每次调用都要花 token。有两个控制手段：
+
+- 在 `workspace.run(...)`、`workspace.agent_session(...)`、`shell.run(...)`、`workspace.bash(...)` 上传 `guidance="compact"`，返回值里就不带目录概览和路径提示，只保留 `stdout`、`stderr`、`exit_code`、`cwd`、命令自身的 `artifacts`，以及任务跟踪字段（`task_guidance`、`verification_hint`、`modified_paths`）。常见用法是一个回合开头用一次 `"full"`，之后都用 `"compact"`。
+- `"full"` 模式下，目录概览最多 `VFS_OUTLINE_MAX_ENTRIES` 行，超出时会注明。
+
+限额都通过环境变量设置，在 import 时读取；设为 `0` 表示关闭该项：
+
+| 变量 | 默认值 | 作用 |
+|---|---|---|
+| `VFS_MAX_FILE_BYTES` | 8 MiB | 会让文件超过此大小的写入失败。宿主调用抛 `WorkspaceLimitError`（`ValueError` 的子类），shell 命令退出码为 1 |
+| `VFS_COMMAND_MAX_OUTPUT_CHARS` | 100000 | 返回的 `stdout` / `stderr` 在此处截断，附带说明和 `artifacts["output_truncated"]`。命令内部的管道仍能看到完整文本 |
+| `VFS_OUTLINE_MAX_ENTRIES` | 80 | `workspace_outline` 的行数 |
+| `VFS_REGEX_MAX_PATTERN_CHARS` | 512 | `rg` / `grep` 模式的最大长度 |
+| `VFS_REGEX_REJECT_NESTED_REPEAT` | 开 | 拒绝“重复的分组里再嵌套重复”的模式，例如 `(a+)+`、`(.*a){20}` |
+| `VFS_SEARCH_TIME_BUDGET_SECONDS` | 5 | 搜索在行与行之间检查这个时限，超时后以退出码 1 停止 |
+| `VFS_FAILURE_LOG_MAX_CHARS` | 300 | 失败命令的 ERROR 日志里，命令和 stderr 的最大长度 |
+
+模式检查是启发式的。它会拒绝一些无害的模式，也拦不住所有慢模式：`(a|aa)+$` 这类分支重叠的模式能通过，而时限无法打断卡在单独一行里的匹配。
+
+后台落盘失败现在会在 `iruka_vfs.mirror.checkpoint` 上记录日志：每次重试一条 WARNING，进入死信时一条 ERROR。
+
+这些限额会改变已有宿主看到的行为：原来能成功的超过 8 MiB 的写入现在会失败，超过 100000 字符的输出会被截断，目录概览最多 80 行，嵌套重复的搜索模式会被拒绝。把对应变量设为 `0` 可以恢复原来的行为。
+
 ## Shell 新增能力
 
 - `sed -n 'START,ENDp' <file>` 打印闭区间行范围。不支持其他 `sed` 形式。

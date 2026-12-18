@@ -91,7 +91,8 @@ Workspace metadata carries `virtual_access_mode`: `host` or `agent`. `run_virtua
 
 - Store keys are `{namespace}:vfs:scope:{scope}:tenant:{tenant}:workspace:{id}:…` (`mirror/keys.py`). `scope` hashes the DB URL (or the engine identity for in-memory SQLite), so two databases sharing one Redis do not collide.
 - Three daemon workers start lazily and live for the process: async command-log writer (`service_ops/state.py`), checkpoint worker (`mirror/checkpoint.py`, started from `ensure`), memory-cache flusher (`cache/worker.py`). Each uses a sessionmaker bound to the engine of the first `db` it saw.
-- Tunables are `VFS_*` environment variables read once at import in `constants.py`.
+- Tunables are `VFS_*` environment variables read once at import in `constants.py`. The limits in `limits.py` (file size, output cap, outline cap, search-pattern checks, search time budget) read them as `constants.X` at call time, so tests change them with `patch.object(constants, ...)`. A `WorkspaceLimitError` raised inside a shell command is turned into exit code 1 by `run_single_command`; from the host file API it propagates.
+- `run_virtual_bash(..., guidance="compact")` skips the outline and path guidance; `"full"` (default) still puts those fields both at the top level of the result and inside `artifacts`.
 
 ### Concurrency contract
 
