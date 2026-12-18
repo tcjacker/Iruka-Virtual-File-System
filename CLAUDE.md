@@ -74,8 +74,9 @@ sqlalchemy_repo/, pgsql_repositories.py, in_memory_repositories.py   implementat
 
 Workspace metadata carries `virtual_access_mode`: `host` or `agent`. `run_virtual_bash` requires `agent`; host writes require `host`; host reads (`read_file`, `read_directory`, `file_tree`) work in both.
 
-- **Converged API** (recommended): `run`, `write`, `edit`, `read_file`, `read_directory`, `file_tree`, `ensure` / `bootstrap_snapshot`, `refresh`, `flush`. `run`, `write`, and `edit` go through `VirtualWorkspace._run_with_mode`, which switches to the mode the action needs, runs it, and always restores `host`, flushing on each actual switch. If the restore fails, a failed action's exception wins (restore failure attached via `add_note`); a successful action raises the restore error.
-- **Deprecated tier** (warns, removal planned for 0.3, behaviour unchanged): `bash`, `enter_agent_mode`, `enter_host_mode`, `access_mode`, `write_file`, `tree`, `create_workspace_handle`, `VirtualWorkspaceHandle`. These expose the mode machine directly. Two things only this tier offers today: staying in `agent` mode across many commands without a flush per command (the benchmarks in `scripts/` rely on it), and `write_file(overwrite=False)` returning a conflict payload instead of overwriting.
+- **Converged API** (recommended): `run`, `agent_session`, `write`, `edit`, `read_file`, `read_directory`, `file_tree`, `ensure` / `bootstrap_snapshot`, `refresh`, `flush`. `run`, `agent_session`, `write`, and `edit` go through `VirtualWorkspace._mode_scope`, which switches to the mode the body needs, runs it, and always restores `host`, flushing on each actual switch. If the restore fails, a failed body's exception wins (restore failure attached via `add_note`); a successful body raises the restore error. `run` pays the switch per command; `agent_session` pays it once for a batch.
+- **Explicit tier** (supported): `enter_agent_mode`, `bash`, `enter_host_mode`. Needed when an agent turn spans several requests or DB sessions, so no `with agent_session` block can stay open — `examples/vfs_web_demo.py` and the benchmarks in `scripts/` work this way. The caller must restore `host` mode itself.
+- **Deprecated** (warn, removal planned for 0.3, behaviour unchanged): `access_mode`, `write_file`, `tree`, `create_workspace_handle`, `VirtualWorkspaceHandle`.
 
 ### Command execution
 
@@ -101,5 +102,5 @@ One workspace is one agent's execution context. The host must serialize calls on
 - Prefer absolute imports. Package `__init__.py` files re-export through explicit `__all__`.
 - Tests are `unittest.TestCase` classes run under pytest. End-to-end behaviour is tested through the `ephemeral-local` profile with an in-memory SQLite engine; flush handles you create in `tearDown` so nothing is left queued for the shared checkpoint worker.
 - User-facing docs come in English and Chinese pairs (`README`, `HOST_ADAPTER`, `docs/api-upgrade-guide`, `docs/api_integration`); update both.
-- `docs/api_integration*.md`, `docs/architecture.md`, and `scripts/` still show the deprecated `bash` / `enter_agent_mode` / `write_file` calls.
+- `docs/api_integration*.md` and `docs/architecture.md` predate the converged API: they describe only the explicit tier and the deprecated `write_file`.
 - `AGENTS.md` says there is no `tests/` suite and calls `service.py` the main entry point; both are out of date.

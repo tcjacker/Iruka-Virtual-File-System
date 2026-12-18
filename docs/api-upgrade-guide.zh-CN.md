@@ -2,7 +2,7 @@
 
 [English](./api-upgrade-guide.md)
 
-本文说明如何把宿主集成迁移到收敛后的 `VirtualWorkspace` API。旧入口仍然可用，行为不变，只是会发出 `DeprecationWarning`，计划在 `0.3` 移除。
+本文说明如何把宿主集成迁移到收敛后的 `VirtualWorkspace` API。没有接口被删除。`write_file`、`tree`、`access_mode`、`create_workspace_handle`、`VirtualWorkspaceHandle` 行为不变，会发出 `DeprecationWarning`，计划在 `0.3` 移除。`enter_agent_mode`、`bash`、`enter_host_mode` 没有弃用，它们作为显式层保留，用于跨多个请求的 agent 回合。
 
 ## 推荐公开路径
 
@@ -15,7 +15,8 @@ from iruka_vfs import build_workspace_seed, create_workspace
 - `workspace.ensure(db, *, include_tree=True)`：可选的预热步骤
 - `workspace.bootstrap_snapshot(db, *, include_tree=True, chunk_size=1000)`：与 `ensure` 结果相同，全新 workspace 按批插入
 - `workspace.run(db, raw_cmd)`
-- `workspace.write(db, path, content)`
+- `workspace.agent_session(db)`：上下文管理器，给出带 `run(raw_cmd, *, db=None)` 的 shell 对象
+- `workspace.write(db, path, content, *, overwrite=True)`
 - `workspace.edit(db, path, old_text, new_text, *, replace_all=False)`
 - `workspace.read_file(db, path)`
 - `workspace.read_directory(db, path, *, recursive=True)`
@@ -29,8 +30,9 @@ from iruka_vfs import build_workspace_seed, create_workspace
 |---|---|---|
 | `iruka_vfs.create_workspace_handle(...)` | `iruka_vfs.create_workspace(...)` | 参数相同 |
 | `iruka_vfs.VirtualWorkspaceHandle` | `iruka_vfs.VirtualWorkspace` | 同一个类 |
-| `workspace.enter_agent_mode(db); workspace.bash(db, cmd); workspace.enter_host_mode(db)` | `workspace.run(db, cmd)` | 返回 payload 相同，模式切换在内部完成 |
+| `workspace.enter_agent_mode(db); workspace.bash(db, cmd); workspace.enter_host_mode(db)` | 单条命令用 `workspace.run(db, cmd)`，多条命令用 `with workspace.agent_session(db) as shell:` | 返回 payload 相同，模式切换在内部完成。回合跨多个请求时仍可使用显式写法 |
 | `workspace.write_file(db, path, content, overwrite=True)` | `workspace.write(db, path, content)` | 返回 payload 不同，见下文 |
+| `workspace.write_file(db, path, content)` 后检查 `conflict` | `workspace.write(db, path, content, overwrite=False)` | 改为抛 `FileExistsError`，不再返回冲突 payload |
 | `workspace.access_mode(db)` | 删除 | 宿主不应依赖模式状态机 |
 | `workspace.tree(db)` | `workspace.file_tree(db)` 或 `workspace.ensure(db, include_tree=True)["tree"]` | `file_tree` 返回结构化数据，`ensure` 返回渲染好的文本 |
 
@@ -47,17 +49,31 @@ from iruka_vfs import build_workspace_seed, create_workspace
 
 两种情况都会记录一条 `workspace mode recovery failed` 日志，包含 `workspace_id`、`tenant_id`、`original_mode`、`target_mode`、`action_name` 和异常类型。
 
-模式是 workspace 级状态。`run`、`write`、`edit` 不为同一 workspace 上的并发调用方提供隔离，调用需要保持串行。
+### `agent_session`
+
+```python
+with workspace.agent_session(db) as shell:
+    shell.run("cat /workspace/files/a.md")
+    shell.run("edit /workspace/files/a.md --find x --replace y")
+```
+
+进入时把 workspace 切到 `agent` 模式一次，退出时切回 `host` 一次，恢复规则与 `run` 相同。块内的命令之间没有模式切换和 flush。`shell.run(cmd, db=other_session)` 可以让某条命令使用另一个 DB session。块结束后再调用 shell 会抛 `RuntimeError`。
+
+不要在块内调用 `workspace.run`、`workspace.write`、`workspace.edit`：它们会把 workspace 切回 `host` 模式，下一次 `shell.run` 会抛 `PermissionError`。读取不受影响。
+
+`with` 块无法跨请求保持打开。如果一个 agent 回合跨越多个请求，在开始时调用 `enter_agent_mode(db)`，每条命令调用 `bash(db, cmd)`，结束时调用 `enter_host_mode(db)`；这种写法由宿主负责恢复 `host` 模式。
+
+模式是 workspace 级状态。`run`、`agent_session`、`write`、`edit` 不为同一 workspace 上的并发调用方提供隔离，调用需要保持串行。
 
 ### `write` 与 `write_file`
 
-`write_file(..., overwrite=False)` 在文件已存在时返回冲突 payload。`write` 总是整体替换文件，返回：
+`write_file(..., overwrite=False)` 在文件已存在时返回冲突 payload。`write` 默认整体替换文件，返回：
 
 ```python
 {"operation": "tool_write", "path": str, "version": int, "created": bool, "bytes_written": int}
 ```
 
-宿主依赖确认步骤的地方，继续使用 `write_file`。
+传 `overwrite=False` 时，文件已存在会抛 `FileExistsError`，文件保持不变。
 
 ### `edit`
 

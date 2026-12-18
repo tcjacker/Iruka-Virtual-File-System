@@ -117,7 +117,8 @@ Required constraints:
 - let the high-level methods own access-mode switching; they leave the workspace in `host` mode, and the switch is workspace-wide state, so it gives no isolation between concurrent callers
 - keep `workspace.flush()` as an explicit end-of-turn durability action
 - in Redis-backed profiles, treat Redis as the runtime source of truth and in-process mirror objects as transaction-local working objects
-- `workspace.write(...)` replaces existing files without asking; when overwrite must be an explicit confirmation step, use the deprecated `workspace.write_file(..., overwrite=True)` for host writes and `>|` for shell redirects
+- `workspace.write(...)` replaces existing files by default; pass `overwrite=False` when an existing file must not be replaced (it raises `FileExistsError`). Shell redirects need `>|` to overwrite
+- for an agent turn with many commands, use `with workspace.agent_session(db) as shell:` so the mode switch and flush happen once; use `enter_agent_mode` / `bash` / `enter_host_mode` only when the turn spans several requests
 - call `workspace.ensure(db)` before relying on host-side `workspace.flush()` durability, since it prepares the checkpoint persistence path
 - keep the persistence target stable for one workspace handle; do not reuse the same handle across different databases
 

@@ -203,16 +203,16 @@ def main() -> None:
         snapshot = workspace.ensure(db)
         print("tree:\n", snapshot.get("tree") or "")
 
-        # Agent side: shell-style commands.
-        read_result = workspace.run(db, "cat /workspace/files/demo_file.md")
-        print("cat stdout:\n", read_result["stdout"])
+        # Agent side: one agent turn, several shell-style commands.
+        with workspace.agent_session(db) as shell:
+            read_result = shell.run("cat /workspace/files/demo_file.md")
+            print("cat stdout:\n", read_result["stdout"])
 
-        edit_result = workspace.run(
-            db,
-            "edit /workspace/files/demo_file.md --find First --replace Rewritten",
-        )
-        print("edit exit_code:", edit_result["exit_code"])
-        print("edit stdout:\n", edit_result["stdout"])
+            edit_result = shell.run("edit /workspace/files/demo_file.md --find First --replace Rewritten")
+            print("edit exit_code:", edit_result["exit_code"])
+            print("edit stdout:\n", edit_result["stdout"])
+
+        # A single command outside a session.
         print("lines 2-2:\n", workspace.run(db, "sed -n '2,2p' /workspace/files/demo_file.md")["stdout"])
 
         # Host side: structured file API.

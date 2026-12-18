@@ -2,7 +2,7 @@
 
 [中文说明](./api-upgrade-guide.zh-CN.md)
 
-This guide covers moving host integrations onto the converged `VirtualWorkspace` API. The older entry points keep working and keep their behaviour; they emit `DeprecationWarning` and are scheduled for removal in `0.3`.
+This guide covers moving host integrations onto the converged `VirtualWorkspace` API. Nothing was removed. `write_file`, `tree`, `access_mode`, `create_workspace_handle`, and `VirtualWorkspaceHandle` keep their behaviour, emit `DeprecationWarning`, and are scheduled for removal in `0.3`. `enter_agent_mode`, `bash`, and `enter_host_mode` are not deprecated; they remain as the explicit tier for agent turns that span several requests.
 
 ## Recommended Public Path
 
@@ -15,7 +15,8 @@ Methods on the returned handle:
 - `workspace.ensure(db, *, include_tree=True)` — optional preflight
 - `workspace.bootstrap_snapshot(db, *, include_tree=True, chunk_size=1000)` — same as `ensure`, with batched inserts for a brand-new workspace
 - `workspace.run(db, raw_cmd)`
-- `workspace.write(db, path, content)`
+- `workspace.agent_session(db)` — context manager yielding a shell with `run(raw_cmd, *, db=None)`
+- `workspace.write(db, path, content, *, overwrite=True)`
 - `workspace.edit(db, path, old_text, new_text, *, replace_all=False)`
 - `workspace.read_file(db, path)`
 - `workspace.read_directory(db, path, *, recursive=True)`
@@ -29,8 +30,9 @@ Methods on the returned handle:
 |---|---|---|
 | `iruka_vfs.create_workspace_handle(...)` | `iruka_vfs.create_workspace(...)` | Same arguments |
 | `iruka_vfs.VirtualWorkspaceHandle` | `iruka_vfs.VirtualWorkspace` | Same class |
-| `workspace.enter_agent_mode(db); workspace.bash(db, cmd); workspace.enter_host_mode(db)` | `workspace.run(db, cmd)` | Same result payload; mode switching is internal |
+| `workspace.enter_agent_mode(db); workspace.bash(db, cmd); workspace.enter_host_mode(db)` | `workspace.run(db, cmd)` for one command, `with workspace.agent_session(db) as shell:` for several | Same result payload; mode switching is internal. The explicit sequence stays supported for turns spanning several requests |
 | `workspace.write_file(db, path, content, overwrite=True)` | `workspace.write(db, path, content)` | Different payload, see below |
+| `workspace.write_file(db, path, content)` then checking `conflict` | `workspace.write(db, path, content, overwrite=False)` | Raises `FileExistsError` instead of returning a conflict payload |
 | `workspace.access_mode(db)` | remove | Hosts should not depend on the mode state machine |
 | `workspace.tree(db)` | `workspace.file_tree(db)` or `workspace.ensure(db, include_tree=True)["tree"]` | `file_tree` is structured, `ensure` returns the rendered text |
 
@@ -47,17 +49,31 @@ If the switch back to `host` fails:
 
 Both cases log `workspace mode recovery failed` with `workspace_id`, `tenant_id`, `original_mode`, `target_mode`, `action_name`, and the exception types.
 
-The mode is workspace-wide state. `run`, `write`, and `edit` give no isolation between concurrent callers on the same workspace; keep calls serialized.
+### `agent_session`
+
+```python
+with workspace.agent_session(db) as shell:
+    shell.run("cat /workspace/files/a.md")
+    shell.run("edit /workspace/files/a.md --find x --replace y")
+```
+
+The workspace is switched to `agent` mode once on entry and back to `host` once on exit, with the same recovery rules as `run`. Commands inside the block run without a mode switch or flush between them. `shell.run(cmd, db=other_session)` runs one command on a different DB session. After the block the shell raises `RuntimeError`.
+
+Do not call `workspace.run`, `workspace.write`, or `workspace.edit` inside the block: they put the workspace back in `host` mode, and the next `shell.run` fails with `PermissionError`. Reads are fine.
+
+A `with` block cannot stay open across requests. For an agent turn that spans several requests, call `enter_agent_mode(db)` at the start, `bash(db, cmd)` per command, and `enter_host_mode(db)` at the end; restoring `host` mode is then the host's job.
+
+The mode is workspace-wide state. `run`, `agent_session`, `write`, and `edit` give no isolation between concurrent callers on the same workspace; keep calls serialized.
 
 ### `write` versus `write_file`
 
-`write_file(..., overwrite=False)` returns a conflict payload when the file exists. `write` always replaces the whole file and returns:
+`write_file(..., overwrite=False)` returns a conflict payload when the file exists. `write` replaces the whole file by default and returns:
 
 ```python
 {"operation": "tool_write", "path": str, "version": int, "created": bool, "bytes_written": int}
 ```
 
-Keep using `write_file` where the host relies on the confirmation step.
+With `overwrite=False`, `write` raises `FileExistsError` when the file exists and leaves it untouched.
 
 ### `edit`
 

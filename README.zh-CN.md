@@ -89,7 +89,8 @@ iruka_vfs_repo/
 - `iruka_vfs.create_workspace(...)`
 - `workspace.ensure(db)`
 - `workspace.run(db, "...")`
-- `workspace.write(db, path, content)`
+- `workspace.agent_session(db)`
+- `workspace.write(db, path, content, overwrite=True)`
 - `workspace.edit(db, path, old_text, new_text, replace_all=False)`
 - `workspace.read_file(db, path)` / `workspace.read_directory(db, path)`
 - `workspace.file_tree(db, path="/workspace")`
@@ -135,7 +136,16 @@ configure_vfs_dependencies(
 5. 宿主侧文件访问使用 `workspace.write(...)`、`workspace.edit(...)`、`workspace.read_file(...)`、`workspace.read_directory(...)`、`workspace.file_tree(...)`
 6. 在 turn 结束或明确持久化边界调用 `workspace.flush()`
 
-访问模式由高层 API 内部处理：`run` 会在执行命令前把 workspace 切到 `agent` 模式，执行后切回 `host` 模式，每次切换都会 flush。显式的 `enter_agent_mode` / `bash` / `enter_host_mode` 写法仍然可用，但已标记弃用，见 [docs/api-upgrade-guide.zh-CN.md](docs/api-upgrade-guide.zh-CN.md)。
+访问模式由高层 API 内部处理：`run` 会在执行命令前把 workspace 切到 `agent` 模式，执行后切回 `host` 模式，每次切换都会 flush。偶尔跑一条命令这样没问题。一个 agent 回合要跑很多条命令时，用会话把 agent 模式保持到整批结束，切换和 flush 只发生一次：
+
+```python
+with workspace.agent_session(db) as shell:
+    shell.run("cat /workspace/files/document_123.md")
+    shell.run("edit /workspace/files/document_123.md --find foo --replace bar")
+# 到这里已回到 host 模式，代码块抛异常时也一样
+```
+
+如果一个 agent 回合跨越多个请求或多个 DB session，无法用一个 `with` 块包住，就使用显式写法：`workspace.enter_agent_mode(db)` → 每条命令 `workspace.bash(db, "...")` → `workspace.enter_host_mode(db)`，此时由宿主负责切回。见 [docs/api-upgrade-guide.zh-CN.md](docs/api-upgrade-guide.zh-CN.md)。
 
 对 host 路径来说，`workspace.ensure(db)` 也会顺带初始化 `workspace.flush()` 所需的 checkpoint 持久化前置条件。正常先执行一次 `ensure(db)` 后，宿主不需要再手工初始化 checkpoint worker 状态。
 
@@ -239,7 +249,7 @@ workspace.flush()
 除了 `workspace.run(...)` 以外，宿主也可以直接通过 Python API 管理虚拟 workspace 内的文件。
 
 - `build_workspace_seed(..., workspace_files={path: content, ...})`
-- `workspace.write(db, path, content)`
+- `workspace.write(db, path, content, overwrite=True)`
 - `workspace.edit(db, path, old_text, new_text, replace_all=False)`
 - `workspace.read_file(db, path)`
 - `workspace.read_directory(db, path, recursive=True)`
@@ -259,7 +269,7 @@ workspace.flush()
 
 覆盖确认规则：
 
-- `workspace.write(...)` 总是直接覆盖；宿主需要确认步骤时，使用已弃用的 `workspace.write_file(...)`，它在目标文件已存在且 `overwrite=False` 时返回结构化冲突 payload
+- `workspace.write(...)` 默认覆盖已有文件；传 `overwrite=False` 时改为抛 `FileExistsError`，文件保持不变
 - shell redirect `>` 在目标文件已存在时也会失败，并返回结构化冲突 payload
 - shell redirect `>|` 才表示显式允许覆盖
 

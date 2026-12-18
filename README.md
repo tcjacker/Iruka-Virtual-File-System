@@ -86,7 +86,8 @@ Stable entry points:
 - `iruka_vfs.create_workspace(...)`
 - `workspace.ensure(db)`
 - `workspace.run(db, "...")`
-- `workspace.write(db, path, content)`
+- `workspace.agent_session(db)`
+- `workspace.write(db, path, content, overwrite=True)`
 - `workspace.edit(db, path, old_text, new_text, replace_all=False)`
 - `workspace.read_file(db, path)` / `workspace.read_directory(db, path)`
 - `workspace.file_tree(db, path="/workspace")`
@@ -132,7 +133,16 @@ The recommended way to integrate with an agent runtime is:
 5. Use `workspace.write(...)`, `workspace.edit(...)`, `workspace.read_file(...)`, `workspace.read_directory(...)`, and `workspace.file_tree(...)` for host-side file access
 6. Call `workspace.flush()` at an explicit durability boundary
 
-Access modes are handled for you: `run` switches the workspace to `agent` mode for the command and puts it back in `host` mode afterwards, flushing on each switch. The explicit `enter_agent_mode` / `bash` / `enter_host_mode` sequence still works but is deprecated; see [docs/api-upgrade-guide.md](docs/api-upgrade-guide.md).
+Access modes are handled for you: `run` switches the workspace to `agent` mode for the command and puts it back in `host` mode afterwards, flushing on each switch. That is fine for an occasional command. For an agent turn with many commands, hold agent mode for the whole batch so the switch and flush happen once:
+
+```python
+with workspace.agent_session(db) as shell:
+    shell.run("cat /workspace/files/document_123.md")
+    shell.run("edit /workspace/files/document_123.md --find foo --replace bar")
+# back in host mode here, also if the block raised
+```
+
+When one agent turn spans several requests or DB sessions and no single `with` block can stay open, use the explicit sequence `workspace.enter_agent_mode(db)` → `workspace.bash(db, "...")` per command → `workspace.enter_host_mode(db)`; the host is then responsible for switching back. See [docs/api-upgrade-guide.md](docs/api-upgrade-guide.md).
 
 For host-side durability, `workspace.ensure(db)` also initializes the checkpoint persistence precondition used by `workspace.flush()`. After a normal `ensure(db)`, the host path does not need to initialize checkpoint worker state manually.
 
@@ -239,7 +249,7 @@ The handle also binds to the first real persistence target it sees. After the fi
 Besides `workspace.run(...)`, the host can manage virtual workspace files directly through Python APIs.
 
 - `build_workspace_seed(..., workspace_files={path: content, ...})`
-- `workspace.write(db, path, content)`
+- `workspace.write(db, path, content, overwrite=True)`
 - `workspace.edit(db, path, old_text, new_text, replace_all=False)`
 - `workspace.read_file(db, path)`
 - `workspace.read_directory(db, path, recursive=True)`
@@ -259,7 +269,7 @@ Rules:
 
 Overwrite confirmation rules:
 
-- `workspace.write(...)` always replaces; when the host needs a confirmation step, use the deprecated `workspace.write_file(...)`, which returns a structured conflict payload when the target file already exists and `overwrite=False`
+- `workspace.write(...)` replaces an existing file by default; pass `overwrite=False` to get `FileExistsError` instead and leave the file untouched
 - shell redirect `>` also fails with a structured conflict payload when the target file already exists
 - shell redirect `>|` is the explicit overwrite form
 

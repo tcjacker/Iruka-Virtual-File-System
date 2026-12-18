@@ -116,7 +116,8 @@ workspace.flush()
 - 访问模式交给高层方法切换；它们结束后 workspace 处于 `host` 模式。模式是 workspace 级状态，不为并发调用方提供隔离
 - 把 `workspace.flush()` 作为显式的持久化动作
 - 在 Redis profile 下，把 Redis 视为运行态唯一事实来源，把进程内 mirror 对象视为事务内的临时工作对象
-- `workspace.write(...)` 会直接覆盖已有文件；需要把覆盖作为显式确认动作时，宿主写入用已弃用的 `workspace.write_file(..., overwrite=True)`，shell redirect 用 `>|`
+- `workspace.write(...)` 默认覆盖已有文件；不允许覆盖时传 `overwrite=False`（已存在会抛 `FileExistsError`）。shell redirect 要用 `>|` 才会覆盖
+- 一个 agent 回合有多条命令时，用 `with workspace.agent_session(db) as shell:`，模式切换和 flush 只发生一次；只有回合跨多个请求时才使用 `enter_agent_mode` / `bash` / `enter_host_mode`
 - 如果要依赖 host 路径的 `workspace.flush()` 落库，先确保已经执行过一次 `workspace.ensure(db)`，因为它会准备 checkpoint 持久化路径
 - 同一个 workspace handle 的持久层目标要保持稳定，不要跨不同数据库复用同一个 handle
 
