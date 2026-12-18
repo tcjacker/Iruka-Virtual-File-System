@@ -22,6 +22,7 @@ from iruka_vfs.runtime.logging_support import prepare_artifacts_for_log as prepa
 from iruka_vfs.runtime_seed import WorkspaceSeed
 from iruka_vfs.integrations.agent.guidance import (
     GUIDANCE_STATE_KEY,
+    assemble_compact_shell_guidance_payload,
     assemble_shell_guidance_payload,
     build_task_guidance,
 )
@@ -43,9 +44,15 @@ from iruka_vfs.workspace_mirror import (
     ensure_workspace_checkpoint_worker,
 )
 from iruka_vfs.integrations.agent.access_mode import assert_workspace_access_mode
+from iruka_vfs import constants
+from iruka_vfs.limits import cap_output, shorten_for_log
 
 
 logger = logging.getLogger(__name__)
+
+GUIDANCE_FULL = "full"
+GUIDANCE_COMPACT = "compact"
+GUIDANCE_MODES = frozenset({GUIDANCE_FULL, GUIDANCE_COMPACT})
 
 
 def _repositories():
@@ -67,9 +74,18 @@ def run_virtual_bash(
     *,
     workspace_seed: WorkspaceSeed,
     tenant_id: str | None = None,
+    guidance: str = GUIDANCE_FULL,
 ) -> dict[str, Any]:
+    """Run one command line.
+
+    ``guidance="full"`` (default) attaches the workspace outline and path hints to the
+    result; ``guidance="compact"`` leaves them out, which keeps the result small and
+    skips rendering the tree.
+    """
     from iruka_vfs import service
 
+    if guidance not in GUIDANCE_MODES:
+        raise ValueError(f"unsupported guidance mode: {guidance!r}; use one of {sorted(GUIDANCE_MODES)}")
     scope_key = workspace_scope_for_db(db)
     try:
         tenant_key = assert_workspace_tenant(workspace, tenant_id)
@@ -100,27 +116,42 @@ def run_virtual_bash(
         if result.exit_code != 0:
             logger.error(
                 "virtual bash command failed: cmd=%r exit_code=%s tenant_id=%s workspace_id=%s session_id=%s cwd=%s stderr=%r",
-                raw_cmd,
+                shorten_for_log(raw_cmd),
                 result.exit_code,
                 tenant_key,
                 workspace.id,
                 session.id,
                 cwd_path,
-                result.stderr,
+                shorten_for_log(result.stderr),
             )
-        workspace_outline = service.render_virtual_tree(db, workspace.id, max_depth=3)
-        path_guidance = build_workspace_path_guidance(
-            service,
-            db,
-            workspace,
-            workspace_outline=workspace_outline,
-        )
-        shell_guidance = assemble_shell_guidance_payload(
-            dict(result.artifacts or {}),
-            workspace_outline=workspace_outline,
-            path_guidance=path_guidance,
-            task_guidance=task_guidance,
-        )
+        base_artifacts = dict(result.artifacts or {})
+        returned_stdout, stdout_cut = cap_output(result.stdout)
+        returned_stderr, stderr_cut = cap_output(result.stderr)
+        if stdout_cut or stderr_cut:
+            base_artifacts["output_truncated"] = {
+                key: value for key, value in (("stdout", stdout_cut), ("stderr", stderr_cut)) if value
+            }
+        if guidance == GUIDANCE_COMPACT:
+            shell_guidance = assemble_compact_shell_guidance_payload(base_artifacts, task_guidance=task_guidance)
+        else:
+            workspace_outline = service.render_virtual_tree(
+                db,
+                workspace.id,
+                max_depth=3,
+                max_entries=constants.VFS_OUTLINE_MAX_ENTRIES,
+            )
+            path_guidance = build_workspace_path_guidance(
+                service,
+                db,
+                workspace,
+                workspace_outline=workspace_outline,
+            )
+            shell_guidance = assemble_shell_guidance_payload(
+                base_artifacts,
+                workspace_outline=workspace_outline,
+                path_guidance=path_guidance,
+                task_guidance=task_guidance,
+            )
         log_stdout, stdout_meta = truncate_for_log(result.stdout, VFS_COMMAND_LOG_MAX_STDOUT_CHARS)
         log_stderr, stderr_meta = truncate_for_log(result.stderr, VFS_COMMAND_LOG_MAX_STDERR_CHARS)
         result_artifacts = shell_guidance.artifacts
@@ -160,8 +191,8 @@ def run_virtual_bash(
     return {
         "session_id": int(mirror.session_id),
         "command_id": command_id,
-        "stdout": result.stdout,
-        "stderr": result.stderr,
+        "stdout": returned_stdout,
+        "stderr": returned_stderr,
         "exit_code": result.exit_code,
         "artifacts": result_artifacts,
         "cwd": cwd_path,

@@ -75,10 +75,15 @@ class AgentShell:
 
     workspace: "VirtualWorkspace"
     db: Session
+    guidance: str = "full"
     closed: bool = field(default=False, init=False)
 
-    def run(self, raw_cmd: str, *, db: Session | None = None) -> dict[str, Any]:
-        """Run one command line. Pass ``db`` to use a different session for this command."""
+    def run(self, raw_cmd: str, *, db: Session | None = None, guidance: str | None = None) -> dict[str, Any]:
+        """Run one command line.
+
+        Pass ``db`` to use a different session for this command, and ``guidance`` to
+        override the session's guidance mode for it.
+        """
         from iruka_vfs import service
 
         if self.closed:
@@ -91,6 +96,7 @@ class AgentShell:
             raw_cmd,
             workspace_seed=self.workspace.workspace_seed,
             tenant_id=self.workspace.tenant_id,
+            guidance=guidance if guidance is not None else self.guidance,
         )
 
 
@@ -151,8 +157,11 @@ class VirtualWorkspace:
     # transitions; callers never switch modes themselves.
     # ------------------------------------------------------------------
 
-    def run(self, db: Session, raw_cmd: str) -> dict[str, Any]:
-        """Run one virtual shell command line and leave the workspace in host mode."""
+    def run(self, db: Session, raw_cmd: str, *, guidance: str = "full") -> dict[str, Any]:
+        """Run one virtual shell command line and leave the workspace in host mode.
+
+        ``guidance="compact"`` leaves the workspace outline and path hints out of the result.
+        """
         from iruka_vfs import service
 
         return self._run_with_mode(
@@ -165,6 +174,7 @@ class VirtualWorkspace:
                 raw_cmd,
                 workspace_seed=self.workspace_seed,
                 tenant_id=self.tenant_id,
+                guidance=guidance,
             ),
         )
 
@@ -268,7 +278,7 @@ class VirtualWorkspace:
         )
 
     @contextmanager
-    def agent_session(self, db: Session) -> Iterator[AgentShell]:
+    def agent_session(self, db: Session, *, guidance: str = "full") -> Iterator[AgentShell]:
         """Hold the workspace in agent mode for a batch of commands.
 
         ::
@@ -280,9 +290,11 @@ class VirtualWorkspace:
         The mode is switched once on entry and restored to host once on exit, also when
         the block raises. Do not call ``run``, ``write`` or ``edit`` on the workspace
         inside the block: they put it back in host mode and the next ``shell.run`` fails.
+        ``guidance`` sets the default for every command in the session; ``"compact"``
+        leaves the workspace outline and path hints out of each result.
         """
         with self._mode_scope(db, action_name="agent_session", target_mode=VFS_ACCESS_MODE_AGENT):
-            shell = AgentShell(workspace=self, db=db)
+            shell = AgentShell(workspace=self, db=db, guidance=guidance)
             try:
                 yield shell
             finally:
@@ -370,7 +382,7 @@ class VirtualWorkspace:
     # responsible for switching back to host mode.
     # ------------------------------------------------------------------
 
-    def bash(self, db: Session, raw_cmd: str) -> dict[str, Any]:
+    def bash(self, db: Session, raw_cmd: str, *, guidance: str = "full") -> dict[str, Any]:
         from iruka_vfs import service
         self._assert_bound_db(db)
 
@@ -380,6 +392,7 @@ class VirtualWorkspace:
             raw_cmd,
             workspace_seed=self.workspace_seed,
             tenant_id=self.tenant_id,
+            guidance=guidance,
         )
 
     def refresh(self, db: Session, *, include_tree: bool = True) -> dict[str, Any]:

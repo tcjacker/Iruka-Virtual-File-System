@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from iruka_vfs.command_parser import parse_pipeline_and_redirect_detailed, split_chain
 from iruka_vfs.models import VirtualCommandResult
+from iruka_vfs.limits import WorkspaceLimitError, search_time_budget
 
 
 HELP_TEXT = """Virtual workspace shell
@@ -102,6 +103,14 @@ def run_command_chain(db: Session, session, raw_cmd: str) -> VirtualCommandResul
 
 
 def run_single_command(db: Session, session, cmd: str) -> VirtualCommandResult:
+    try:
+        with search_time_budget():
+            return _run_single_command(db, session, cmd)
+    except WorkspaceLimitError as exc:
+        return VirtualCommandResult("", str(exc), 1, {"limit_error": str(exc)})
+
+
+def _run_single_command(db: Session, session, cmd: str) -> VirtualCommandResult:
     from iruka_vfs import service
 
     parsed, parse_error = parse_pipeline_and_redirect_detailed(cmd)

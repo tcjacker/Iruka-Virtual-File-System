@@ -6,11 +6,13 @@ import re
 from sqlalchemy.orm import Session
 
 from iruka_vfs.constants import REGEX_META_CHARS
+from iruka_vfs.limits import check_search_deadline, check_search_pattern
 from iruka_vfs.integrations.agent.path_guidance import format_missing_path_error
 from iruka_vfs.models import VirtualCommandResult
 
 
 def safe_compile(pattern: str) -> re.Pattern[str] | None:
+    check_search_pattern(pattern)
     try:
         return re.compile(pattern)
     except re.error:
@@ -18,6 +20,7 @@ def safe_compile(pattern: str) -> re.Pattern[str] | None:
 
 
 def _line_matches(line: str, pattern: str, regex: re.Pattern[str] | None, *, invert_match: bool) -> bool:
+    check_search_deadline()
     hit = bool(regex.search(line)) if regex else pattern.lower() in line.lower()
     return not hit if invert_match else hit
 

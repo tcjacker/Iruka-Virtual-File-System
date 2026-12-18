@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import logging
 import time
 import traceback
 
@@ -16,6 +17,7 @@ from iruka_vfs.constants import (
     VFS_CHECKPOINT_RETRY_MAX_SECONDS,
 )
 from iruka_vfs.dependency_resolution import resolve_vfs_repositories
+from iruka_vfs.limits import shorten_for_log
 from iruka_vfs.models import WorkspaceMirror
 from iruka_vfs.service_ops.state import get_workspace_state_store
 from iruka_vfs import runtime_state
@@ -28,6 +30,9 @@ def mirror_has_dirty_state(mirror: WorkspaceMirror) -> bool:
         or mirror.dirty_session
         or mirror.dirty_workspace_metadata
     )
+
+
+logger = logging.getLogger(__name__)
 
 
 def _checkpoint_retry_delay_seconds(failure_count: int) -> float:
@@ -45,7 +50,31 @@ def _clear_checkpoint_failure_state(workspace_ref) -> None:
 def _record_checkpoint_failure(workspace_ref, *, reason: str, error_payload: dict[str, object]) -> tuple[bool, int]:
     store = get_workspace_state_store()
     failure_count = store.increment_retry_count(workspace_ref)
-    if failure_count >= max(int(VFS_CHECKPOINT_MAX_FAILURES), 1):
+    max_failures = max(int(VFS_CHECKPOINT_MAX_FAILURES), 1)
+    error_summary = shorten_for_log(
+        str(error_payload.get("error_message") or error_payload.get("error") or error_payload.get("error_type") or "")
+    )
+    if failure_count >= max_failures:
+        logger.error(
+            "workspace checkpoint dead-lettered: workspace_id=%s tenant_id=%s reason=%s failures=%s error=%s; "
+            "changes stay in the live mirror and are not persisted until workspace.flush() succeeds",
+            workspace_ref.workspace_id,
+            workspace_ref.tenant_key,
+            reason,
+            failure_count,
+            error_summary,
+        )
+    else:
+        logger.warning(
+            "workspace checkpoint failed, will retry: workspace_id=%s tenant_id=%s reason=%s failures=%s/%s error=%s",
+            workspace_ref.workspace_id,
+            workspace_ref.tenant_key,
+            reason,
+            failure_count,
+            max_failures,
+            error_summary,
+        )
+    if failure_count >= max_failures:
         store.add_dead_letter(workspace_ref)
         store.set_dead_letter_payload(
             workspace_ref,

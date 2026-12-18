@@ -127,6 +127,22 @@ def assemble_shell_guidance_payload(
     )
 
 
+def assemble_compact_shell_guidance_payload(
+    base_artifacts: dict[str, Any],
+    *,
+    task_guidance: TaskGuidanceBundle,
+) -> ShellGuidancePayload:
+    """Guidance without the workspace tree: the command's own artifacts plus task tracking."""
+    return ShellGuidancePayload(
+        artifacts=dict(base_artifacts),
+        response_fields={
+            "task_guidance": task_guidance.task_guidance,
+            "verification_hint": task_guidance.verification_hint,
+            "modified_paths": task_guidance.modified_paths,
+        },
+    )
+
+
 def _build_verification_hint(
     *,
     modified_paths: list[str],

@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from iruka_vfs.memory_cache import cache_metric_inc as _cache_metric_inc
 from iruka_vfs.memory_cache import update_cache_after_write as _update_cache_after_write
+from iruka_vfs.limits import check_file_size
 
 
 def get_or_create_session(db: Session, workspace_id: int):
@@ -154,6 +155,7 @@ def mkdir_parents(db: Session, session, raw_path: str) -> str:
 def get_or_create_child_file(db: Session, workspace_id: int, parent_id: int, name: str, content: str):
     from iruka_vfs import service
 
+    check_file_size(str(name), content)
     tenant_key = service._effective_tenant_key()
     mirror_node = service._mutate_workspace_mirror(
         workspace_id,
@@ -235,6 +237,7 @@ def _mutate_get_or_create_child_file(
 def write_file(db: Session, node, content: str, *, op: str) -> int:
     from iruka_vfs import service
 
+    check_file_size(str(getattr(node, "name", "") or "file"), content)
     next_version = service._mutate_workspace_mirror(
         int(node.workspace_id),
         tenant_key=getattr(node, "tenant_id", None),

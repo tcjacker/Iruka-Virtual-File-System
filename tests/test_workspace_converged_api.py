@@ -426,6 +426,186 @@ class CloseTest(ConvergedApiTestBase):
         self.assertEqual(kept, ["cmd 2", "cmd 3", "cmd 4"])
 
 
+class LimitsTest(ConvergedApiTestBase):
+    def test_compact_guidance_leaves_the_tree_out(self) -> None:
+        files = {f"/workspace/d{index % 5}/f{index}.md": "x\n" for index in range(40)}
+        handle = self._handle(1001, files)
+        with self.SessionLocal() as db:
+            full = handle.run(db, "pwd")
+            compact = handle.run(db, "pwd", guidance="compact")
+            self.assertEqual(compact["stdout"], "/workspace")
+            self.assertEqual(compact["exit_code"], 0)
+            for key in ("workspace_outline", "workspace_bootstrap", "unique_filename_index", "path_shortcuts"):
+                self.assertIn(key, full)
+                self.assertNotIn(key, compact)
+                self.assertNotIn(key, compact["artifacts"])
+            for key in ("task_guidance", "verification_hint", "modified_paths", "cwd", "session_id"):
+                self.assertIn(key, compact)
+            self.assertLess(len(repr(compact)) * 5, len(repr(full)))
+
+    def test_compact_guidance_still_tracks_modified_paths(self) -> None:
+        handle = self._handle(1002)
+        with self.SessionLocal() as db:
+            result = handle.run(db, "echo hi >> /workspace/files/demo.txt", guidance="compact")
+            self.assertEqual(result["modified_paths"], ["/workspace/files/demo.txt"])
+
+    def test_agent_session_guidance_default_and_override(self) -> None:
+        handle = self._handle(1003)
+        with self.SessionLocal() as db:
+            with handle.agent_session(db, guidance="compact") as shell:
+                self.assertNotIn("workspace_outline", shell.run("pwd"))
+                self.assertIn("workspace_outline", shell.run("pwd", guidance="full"))
+            with self.assertRaisesRegex(ValueError, "unsupported guidance mode"):
+                handle.run(db, "pwd", guidance="tiny")
+            self.assertEqual(self._mode(db, handle), "host")
+
+    def test_outline_is_cut_at_the_entry_limit(self) -> None:
+        from iruka_vfs import constants
+
+        files = {f"/workspace/d{index % 5}/f{index}.md": "x\n" for index in range(40)}
+        handle = self._handle(1004, files)
+        with self.SessionLocal() as db, patch.object(constants, "VFS_OUTLINE_MAX_ENTRIES", 6):
+            outline = handle.run(db, "pwd")["workspace_outline"].splitlines()
+        self.assertEqual(len(outline), 8)
+        self.assertEqual(outline[0], "/")
+        self.assertEqual(outline[-1], "... (outline limited to 6 entries; use ls or find to see the rest)")
+
+    def test_small_outline_is_not_marked_as_cut(self) -> None:
+        handle = self._handle(1005)
+        with self.SessionLocal() as db:
+            self.assertNotIn("outline limited", handle.run(db, "pwd")["workspace_outline"])
+
+    def test_command_output_is_capped(self) -> None:
+        from iruka_vfs import constants
+
+        handle = self._handle(1006, {"/workspace/big.txt": "0123456789" * 30})
+        with self.SessionLocal() as db, patch.object(constants, "VFS_COMMAND_MAX_OUTPUT_CHARS", 50):
+            result = handle.run(db, "cat /workspace/big.txt")
+            self.assertEqual(result["exit_code"], 0)
+            self.assertTrue(result["stdout"].startswith("0123456789" * 5 + "\n[output truncated: showing the first 50 of 300"))
+            self.assertEqual(
+                result["artifacts"]["output_truncated"],
+                {"stdout": {"total_chars": 300, "returned_chars": 50}},
+            )
+            piped = handle.run(db, "cat /workspace/big.txt | wc -l")
+            self.assertNotIn("output_truncated", piped["artifacts"])
+
+    def test_file_size_limit_applies_to_host_and_agent_writes(self) -> None:
+        from iruka_vfs import constants
+        from iruka_vfs.limits import WorkspaceLimitError
+
+        handle = self._handle(1007)
+        with self.SessionLocal() as db, patch.object(constants, "VFS_MAX_FILE_BYTES", 64):
+            with self.assertRaisesRegex(WorkspaceLimitError, "file too large"):
+                handle.write(db, "/workspace/new.txt", "x" * 65)
+            with self.assertRaises(FileNotFoundError):
+                handle.read_file(db, "/workspace/new.txt")
+            with self.assertRaisesRegex(WorkspaceLimitError, "file too large"):
+                handle.write(db, "/workspace/files/demo.txt", "汉" * 22)
+            handle.append(db, "/workspace/log.txt", "x" * 60)
+            with self.assertRaisesRegex(WorkspaceLimitError, "file too large"):
+                handle.append(db, "/workspace/log.txt", "y" * 5)
+            self.assertEqual(handle.read_file(db, "/workspace/log.txt"), "x" * 60)
+
+            result = handle.run(db, f"echo {'z' * 80} > /workspace/agent.txt; echo after")
+            self.assertEqual(result["exit_code"], 0)
+            self.assertIn("file too large", result["stderr"])
+            self.assertEqual(result["stdout"], "after")
+            grow = handle.run(db, "cat /workspace/log.txt >> /workspace/log.txt")
+            self.assertEqual(grow["exit_code"], 1)
+            self.assertIn("limit is 64 bytes", grow["stderr"])
+            self.assertEqual(handle.read_file(db, "/workspace/log.txt"), "x" * 60)
+            self.assertEqual(self._mode(db, handle), "host")
+
+    def test_nested_repetition_patterns_are_rejected_quickly(self) -> None:
+        import time
+
+        handle = self._handle(1008, {"/workspace/a.txt": "a" * 40 + "!\n"})
+        with self.SessionLocal() as db:
+            started = time.perf_counter()
+            for command in ("rg '(a+)+$' /workspace/a.txt", "grep -c '(a*)*b' /workspace/a.txt", "rg '(.*a){20}x' /workspace"):
+                with self.subTest(command=command):
+                    result = handle.run(db, command)
+                    self.assertEqual(result["exit_code"], 1)
+                    self.assertIn("search pattern rejected", result["stderr"])
+                    self.assertIn("limit_error", result["artifacts"])
+            self.assertLess(time.perf_counter() - started, 1.0)
+
+    def test_ordinary_patterns_still_work(self) -> None:
+        handle = self._handle(1009, {"/workspace/a.txt": "foo bar 2024\nbaz\nfoofoo\n[x]\n"})
+        with self.SessionLocal() as db:
+            for pattern, expected in [
+                ("fo+", "2"),
+                ("(foo|baz)+", "3"),
+                ("[0-9]{2,4}", "1"),
+                ("^b.*z$", "1"),
+                ("(foo){2}", "1"),
+                ("[x", "1"),
+            ]:
+                with self.subTest(pattern=pattern):
+                    result = handle.run(db, f"grep -c '{pattern}' /workspace/a.txt")
+                    self.assertEqual(result["stdout"].split(":")[-1], expected, result)
+
+    def test_overlong_pattern_is_rejected(self) -> None:
+        handle = self._handle(1010)
+        with self.SessionLocal() as db:
+            result = handle.run(db, f"rg '{'a' * 600}' /workspace")
+            self.assertEqual(result["exit_code"], 1)
+            self.assertIn("search pattern too long", result["stderr"])
+
+    def test_search_stops_at_the_time_budget(self) -> None:
+        from iruka_vfs import constants
+
+        handle = self._handle(1011, {"/workspace/a.txt": "line\n" * 50})
+        with self.SessionLocal() as db, patch.object(constants, "VFS_SEARCH_TIME_BUDGET_SECONDS", 1e-9):
+            result = handle.run(db, "rg line /workspace/a.txt")
+            self.assertEqual(result["exit_code"], 1)
+            self.assertIn("search stopped", result["stderr"])
+        with self.SessionLocal() as db:
+            self.assertEqual(handle.run(db, "rg -c line /workspace/a.txt")["exit_code"], 0)
+
+    def test_failed_command_log_does_not_carry_the_whole_command(self) -> None:
+        from iruka_vfs import constants
+
+        handle = self._handle(1012)
+        secret = "TOP-SECRET-TRANSCRIPT-LINE"
+        command = f"cat /workspace/{'p' * 120}/{secret}"
+        with self.SessionLocal() as db, patch.object(constants, "VFS_FAILURE_LOG_MAX_CHARS", 60):
+            with self.assertLogs("iruka_vfs.integrations.agent.shell", level="ERROR") as captured:
+                result = handle.run(db, command)
+        self.assertEqual(result["exit_code"], 1)
+        joined = "\n".join(captured.output)
+        self.assertIn("virtual bash command failed", joined)
+        self.assertIn("more chars]", joined)
+        self.assertNotIn(secret, joined)
+
+    def test_checkpoint_failures_are_logged(self) -> None:
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+
+        handle = self._handle(1013)
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            workspace_ref = get_workspace_state_store().workspace_ref(workspace_id=1013, tenant_key="test-tenant")
+            with self.assertLogs("iruka_vfs.mirror.checkpoint", level="WARNING") as captured:
+                dead = False
+                for _ in range(10):
+                    dead, _count = self.checkpoint._record_checkpoint_failure(
+                        workspace_ref,
+                        reason="unit-test",
+                        error_payload={"error_message": "database is gone"},
+                    )
+                    if dead:
+                        break
+            self.assertTrue(dead)
+            self.checkpoint._clear_checkpoint_failure_state(workspace_ref)
+        levels = [record.levelname for record in captured.records]
+        self.assertEqual(levels[-1], "ERROR")
+        self.assertIn("WARNING", levels)
+        self.assertIn("workspace_id=1013", captured.output[0])
+        self.assertIn("database is gone", captured.output[0])
+        self.assertIn("dead-lettered", captured.output[-1])
+
+
 class SedRangeTest(ConvergedApiTestBase):
     def test_sed_prints_inclusive_range(self) -> None:
         handle = self._handle(911)
