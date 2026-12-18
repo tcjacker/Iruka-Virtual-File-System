@@ -85,7 +85,11 @@ Stable entry points:
 - `iruka_vfs.configure_vfs_dependencies(...)`
 - `iruka_vfs.create_workspace(...)`
 - `workspace.ensure(db)`
-- `workspace.bash(db, "...")`
+- `workspace.run(db, "...")`
+- `workspace.write(db, path, content)`
+- `workspace.edit(db, path, old_text, new_text, replace_all=False)`
+- `workspace.read_file(db, path)` / `workspace.read_directory(db, path)`
+- `workspace.file_tree(db, path="/workspace")`
 - `workspace.flush()`
 - `iruka_vfs.service.snapshot_virtual_fs_cache_metrics()`
 
@@ -109,7 +113,7 @@ The recommended integration pattern is:
 1. Configure dependencies once at process startup
 2. Build one workspace handle for one agent
 3. Seed the workspace with `workspace_files`
-4. Call `workspace.bash(db, "...")` for command execution
+4. Call `workspace.run(db, "...")` for command execution
 5. Call `workspace.flush()` at a clear durability boundary
 
 See:
@@ -123,28 +127,30 @@ The recommended way to integrate with an agent runtime is:
 
 1. Configure dependencies once at process startup
 2. Build one `VirtualWorkspace` handle for one agent execution context
-3. Call `workspace.ensure(db)` before running commands
-4. Switch to agent mode with `workspace.enter_agent_mode(db)`
-5. Run commands with `workspace.bash(db, "...")`
-6. Switch back to host mode before direct host-side reads or writes
-7. Call `workspace.flush()` at an explicit durability boundary
+3. Optionally call `workspace.ensure(db)` to materialize the workspace up front (`workspace.bootstrap_snapshot(db)` does the same with batched inserts for seeds with many files)
+4. Run commands with `workspace.run(db, "...")`
+5. Use `workspace.write(...)`, `workspace.edit(...)`, `workspace.read_file(...)`, `workspace.read_directory(...)`, and `workspace.file_tree(...)` for host-side file access
+6. Call `workspace.flush()` at an explicit durability boundary
+
+Access modes are handled for you: `run` switches the workspace to `agent` mode for the command and puts it back in `host` mode afterwards, flushing on each switch. The explicit `enter_agent_mode` / `bash` / `enter_host_mode` sequence still works but is deprecated; see [docs/api-upgrade-guide.md](docs/api-upgrade-guide.md).
 
 For host-side durability, `workspace.ensure(db)` also initializes the checkpoint persistence precondition used by `workspace.flush()`. After a normal `ensure(db)`, the host path does not need to initialize checkpoint worker state manually.
 
-The virtual shell also provides a built-in `help` command. If the agent needs to re-check the supported surface at runtime, call `workspace.bash(db, "help")` and read `stdout` or `artifacts["supported_commands"]`. Each bash result also includes `workspace_outline`, `workspace_bootstrap`, `unique_filename_index`, `path_shortcuts`, and `discovery_hint` for path discovery, plus `task_guidance`, `verification_hint`, and `modified_paths` for long-horizon verification before the final answer. Parse failures also expose a structured `artifacts["parse_error"]` object, including explicit rewrite templates for unsupported multi-heredoc write chains.
+The virtual shell also provides a built-in `help` command. If the agent needs to re-check the supported surface at runtime, call `workspace.run(db, "help")` and read `stdout` or `artifacts["supported_commands"]`. Each bash result also includes `workspace_outline`, `workspace_bootstrap`, `unique_filename_index`, `path_shortcuts`, and `discovery_hint` for path discovery, plus `task_guidance`, `verification_hint`, and `modified_paths` for long-horizon verification before the final answer. Parse failures also expose a structured `artifacts["parse_error"]` object, including explicit rewrite templates for unsupported multi-heredoc write chains.
 
 Recommended minimal agent prompt:
 
 ```text
 You are in a virtual workspace, not a full OS shell.
 
-Use workspace.bash(db, "...") with only these commands:
-pwd, cd, ls, cat, find, rg, grep, status, verify, wc -l, mkdir, touch, cp, mv, rm, sort, basename, dirname, edit, patch, tree, xargs, echo, help
+Use workspace.run(db, "...") with only these commands:
+pwd, cd, ls, cat, find, rg, grep, status, verify, wc -l, mkdir, touch, cp, mv, rm, head, sort, sed -n 'START,ENDp', basename, dirname, edit, patch, tree, xargs, echo, help
 Use `ls -l` when you need type/size/version/mtime.
 When you know a filename but not its exact path, start with `find /workspace -name <name>`.
 When the path is unknown, prefer: `find /workspace -name <name>` -> `cat` -> `edit` / `patch`.
 When you need per-file match counts, prefer `grep -c <pattern> <path>` or `rg -c <pattern> <path>`.
 When you need line-numbered matches, prefer `grep -n <pattern> <path>`.
+To read part of a long file, use `sed -n 'START,ENDp' <file>` (inclusive line range; no other sed forms).
 For file-management steps, `cp`/`mv` are file-only, `rm` removes one file at a time, and `sort` is available for simple line sorting.
 
 Write rules:
@@ -172,14 +178,16 @@ The core call path is:
 
 ```text
 create_workspace(...)
-  -> sdk.workspace_factory.create_workspace_handle(...)
+  -> sdk.workspace_factory.create_workspace(...)
   -> VirtualWorkspace
 
-VirtualWorkspace.bash(...)
+VirtualWorkspace.run(...)
+  -> service.set_workspace_access_mode(mode="agent")
   -> service.run_virtual_bash(...)
   -> integrations.agent.shell.run_virtual_bash(...)
   -> mirror.mutation.execute_workspace_mirror_transaction(...)
   -> runtime.executor.run_command_chain(...)
+  -> service.set_workspace_access_mode(mode="host")
 
 VirtualWorkspace.flush()
   -> service.flush_workspace(...)
@@ -209,14 +217,12 @@ workspace = create_workspace(
 )
 
 workspace.ensure(db)
-conflict = workspace.write_file(db, "/workspace/docs/generated.md", "hello from host")
-if conflict.get("conflict"):
-    workspace.write_file(db, "/workspace/docs/generated.md", "hello from host", overwrite=True)
+workspace.write(db, "/workspace/docs/generated.md", "hello from host")
+workspace.edit(db, "/workspace/docs/generated.md", "hello", "hello again")
 content = workspace.read_file(db, "/workspace/docs/brief.md")
 files = workspace.read_directory(db, "/workspace/docs")
-workspace.enter_agent_mode(db)
-result = workspace.bash(db, "cat /workspace/files/document_123.md")
-workspace.enter_host_mode(db)
+tree = workspace.file_tree(db, "/workspace/docs")
+result = workspace.run(db, "cat /workspace/files/document_123.md")
 workspace.flush()
 ```
 
@@ -226,38 +232,40 @@ This facade is intentionally lightweight. It can be reused across turns for the 
 
 In Redis-backed profiles, Redis is the runtime source of truth. In-process mirror objects are only short-lived working objects inside one transaction or command chain.
 On the host path, a successful `ensure(db)` also prepares the checkpoint persistence path used by later `workspace.flush()` calls.
-The handle also binds to the first real persistence target it sees. After the first successful `ensure/read/write/bash` with a real DB session, the same workspace handle must not be reused against a different database target.
+The handle also binds to the first real persistence target it sees. After the first successful `ensure/read/write/run` with a real DB session, the same workspace handle must not be reused against a different database target.
 
 ## Host File API
 
-Besides `workspace.bash(...)`, the host can manage virtual workspace files directly through Python APIs.
+Besides `workspace.run(...)`, the host can manage virtual workspace files directly through Python APIs.
 
-- `create_workspace(..., workspace_files={path: content, ...})`
-- `workspace.write_file(db, path, content, overwrite=False)`
+- `build_workspace_seed(..., workspace_files={path: content, ...})`
+- `workspace.write(db, path, content)`
+- `workspace.edit(db, path, old_text, new_text, replace_all=False)`
 - `workspace.read_file(db, path)`
 - `workspace.read_directory(db, path, recursive=True)`
-- `workspace.enter_agent_mode(db)` / `workspace.enter_host_mode(db)`
+- `workspace.file_tree(db, path="/workspace")`
 
-Current access-mode rules:
+Rules:
 
 - Relative paths are resolved under `/workspace`
 - Parent directories are created automatically on write
 - Paths must stay under `/workspace`
+- `write(...)` creates the file or replaces its whole content, and returns `{operation, path, version, created, bytes_written}`
+- `edit(...)` requires `old_text` to match exactly once unless `replace_all=True`, and returns `{operation, path, version, replacements}`
 - `read_directory(...)` returns a `{virtual_path: content}` mapping
-- `write_file(...)` requires `host` mode
-- `write_file(...)` does not overwrite an existing file unless `overwrite=True`
-- `read_file(...)` and `read_directory(...)` are allowed in both `host` and `agent` mode
-- `workspace.bash(...)` requires `agent` mode
+- `file_tree(...)` returns nested `{path, name, type, children}` nodes, directories first
+- `read_file(...)`, `read_directory(...)`, and `file_tree(...)` work in both `host` and `agent` mode
+- `write(...)`, `edit(...)`, and `run(...)` switch access mode internally and leave the workspace in `host` mode
 
 Overwrite confirmation rules:
 
-- `workspace.write_file(...)` returns a structured conflict payload when the target file already exists and `overwrite=False`
+- `workspace.write(...)` always replaces; when the host needs a confirmation step, use the deprecated `workspace.write_file(...)`, which returns a structured conflict payload when the target file already exists and `overwrite=False`
 - shell redirect `>` also fails with a structured conflict payload when the target file already exists
 - shell redirect `>|` is the explicit overwrite form
 
 ## Workspace Lifecycle
 
-Treat one virtual workspace as the execution context for one agent. Reuse the same underlying workspace id across turns if needed, but do not issue concurrent `workspace.bash(db, "...")` calls against the same workspace from multiple requests or workers.
+Treat one virtual workspace as the execution context for one agent. Reuse the same underlying workspace id across turns if needed, but do not issue concurrent `workspace.run(db, "...")` calls against the same workspace from multiple requests or workers.
 
 Recommended rules:
 

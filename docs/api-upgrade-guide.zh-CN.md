@@ -1,0 +1,81 @@
+# API 升级指南
+
+[English](./api-upgrade-guide.md)
+
+本文说明如何把宿主集成迁移到收敛后的 `VirtualWorkspace` API。旧入口仍然可用，行为不变，只是会发出 `DeprecationWarning`，计划在 `0.3` 移除。
+
+## 推荐公开路径
+
+```python
+from iruka_vfs import build_workspace_seed, create_workspace
+```
+
+返回的 handle 上的方法：
+
+- `workspace.ensure(db, *, include_tree=True)`：可选的预热步骤
+- `workspace.bootstrap_snapshot(db, *, include_tree=True, chunk_size=1000)`：与 `ensure` 结果相同，全新 workspace 按批插入
+- `workspace.run(db, raw_cmd)`
+- `workspace.write(db, path, content)`
+- `workspace.edit(db, path, old_text, new_text, *, replace_all=False)`
+- `workspace.read_file(db, path)`
+- `workspace.read_directory(db, path, *, recursive=True)`
+- `workspace.file_tree(db, path="/workspace")`
+- `workspace.refresh(db)`
+- `workspace.flush()`
+
+## 新旧对照
+
+| 旧 API | 新 API | 说明 |
+|---|---|---|
+| `iruka_vfs.create_workspace_handle(...)` | `iruka_vfs.create_workspace(...)` | 参数相同 |
+| `iruka_vfs.VirtualWorkspaceHandle` | `iruka_vfs.VirtualWorkspace` | 同一个类 |
+| `workspace.enter_agent_mode(db); workspace.bash(db, cmd); workspace.enter_host_mode(db)` | `workspace.run(db, cmd)` | 返回 payload 相同，模式切换在内部完成 |
+| `workspace.write_file(db, path, content, overwrite=True)` | `workspace.write(db, path, content)` | 返回 payload 不同，见下文 |
+| `workspace.access_mode(db)` | 删除 | 宿主不应依赖模式状态机 |
+| `workspace.tree(db)` | `workspace.file_tree(db)` 或 `workspace.ensure(db, include_tree=True)["tree"]` | `file_tree` 返回结构化数据，`ensure` 返回渲染好的文本 |
+
+## 需要核对的行为差异
+
+### `run` 与 `bash`
+
+`bash` 要求 workspace 已经处于 `agent` 模式，并且不改动模式。`run` 会在需要时切到 `agent` 模式，执行命令，然后始终把 workspace 切回 `host` 模式，即使调用前它处于 `agent` 模式。每次实际发生的模式切换都会 flush，所以从 `host` 模式调用一次 `run` 会 flush 两次。
+
+如果切回 `host` 失败：
+
+- 命令本身也失败：抛出命令的异常，恢复失败信息通过 `add_note` 附加在上面
+- 命令成功：抛出恢复异常，因为“workspace 回到 `host` 模式”是接口契约的一部分
+
+两种情况都会记录一条 `workspace mode recovery failed` 日志，包含 `workspace_id`、`tenant_id`、`original_mode`、`target_mode`、`action_name` 和异常类型。
+
+模式是 workspace 级状态。`run`、`write`、`edit` 不为同一 workspace 上的并发调用方提供隔离，调用需要保持串行。
+
+### `write` 与 `write_file`
+
+`write_file(..., overwrite=False)` 在文件已存在时返回冲突 payload。`write` 总是整体替换文件，返回：
+
+```python
+{"operation": "tool_write", "path": str, "version": int, "created": bool, "bytes_written": int}
+```
+
+宿主依赖确认步骤的地方，继续使用 `write_file`。
+
+### `edit`
+
+```python
+{"operation": "tool_edit", "path": str, "version": int, "replacements": int}
+```
+
+`old_text` 默认必须恰好匹配一次，传 `replace_all=True` 才替换全部。文件不存在抛 `FileNotFoundError`；没有匹配或匹配多处抛 `ValueError`。
+
+### 读取
+
+`read_file`、`read_directory`、`file_tree` 在两种访问模式下都可用，不会切换模式。
+
+## Shell 新增能力
+
+- `sed -n 'START,ENDp' <file>` 打印闭区间行范围。不支持其他 `sed` 形式。
+- 退出码非零的命令会在 `iruka_vfs.integrations.agent.shell` logger 上以 `ERROR` 级别记录，包含命令、退出码、workspace、session、cwd 和 stderr。
+
+## 自定义仓储
+
+`NodeRepository` 新增 `bulk_create_nodes(db, *, tenant_key, workspace_id, payloads)`。内置的 SQLAlchemy、PostgreSQL 和内存仓储都已实现。宿主自带的仓储没有这个方法也能工作：`bootstrap_snapshot` 会退回到逐个调用 `create_node`。

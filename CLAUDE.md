@@ -1,0 +1,105 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+`iruka_vfs` is a Python 3.11+ library: a virtual filesystem runtime for agent-driven editing. A host application embeds it, gives an agent a `/workspace` tree, and lets it run a small set of shell-like commands against that tree. Live state is a per-workspace mirror held in a state store (Redis or in-process) and checkpointed to a repository (PostgreSQL/SQLAlchemy or in-memory).
+
+## Commands
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+
+python -m pytest -q                                              # whole suite, ~2s, no Redis or DB needed
+python -m pytest tests/test_workspace_converged_api.py -q        # one file
+python -m pytest tests/test_workspace_converged_api.py::SedRangeTest::test_sed_prints_inclusive_range
+
+VFS_TEST_DATABASE_URL=<postgres-url> python -m pytest tests/test_pgsql_integration.py   # skipped unless set
+
+python examples/standalone_sqlite_demo.py                        # end-to-end: SQLite + in-memory fake Redis
+python -m compileall iruka_vfs examples/standalone_sqlite_demo.py
+```
+
+There is no linter or formatter configured. For behavioural changes, run the suite and the standalone demo.
+
+`tests/test_ephemeral_redis_flow.py` is flaky when the whole suite runs (roughly one run in five fails one of its tests, with errors like `virtual node not found` or a checkpoint ref from another workspace). The cause is the background checkpoint worker: it is a daemon thread started once per process, so one started by an earlier test keeps running against later tests' state. Re-run before assuming a change broke it; the file passes reliably on its own.
+
+`scripts/` holds PostgreSQL benchmarks and profilers that need a real database and Redis. `sql/virtual_fs_pg_search_indexes.sql` is the optional Postgres search index DDL.
+
+## Architecture
+
+### Dependencies and runtime profiles
+
+The host calls `configure_vfs_dependencies(...)` once, usually with `build_profile_dependencies(settings=..., runtime_profile=...)`. `settings` needs `default_tenant_id`, `redis_key_namespace`, `redis_url`, `database_url`. ORM classes default to the ones in `sqlalchemy_models.py`; a host can pass its own.
+
+`dependency_resolution.py` turns the profile into two backends, each overridable explicitly (`repository_backend`, `workspace_state_backend`, or by passing `repositories` / `workspace_state_store` objects):
+
+| profile | repositories | workspace state store |
+|---|---|---|
+| `persistent` (default) | pgsql (`pgsql_repositories.py`, subclasses of `sqlalchemy_repo/`) | Redis |
+| `ephemeral-redis` | in-memory | Redis |
+| `ephemeral-local` | in-memory | local memory |
+
+Dependencies are resolved lazily (`_repositories()` helpers, module `__getattr__` in `service.py`), and the resolved repositories and store are cached in `runtime_state.py`. `configure_vfs_dependencies` clears that cache. Tests that switch profile also `importlib.reload` a fixed list of modules in `setUp` — copy that list (see `tests/test_ephemeral_local_flow.py`) or reuse the harness the way `tests/test_workspace_converged_api.py` does, rather than inventing a new setup.
+
+### `service.py` is a hub
+
+`service.py` re-exports nearly every internal helper under an underscore alias (`service._resolve_path`, `service._write_file`, `service._get_workspace_mirror`, …). Lower layers lazily `from iruka_vfs import service` inside functions and call through those aliases to avoid import cycles (`tests/test_import_cycles.py` guards this). Renaming or dropping an alias can break internal callers, and a test's `patch.object(service, "_x")` only takes effect where the code under test calls `service._x`.
+
+The flat modules `paths.py`, `memory_cache.py`, `sqlalchemy_repositories.py`, `command_runtime.py`, `workspace_mirror.py`, and `service_ops/access_mode.py` are thin re-exports of the subpackages.
+
+### Layers
+
+```text
+sdk/                  VirtualWorkspace handle + create_workspace factory (public surface)
+integrations/agent/   agent-facing shell entry, access modes, per-result guidance payloads
+service_ops/          bootstrap, host file API, process-level state (workers, store, redis client)
+runtime/              command execution: executor, fs commands, edit/patch, search, log shaping
+mirror/               WorkspaceMirror: context, keys, indexes, mutation transactions, checkpoint/flush
+workspace_state_store.py   RedisWorkspaceStateStore and LocalMemoryStateStore behind one Protocol
+pathing/, cache/      path resolution over the mirror; in-memory content cache
+sqlalchemy_repo/, pgsql_repositories.py, in_memory_repositories.py   implementations of repositories.py Protocols
+```
+
+`docs/architecture.md` has the full module tree and call paths.
+
+### Request flow
+
+1. `create_workspace(workspace=row, workspace_seed=build_workspace_seed(...))` returns a `VirtualWorkspace` holding the workspace row and a frozen `WorkspaceSeed` (`workspace_files` + metadata). It holds no DB session — every method takes the request's `db` — but it binds to the first persistence target it sees and rejects a different one later.
+2. `ensure` (`service_ops/bootstrap.py`) creates the root, `/workspace`, and seed files node by node, then `_finalize_workspace_bootstrap` writes metadata, opens the shell session, builds a `WorkspaceMirror` (`models.py`) and publishes it to the state store. `bootstrap_snapshot` does the same for a brand-new workspace with `NodeRepository.bulk_create_nodes`, one batch per tree level, and defers to `ensure` if nodes already exist. Seed files never overwrite existing content.
+3. Commands and file calls change the mirror only, through `mirror/mutation.py` (`mutate_workspace_mirror`, `execute_workspace_mirror_transaction`), which takes the store's workspace lock, reloads the mirror, applies the change, and writes it back. With a Redis store, Redis is the source of truth and in-process mirror objects live for one transaction. New nodes get negative temp ids until a checkpoint inserts them and remaps the ids.
+4. `mirror/checkpoint.py` persists dirty nodes, session, and metadata to the repository, from the debounced background worker or from `workspace.flush()`. Failures retry with backoff and end in a dead-letter set.
+
+### Access modes and the two API tiers
+
+Workspace metadata carries `virtual_access_mode`: `host` or `agent`. `run_virtual_bash` requires `agent`; host writes require `host`; host reads (`read_file`, `read_directory`, `file_tree`) work in both.
+
+- **Converged API** (recommended): `run`, `write`, `edit`, `read_file`, `read_directory`, `file_tree`, `ensure` / `bootstrap_snapshot`, `refresh`, `flush`. `run`, `write`, and `edit` go through `VirtualWorkspace._run_with_mode`, which switches to the mode the action needs, runs it, and always restores `host`, flushing on each actual switch. If the restore fails, a failed action's exception wins (restore failure attached via `add_note`); a successful action raises the restore error.
+- **Deprecated tier** (warns, removal planned for 0.3, behaviour unchanged): `bash`, `enter_agent_mode`, `enter_host_mode`, `access_mode`, `write_file`, `tree`, `create_workspace_handle`, `VirtualWorkspaceHandle`. These expose the mode machine directly. Two things only this tier offers today: staying in `agent` mode across many commands without a flush per command (the benchmarks in `scripts/` rely on it), and `write_file(overwrite=False)` returning a conflict payload instead of overwriting.
+
+### Command execution
+
+`integrations/agent/shell.run_virtual_bash` runs `runtime/executor.run_command_chain` inside a mirror transaction, then attaches guidance fields (`workspace_outline`, `task_guidance`, `modified_paths`, …) built in `integrations/agent/guidance.py` from each command's artifacts, and logs the command (asynchronously by default; non-zero exits also go to the module logger at ERROR).
+
+`command_parser.py` handles `&&`/`;` chains, pipes, `>`/`>|`/`>>` redirects, a single heredoc per command, and a few compatibility tails (`2>/dev/null`, `|| true`); anything else yields a structured `parse_error` artifact (`parse_errors.py`) with a rewrite suggestion.
+
+`exec_argv` is a hand-written dispatcher, not a real shell. Adding a command touches four places in `runtime/executor.py` and friends: the dispatcher branch, `HELP_TEXT`, the `supported_commands` list in the `help` branch (pinned by a test in `tests/test_ephemeral_local_flow.py`), and — if it reads or writes files — `_summarize_command` in `integrations/agent/guidance.py`, which decides from `artifacts["files"]` / `["path"]` whether the command counts as a read-back or a modification. Several commands accept only a narrow form (`sed` is only `sed -n 'START,ENDp' FILE`). Writes are rejected outside `/workspace`.
+
+### Keys, tenancy, background threads
+
+- Store keys are `{namespace}:vfs:scope:{scope}:tenant:{tenant}:workspace:{id}:…` (`mirror/keys.py`). `scope` hashes the DB URL (or the engine identity for in-memory SQLite), so two databases sharing one Redis do not collide.
+- Three daemon workers start lazily and live for the process: async command-log writer (`service_ops/state.py`), checkpoint worker (`mirror/checkpoint.py`, started from `ensure`), memory-cache flusher (`cache/worker.py`). Each uses a sessionmaker bound to the engine of the first `db` it saw.
+- Tunables are `VFS_*` environment variables read once at import in `constants.py`.
+
+### Concurrency contract
+
+One workspace is one agent's execution context. The host must serialize calls on a workspace and keep DB sessions request-scoped. Access mode is workspace-wide state, so the converged API's mode switching gives no isolation between concurrent callers. `workspace.flush()` is the explicit durability boundary at turn end.
+
+## Conventions
+
+- Host-specific concepts (conversations, documents, seed builders) stay out of this package; see `HOST_ADAPTER.md`.
+- Prefer absolute imports. Package `__init__.py` files re-export through explicit `__all__`.
+- Tests are `unittest.TestCase` classes run under pytest. End-to-end behaviour is tested through the `ephemeral-local` profile with an in-memory SQLite engine; flush handles you create in `tearDown` so nothing is left queued for the shared checkpoint worker.
+- User-facing docs come in English and Chinese pairs (`README`, `HOST_ADAPTER`, `docs/api-upgrade-guide`, `docs/api_integration`); update both.
+- `docs/api_integration*.md`, `docs/architecture.md`, and `scripts/` still show the deprecated `bash` / `enter_agent_mode` / `write_file` calls.
+- `AGENTS.md` says there is no `tests/` suite and calls `service.py` the main entry point; both are out of date.

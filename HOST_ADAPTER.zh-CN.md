@@ -33,8 +33,8 @@
 1. 解析 `tenant_id`、`runtime_key`、源记录 id 等宿主上下文
 2. 为一个 agent 构建一个 workspace 对象
 3. 把宿主内容物化到 `workspace_files`
-5. 在执行命令前调用 `workspace.ensure(db)`
-6. 对每条虚拟命令调用 `workspace.bash(db, "...")`
+5. 可选：先调用 `workspace.ensure(db)` 把 workspace 物化出来
+6. 对每条虚拟命令调用 `workspace.run(db, "...")`；宿主侧文件访问使用 `workspace.write(...)` / `workspace.edit(...)` / `workspace.read_file(...)` / `workspace.read_directory(...)` / `workspace.file_tree(...)`
 7. 在 turn 结束或其他明确的持久化边界调用 `workspace.flush()`
 
 不要把宿主专有业务模型直接暴露给 VFS API。
@@ -60,14 +60,10 @@ workspace = create_workspace(
 )
 
 workspace.ensure(db)
-conflict = workspace.write_file(db, "/workspace/docs/generated.md", "from host adapter")
-if conflict.get("conflict"):
-    workspace.write_file(db, "/workspace/docs/generated.md", "from host adapter", overwrite=True)
+workspace.write(db, "/workspace/docs/generated.md", "from host adapter")
 brief_text = workspace.read_file(db, "/workspace/docs/brief.md")
 doc_files = workspace.read_directory(db, "/workspace/docs")
-workspace.enter_agent_mode(db)
-result = workspace.bash(db, "edit /workspace/files/document_123.md --find foo --replace bar")
-workspace.enter_host_mode(db)
+result = workspace.run(db, "edit /workspace/files/document_123.md --find foo --replace bar")
 workspace.flush()
 ```
 
@@ -82,18 +78,20 @@ workspace.flush()
 
 ```text
 create_workspace(...)
-  -> sdk.workspace_factory.create_workspace_handle(...)
+  -> sdk.workspace_factory.create_workspace(...)
   -> VirtualWorkspace
 
 workspace.ensure(db)
   -> service.ensure_virtual_workspace(...)
   -> service_ops.bootstrap.ensure_virtual_workspace(...)
 
-workspace.bash(db, "...")
+workspace.run(db, "...")
+  -> service.set_workspace_access_mode(mode="agent")
   -> service.run_virtual_bash(...)
   -> integrations.agent.shell.run_virtual_bash(...)
   -> mirror.mutation.execute_workspace_mirror_transaction(...)
   -> runtime.executor.run_command_chain(...)
+  -> service.set_workspace_access_mode(mode="host")
 
 workspace.flush()
   -> service.flush_workspace(...)
@@ -114,12 +112,11 @@ workspace.flush()
 - 不要在同一个 workspace 上并发执行命令
 - 不要跨请求或跨线程共享一个活跃的 SQLAlchemy `Session`
 - 可复用对象里只保留 workspace 标识和文件绑定，不保留请求级运行时资源
-- 调用 `workspace.ensure(db)` 和 `workspace.bash(db, "...")` 时，总是传入当前请求的 DB session
-- 调用 `workspace.bash(db, "...")` 之前先切到 `agent` 模式
-- 需要宿主直接读写文件前，先切回 `host` 模式
+- 调用 `workspace.ensure(db)`、`workspace.run(db, "...")` 和文件方法时，总是传入当前请求的 DB session
+- 访问模式交给高层方法切换；它们结束后 workspace 处于 `host` 模式。模式是 workspace 级状态，不为并发调用方提供隔离
 - 把 `workspace.flush()` 作为显式的持久化动作
 - 在 Redis profile 下，把 Redis 视为运行态唯一事实来源，把进程内 mirror 对象视为事务内的临时工作对象
-- 把覆盖也视为显式确认动作：宿主写入用 `workspace.write_file(..., overwrite=True)`，shell redirect 用 `>|`
+- `workspace.write(...)` 会直接覆盖已有文件；需要把覆盖作为显式确认动作时，宿主写入用已弃用的 `workspace.write_file(..., overwrite=True)`，shell redirect 用 `>|`
 - 如果要依赖 host 路径的 `workspace.flush()` 落库，先确保已经执行过一次 `workspace.ensure(db)`，因为它会准备 checkpoint 持久化路径
 - 同一个 workspace handle 的持久层目标要保持稳定，不要跨不同数据库复用同一个 handle
 

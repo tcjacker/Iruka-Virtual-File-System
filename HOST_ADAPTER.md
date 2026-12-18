@@ -33,8 +33,8 @@ The host adapter should:
 1. Resolve host context such as `tenant_id`, `runtime_key`, and source record identifiers
 2. Build one workspace object for one agent
 3. Materialize host-side content into `workspace_files`
-5. Call `workspace.ensure(db)` before command execution
-6. Call `workspace.bash(db, "...")` for each virtual command
+5. Optionally call `workspace.ensure(db)` to materialize the workspace up front
+6. Call `workspace.run(db, "...")` for each virtual command, and `workspace.write(...)` / `workspace.edit(...)` / `workspace.read_file(...)` / `workspace.read_directory(...)` / `workspace.file_tree(...)` for host-side file access
 7. Call `workspace.flush()` at turn end or another explicit durability boundary
 
 The host adapter should not push host-only business models into VFS APIs.
@@ -60,14 +60,10 @@ workspace = create_workspace(
 )
 
 workspace.ensure(db)
-conflict = workspace.write_file(db, "/workspace/docs/generated.md", "from host adapter")
-if conflict.get("conflict"):
-    workspace.write_file(db, "/workspace/docs/generated.md", "from host adapter", overwrite=True)
+workspace.write(db, "/workspace/docs/generated.md", "from host adapter")
 brief_text = workspace.read_file(db, "/workspace/docs/brief.md")
 doc_files = workspace.read_directory(db, "/workspace/docs")
-workspace.enter_agent_mode(db)
-result = workspace.bash(db, "edit /workspace/files/document_123.md --find foo --replace bar")
-workspace.enter_host_mode(db)
+result = workspace.run(db, "edit /workspace/files/document_123.md --find foo --replace bar")
 workspace.flush()
 ```
 
@@ -82,18 +78,20 @@ The normal host-driven execution path is:
 
 ```text
 create_workspace(...)
-  -> sdk.workspace_factory.create_workspace_handle(...)
+  -> sdk.workspace_factory.create_workspace(...)
   -> VirtualWorkspace
 
 workspace.ensure(db)
   -> service.ensure_virtual_workspace(...)
   -> service_ops.bootstrap.ensure_virtual_workspace(...)
 
-workspace.bash(db, "...")
+workspace.run(db, "...")
+  -> service.set_workspace_access_mode(mode="agent")
   -> service.run_virtual_bash(...)
   -> integrations.agent.shell.run_virtual_bash(...)
   -> mirror.mutation.execute_workspace_mirror_transaction(...)
   -> runtime.executor.run_command_chain(...)
+  -> service.set_workspace_access_mode(mode="host")
 
 workspace.flush()
   -> service.flush_workspace(...)
@@ -115,12 +113,11 @@ Required constraints:
 - do not run concurrent commands on the same workspace
 - do not share one live SQLAlchemy `Session` across requests or threads
 - prefer storing only workspace identifiers and source bindings in a reusable adapter object
-- bind the current request's DB session when calling `workspace.ensure(db)` and `workspace.bash(db, "...")`
-- switch to `agent` mode before calling `workspace.bash(db, "...")`
-- switch back to `host` mode before direct host-side file reads or writes
+- bind the current request's DB session when calling `workspace.ensure(db)`, `workspace.run(db, "...")`, and the file methods
+- let the high-level methods own access-mode switching; they leave the workspace in `host` mode, and the switch is workspace-wide state, so it gives no isolation between concurrent callers
 - keep `workspace.flush()` as an explicit end-of-turn durability action
 - in Redis-backed profiles, treat Redis as the runtime source of truth and in-process mirror objects as transaction-local working objects
-- treat overwrite as an explicit confirmation step: `workspace.write_file(..., overwrite=True)` for host writes, `>|` for shell redirects
+- `workspace.write(...)` replaces existing files without asking; when overwrite must be an explicit confirmation step, use the deprecated `workspace.write_file(..., overwrite=True)` for host writes and `>|` for shell redirects
 - call `workspace.ensure(db)` before relying on host-side `workspace.flush()` durability, since it prepares the checkpoint persistence path
 - keep the persistence target stable for one workspace handle; do not reuse the same handle across different databases
 

@@ -88,7 +88,11 @@ iruka_vfs_repo/
 - `iruka_vfs.configure_vfs_dependencies(...)`
 - `iruka_vfs.create_workspace(...)`
 - `workspace.ensure(db)`
-- `workspace.bash(db, "...")`
+- `workspace.run(db, "...")`
+- `workspace.write(db, path, content)`
+- `workspace.edit(db, path, old_text, new_text, replace_all=False)`
+- `workspace.read_file(db, path)` / `workspace.read_directory(db, path)`
+- `workspace.file_tree(db, path="/workspace")`
 - `workspace.flush()`
 - `iruka_vfs.service.snapshot_virtual_fs_cache_metrics()`
 
@@ -112,7 +116,7 @@ configure_vfs_dependencies(
 1. 在进程启动时完成依赖配置
 2. 为一个 agent 创建一个 workspace 对象
 3. 通过 `workspace_files` 注入初始文件
-4. 通过 `workspace.bash(db, "...")` 执行命令
+4. 通过 `workspace.run(db, "...")` 执行命令
 5. 在明确的持久化边界调用 `workspace.flush()`
 
 更详细说明见：
@@ -126,23 +130,24 @@ configure_vfs_dependencies(
 
 1. 进程启动时调用 `configure_vfs_dependencies(...)`
 2. 为一个 agent / workspace 构造一个 `VirtualWorkspace`
-3. 在执行命令前调用 `workspace.ensure(db)`
-4. 调用 `workspace.enter_agent_mode(db)` 切到 agent 模式
-5. 用 `workspace.bash(db, "...")` 执行虚拟命令
-6. 宿主直读直写前切回 `workspace.enter_host_mode(db)`
-7. 在 turn 结束或明确持久化边界调用 `workspace.flush()`
+3. 可选：先调用 `workspace.ensure(db)` 把 workspace 物化出来（初始文件很多时用 `workspace.bootstrap_snapshot(db)`，效果相同但按批插入）
+4. 用 `workspace.run(db, "...")` 执行虚拟命令
+5. 宿主侧文件访问使用 `workspace.write(...)`、`workspace.edit(...)`、`workspace.read_file(...)`、`workspace.read_directory(...)`、`workspace.file_tree(...)`
+6. 在 turn 结束或明确持久化边界调用 `workspace.flush()`
+
+访问模式由高层 API 内部处理：`run` 会在执行命令前把 workspace 切到 `agent` 模式，执行后切回 `host` 模式，每次切换都会 flush。显式的 `enter_agent_mode` / `bash` / `enter_host_mode` 写法仍然可用，但已标记弃用，见 [docs/api-upgrade-guide.zh-CN.md](docs/api-upgrade-guide.zh-CN.md)。
 
 对 host 路径来说，`workspace.ensure(db)` 也会顺带初始化 `workspace.flush()` 所需的 checkpoint 持久化前置条件。正常先执行一次 `ensure(db)` 后，宿主不需要再手工初始化 checkpoint worker 状态。
 
-虚拟 shell 现在还提供内置 `help` 命令。如果 agent 运行时忘记支持哪些能力，可以直接执行 `workspace.bash(db, "help")`，读取返回的 `stdout` 或 `artifacts["supported_commands"]`。每次 bash 返回里也会带上 `workspace_outline`、`workspace_bootstrap`、`unique_filename_index`、`path_shortcuts` 和 `discovery_hint` 用于路径发现；同时还会带上 `task_guidance`、`verification_hint`、`modified_paths` 用于长链路任务的收尾核对。解析失败时还会暴露结构化的 `artifacts["parse_error"]`，其中也包含不支持的多 heredoc 写入链的改写模板。
+虚拟 shell 现在还提供内置 `help` 命令。如果 agent 运行时忘记支持哪些能力，可以直接执行 `workspace.run(db, "help")`，读取返回的 `stdout` 或 `artifacts["supported_commands"]`。每次 bash 返回里也会带上 `workspace_outline`、`workspace_bootstrap`、`unique_filename_index`、`path_shortcuts` 和 `discovery_hint` 用于路径发现；同时还会带上 `task_guidance`、`verification_hint`、`modified_paths` 用于长链路任务的收尾核对。解析失败时还会暴露结构化的 `artifacts["parse_error"]`，其中也包含不支持的多 heredoc 写入链的改写模板。
 
 推荐给 agent 注入的最小 prompt：
 
 ```text
 你当前处在虚拟 workspace 中，不是完整操作系统 shell。
 
-只能通过 workspace.bash(db, "...") 使用这些命令：
-pwd, cd, ls, cat, find, rg, grep, status, verify, wc -l, mkdir, touch, cp, mv, rm, sort, basename, dirname, edit, patch, tree, xargs, echo, help
+只能通过 workspace.run(db, "...") 使用这些命令：
+pwd, cd, ls, cat, find, rg, grep, status, verify, wc -l, mkdir, touch, cp, mv, rm, head, sort, sed -n 'START,ENDp', basename, dirname, edit, patch, tree, xargs, echo, help
 需要查看类型/大小/版本号/修改时间时，使用 `ls -l`。
 知道文件名但不知道具体路径时，先用 `find /workspace -name 文件名`。
 路径未知时，推荐顺序是：`find /workspace -name 文件名` -> `cat` -> `edit` / `patch`。
@@ -175,14 +180,16 @@ pwd, cd, ls, cat, find, rg, grep, status, verify, wc -l, mkdir, touch, cp, mv, r
 
 ```text
 create_workspace(...)
-  -> sdk.workspace_factory.create_workspace_handle(...)
+  -> sdk.workspace_factory.create_workspace(...)
   -> VirtualWorkspace
 
-VirtualWorkspace.bash(...)
+VirtualWorkspace.run(...)
+  -> service.set_workspace_access_mode(mode="agent")
   -> service.run_virtual_bash(...)
   -> integrations.agent.shell.run_virtual_bash(...)
   -> mirror.mutation.execute_workspace_mirror_transaction(...)
   -> runtime.executor.run_command_chain(...)
+  -> service.set_workspace_access_mode(mode="host")
 
 VirtualWorkspace.flush()
   -> service.flush_workspace(...)
@@ -212,14 +219,12 @@ workspace = create_workspace(
 )
 
 workspace.ensure(db)
-conflict = workspace.write_file(db, "/workspace/docs/generated.md", "hello from host")
-if conflict.get("conflict"):
-    workspace.write_file(db, "/workspace/docs/generated.md", "hello from host", overwrite=True)
+workspace.write(db, "/workspace/docs/generated.md", "hello from host")
+workspace.edit(db, "/workspace/docs/generated.md", "hello", "hello again")
 content = workspace.read_file(db, "/workspace/docs/brief.md")
 files = workspace.read_directory(db, "/workspace/docs")
-workspace.enter_agent_mode(db)
-result = workspace.bash(db, "cat /workspace/files/document_123.md")
-workspace.enter_host_mode(db)
+tree = workspace.file_tree(db, "/workspace/docs")
+result = workspace.run(db, "cat /workspace/files/document_123.md")
 workspace.flush()
 ```
 
@@ -227,38 +232,40 @@ workspace.flush()
 
 在 Redis profile 下，Redis 是运行态唯一事实来源。进程内 mirror 对象只是在单次事务或单条命令链期间使用的短生命周期工作对象。
 在 host 路径上，一次成功的 `ensure(db)` 也会为后续 `workspace.flush()` 准备好 checkpoint 持久化路径。
-同一个 workspace handle 还会在第一次看到真实持久层目标后绑定这份目标；首次成功 `ensure/read/write/bash` 之后，不应再把这个 handle 切到另一套数据库。
+同一个 workspace handle 还会在第一次看到真实持久层目标后绑定这份目标；首次成功 `ensure/read/write/run` 之后，不应再把这个 handle 切到另一套数据库。
 
 ## 宿主文件 API
 
-除了 `workspace.bash(...)` 以外，宿主也可以直接通过 Python API 管理虚拟 workspace 内的文件。
+除了 `workspace.run(...)` 以外，宿主也可以直接通过 Python API 管理虚拟 workspace 内的文件。
 
-- `create_workspace(..., workspace_files={path: content, ...})`
-- `workspace.write_file(db, path, content, overwrite=False)`
+- `build_workspace_seed(..., workspace_files={path: content, ...})`
+- `workspace.write(db, path, content)`
+- `workspace.edit(db, path, old_text, new_text, replace_all=False)`
 - `workspace.read_file(db, path)`
 - `workspace.read_directory(db, path, recursive=True)`
-- `workspace.enter_agent_mode(db)` / `workspace.enter_host_mode(db)`
+- `workspace.file_tree(db, path="/workspace")`
 
-当前访问模式说明：
+规则：
 
 - 相对路径会自动挂到 `/workspace` 下
 - 写文件时会自动创建父目录
 - 路径必须位于 `/workspace` 之内
+- `write(...)` 创建文件或整体替换内容，返回 `{operation, path, version, created, bytes_written}`
+- `edit(...)` 默认要求 `old_text` 恰好匹配一次，传 `replace_all=True` 才替换全部，返回 `{operation, path, version, replacements}`
 - `read_directory(...)` 返回 `{virtual_path: content}` 映射
-- `write_file(...)` 只能在 `host` 模式使用
-- `write_file(...)` 只有在显式传 `overwrite=True` 时才会覆盖已有文件
-- `read_file(...)`、`read_directory(...)` 在 `host` 和 `agent` 模式都可读
-- `workspace.bash(...)` 只能在 `agent` 模式使用
+- `file_tree(...)` 返回嵌套的 `{path, name, type, children}` 节点，目录排在文件前
+- `read_file(...)`、`read_directory(...)`、`file_tree(...)` 在 `host` 和 `agent` 模式都可读
+- `write(...)`、`edit(...)`、`run(...)` 内部自行切换访问模式，结束后 workspace 处于 `host` 模式
 
 覆盖确认规则：
 
-- `workspace.write_file(...)` 在目标文件已存在且 `overwrite=False` 时，会返回结构化冲突 payload
+- `workspace.write(...)` 总是直接覆盖；宿主需要确认步骤时，使用已弃用的 `workspace.write_file(...)`，它在目标文件已存在且 `overwrite=False` 时返回结构化冲突 payload
 - shell redirect `>` 在目标文件已存在时也会失败，并返回结构化冲突 payload
 - shell redirect `>|` 才表示显式允许覆盖
 
 ## Workspace 生命周期
 
-建议把一个虚拟 workspace 视为一个 agent 的执行上下文。同一个 workspace id 可以跨多个 turn 复用，但不要从多个请求或 worker 并发调用同一个 `workspace.bash(db, "...")`。
+建议把一个虚拟 workspace 视为一个 agent 的执行上下文。同一个 workspace id 可以跨多个 turn 复用，但不要从多个请求或 worker 并发调用同一个 `workspace.run(db, "...")`。
 
 推荐约束：
 
