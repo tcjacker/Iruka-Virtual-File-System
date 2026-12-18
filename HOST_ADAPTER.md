@@ -119,6 +119,8 @@ Required constraints:
 - in Redis-backed profiles, treat Redis as the runtime source of truth and in-process mirror objects as transaction-local working objects
 - `workspace.write(...)` replaces existing files by default; pass `overwrite=False` when an existing file must not be replaced (it raises `FileExistsError`). Shell redirects need `>|` to overwrite
 - for an agent turn with many commands, use `with workspace.agent_session(db) as shell:` so the mode switch and flush happen once; use `enter_agent_mode` / `bash` / `enter_host_mode` only when the turn spans several requests
+- to feed a file while an agent session is open (a live transcript, an event log), use `workspace.append(db, path, content)`; it works in both access modes and is atomic with respect to running commands
+- call `workspace.close(db)` when the workspace's life ends; without it the live mirror, and with in-memory repositories all of the workspace's data, stays in memory
 - call `workspace.ensure(db)` before relying on host-side `workspace.flush()` durability, since it prepares the checkpoint persistence path
 - keep the persistence target stable for one workspace handle; do not reuse the same handle across different databases
 

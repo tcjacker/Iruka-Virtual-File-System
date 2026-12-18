@@ -17,12 +17,14 @@ from iruka_vfs import build_workspace_seed, create_workspace
 - `workspace.run(db, raw_cmd)`
 - `workspace.agent_session(db)`：上下文管理器，给出带 `run(raw_cmd, *, db=None)` 的 shell 对象
 - `workspace.write(db, path, content, *, overwrite=True)`
+- `workspace.append(db, path, content)`
 - `workspace.edit(db, path, old_text, new_text, *, replace_all=False)`
 - `workspace.read_file(db, path)`
 - `workspace.read_directory(db, path, *, recursive=True)`
 - `workspace.file_tree(db, path="/workspace")`
 - `workspace.refresh(db)`
 - `workspace.flush()`
+- `workspace.close(db)`
 
 ## 新旧对照
 
@@ -83,6 +85,30 @@ with workspace.agent_session(db) as shell:
 
 `old_text` 默认必须恰好匹配一次，传 `replace_all=True` 才替换全部。文件不存在抛 `FileNotFoundError`；没有匹配或匹配多处抛 `ValueError`。
 
+### `append`
+
+```python
+{"operation": "host_append", "path": str, "version": int, "created": bool, "bytes_appended": int}
+```
+
+`append` 把文本追加到文件末尾，文件及其父目录不存在时会创建。它是唯一能在 `agent` 模式下执行的宿主写入，而且不会切换模式。读取、拼接、写回在 workspace 锁内完成：它会等正在执行的命令结束，多个线程并发追加的内容都会落下。路径在 `/workspace` 之外抛 `PermissionError`，目标是目录抛 `IsADirectoryError`。
+
+`/workspace` 下的任意路径都可以追加，包括 agent 正在编辑的文件。没有哪个路径是宿主专属的：宿主追加的文件 agent 仍然可以编辑或删除。
+
+### `close`
+
+```python
+{"operation": "close", "workspace_id": int, "released": bool, "purged": {"nodes": int, "sessions": int, "command_logs": int} | None}
+```
+
+`close` 释放进程和状态存储为这个 workspace 持有的内容。`released` 表示是否存在运行时镜像。`purged` 在持久化仓储下是 `None`，在内存仓储下是各类数据被清掉的数量。
+
+- 持久化仓储：先 flush 未落盘的改动。flush 失败时 `close` 抛 `RuntimeError`，运行时状态保留。
+- 内存仓储：不 flush，直接丢弃 workspace 的节点、session 和命令日志。之后用同一个 workspace id 新建 handle 会从 seed 重新开始。
+- close 之后，handle 上除 `flush` 和 `close` 以外的方法都会抛 `RuntimeError`。要重新打开持久化的 workspace，新建一个 handle。
+
+`write` 和 `tool_write` 返回的 `bytes_written` 现在是 UTF-8 字节数，之前是字符数。
+
 ### 读取
 
 `read_file`、`read_directory`、`file_tree` 在两种访问模式下都可用，不会切换模式。
@@ -90,8 +116,11 @@ with workspace.agent_session(db) as shell:
 ## Shell 新增能力
 
 - `sed -n 'START,ENDp' <file>` 打印闭区间行范围。不支持其他 `sed` 形式。
+- `tail [-n <count>] [file...]` 打印末尾若干行，选项与 `head` 相同。
 - 退出码非零的命令会在 `iruka_vfs.integrations.agent.shell` logger 上以 `ERROR` 级别记录，包含命令、退出码、workspace、session、cwd 和 stderr。
 
 ## 自定义仓储
+
+`WorkspaceRepository` 可以提供 `purge_workspace(db, *, workspace_id, tenant_key)`。只有内存仓储实现了它；`close` 把没有这个方法的仓储当作持久化仓储，改为 flush 而不是清除。
 
 `NodeRepository` 新增 `bulk_create_nodes(db, *, tenant_key, workspace_id, payloads)`。内置的 SQLAlchemy、PostgreSQL 和内存仓储都已实现。宿主自带的仓储没有这个方法也能工作：`bootstrap_snapshot` 会退回到逐个调用 `create_node`。

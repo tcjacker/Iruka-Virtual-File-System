@@ -17,12 +17,14 @@ Methods on the returned handle:
 - `workspace.run(db, raw_cmd)`
 - `workspace.agent_session(db)` — context manager yielding a shell with `run(raw_cmd, *, db=None)`
 - `workspace.write(db, path, content, *, overwrite=True)`
+- `workspace.append(db, path, content)`
 - `workspace.edit(db, path, old_text, new_text, *, replace_all=False)`
 - `workspace.read_file(db, path)`
 - `workspace.read_directory(db, path, *, recursive=True)`
 - `workspace.file_tree(db, path="/workspace")`
 - `workspace.refresh(db)`
 - `workspace.flush()`
+- `workspace.close(db)`
 
 ## Old-To-New Mapping
 
@@ -83,6 +85,30 @@ With `overwrite=False`, `write` raises `FileExistsError` when the file exists an
 
 `old_text` must match exactly once unless `replace_all=True`. A missing file raises `FileNotFoundError`; no match or an ambiguous match raises `ValueError`.
 
+### `append`
+
+```python
+{"operation": "host_append", "path": str, "version": int, "created": bool, "bytes_appended": int}
+```
+
+`append` adds text to the end of a file and creates the file, with its parent directories, when it does not exist. It is the one host write that works in `agent` mode, and it never switches mode. The read-modify-write runs under the workspace lock: it waits for a running command to finish, and concurrent appends from several threads all land. A path outside `/workspace` raises `PermissionError`; a directory raises `IsADirectoryError`.
+
+Any path under `/workspace` can be appended to, including files the agent is editing. Nothing reserves a path for the host: the agent can still edit or remove a file the host appends to.
+
+### `close`
+
+```python
+{"operation": "close", "workspace_id": int, "released": bool, "purged": {"nodes": int, "sessions": int, "command_logs": int} | None}
+```
+
+`close` releases what the process and the state store hold for the workspace. `released` says whether a live mirror existed. `purged` is `None` with durable repositories and the per-kind counts with in-memory ones.
+
+- Durable repositories: pending changes are flushed first. If the flush fails, `close` raises `RuntimeError` and keeps the live state.
+- In-memory repositories: the workspace's nodes, session, and command logs are dropped without a flush. A new handle for the same workspace id starts again from its seed.
+- Afterwards every method on the handle except `flush` and `close` raises `RuntimeError`. Create a new handle to reopen a durable workspace.
+
+`write` and `tool_write` payloads now report `bytes_written` as UTF-8 bytes; it was a character count before.
+
 ### Reads
 
 `read_file`, `read_directory`, and `file_tree` work in both access modes and do not switch modes.
@@ -90,8 +116,11 @@ With `overwrite=False`, `write` raises `FileExistsError` when the file exists an
 ## Shell Additions
 
 - `sed -n 'START,ENDp' <file>` prints an inclusive line range. No other `sed` form is supported.
+- `tail [-n <count>] [file...]` prints the last lines, with the same options as `head`.
 - A command that exits non-zero is logged at `ERROR` on the `iruka_vfs.integrations.agent.shell` logger with the command, exit code, workspace, session, cwd, and stderr.
 
 ## Custom Repositories
+
+`WorkspaceRepository` may offer `purge_workspace(db, *, workspace_id, tenant_key)`. Only the in-memory repository does; `close` treats a repository without it as durable and flushes instead of purging.
 
 `NodeRepository` gained `bulk_create_nodes(db, *, tenant_key, workspace_id, payloads)`. The built-in SQLAlchemy, PostgreSQL, and in-memory repositories implement it. A host-supplied repository without it still works: `bootstrap_snapshot` falls back to `create_node` per node.

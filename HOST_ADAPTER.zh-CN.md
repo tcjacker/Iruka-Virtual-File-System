@@ -118,6 +118,8 @@ workspace.flush()
 - 在 Redis profile 下，把 Redis 视为运行态唯一事实来源，把进程内 mirror 对象视为事务内的临时工作对象
 - `workspace.write(...)` 默认覆盖已有文件；不允许覆盖时传 `overwrite=False`（已存在会抛 `FileExistsError`）。shell redirect 要用 `>|` 才会覆盖
 - 一个 agent 回合有多条命令时，用 `with workspace.agent_session(db) as shell:`，模式切换和 flush 只发生一次；只有回合跨多个请求时才使用 `enter_agent_mode` / `bash` / `enter_host_mode`
+- agent 会话打开期间要持续写入某个文件（实时转录、事件日志）时，用 `workspace.append(db, path, content)`；它在两种访问模式下都可用，并且相对正在执行的命令是原子的
+- workspace 生命周期结束时调用 `workspace.close(db)`；不调用的话运行时镜像会一直留在内存里，使用内存仓储时整个 workspace 的数据都会留着
 - 如果要依赖 host 路径的 `workspace.flush()` 落库，先确保已经执行过一次 `workspace.ensure(db)`，因为它会准备 checkpoint 持久化路径
 - 同一个 workspace handle 的持久层目标要保持稳定，不要跨不同数据库复用同一个 handle
 

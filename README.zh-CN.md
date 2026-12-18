@@ -90,11 +90,13 @@ iruka_vfs_repo/
 - `workspace.ensure(db)`
 - `workspace.run(db, "...")`
 - `workspace.agent_session(db)`
+- `workspace.append(db, path, content)`
 - `workspace.write(db, path, content, overwrite=True)`
 - `workspace.edit(db, path, old_text, new_text, replace_all=False)`
 - `workspace.read_file(db, path)` / `workspace.read_directory(db, path)`
 - `workspace.file_tree(db, path="/workspace")`
 - `workspace.flush()`
+- `workspace.close(db)`
 - `iruka_vfs.service.snapshot_virtual_fs_cache_metrics()`
 
 最小接入示例：
@@ -157,12 +159,13 @@ with workspace.agent_session(db) as shell:
 你当前处在虚拟 workspace 中，不是完整操作系统 shell。
 
 只能通过 workspace.run(db, "...") 使用这些命令：
-pwd, cd, ls, cat, find, rg, grep, status, verify, wc -l, mkdir, touch, cp, mv, rm, head, sort, sed -n 'START,ENDp', basename, dirname, edit, patch, tree, xargs, echo, help
+pwd, cd, ls, cat, find, rg, grep, status, verify, wc -l, mkdir, touch, cp, mv, rm, head, tail, sort, sed -n 'START,ENDp', basename, dirname, edit, patch, tree, xargs, echo, help
 需要查看类型/大小/版本号/修改时间时，使用 `ls -l`。
 知道文件名但不知道具体路径时，先用 `find /workspace -name 文件名`。
 路径未知时，推荐顺序是：`find /workspace -name 文件名` -> `cat` -> `edit` / `patch`。
 需要按文件统计匹配次数时，优先使用 `grep -c PATTERN 路径` 或 `rg -c PATTERN 路径`。
 需要带行号的匹配结果时，优先使用 `grep -n PATTERN 路径`。
+读长文件的一部分时，用 `sed -n 'START,ENDp' 文件`（闭区间行范围，不支持其他 sed 形式）；看最新的几行用 `tail -n 行数 文件`。
 文件管理类操作里，`cp` / `mv` 当前只支持文件，`rm` 一次只删一个文件，`sort` 适合简单文本排序。
 
 写入规则：
@@ -241,6 +244,22 @@ workspace.flush()
 这个 facade 是轻量对象。它可以在同一个 agent / workspace 身份下跨 turn 复用，但不应该被多个请求并发调用。
 
 在 Redis profile 下，Redis 是运行态唯一事实来源。进程内 mirror 对象只是在单次事务或单条命令链期间使用的短生命周期工作对象。
+### 持续写入与销毁
+
+`write` 和 `edit` 需要 `host` 模式，所以 agent 会话打开期间不能调用。`append` 是例外：它在两种模式下都可用，也不会切换模式，宿主可以在 agent 工作的同时持续往文件里追加内容。
+
+```python
+with workspace.agent_session(db) as shell:
+    workspace.append(db, "/workspace/meeting/transcript.md", "[00:41] Dana: 周五发布\n")
+    shell.run("tail -n 20 /workspace/meeting/transcript.md")
+```
+
+读取、拼接、写回在 workspace 锁内完成，所以追加不会和正在执行的命令交错，并发追加也不会丢内容。`append` 接受 `/workspace` 下的任意路径，文件和父目录不存在时会创建。
+
+`workspace.close(db)` 结束 workspace 在本进程内的生命周期：从状态存储里移除运行时镜像，并清掉引用它的缓存。使用持久化仓储时会先 flush，flush 失败则抛异常且不释放任何东西。使用内存仓储（`ephemeral-local`、`ephemeral-redis`）时会连同节点、session、命令日志一起丢弃，因为没有别的途径会释放它们。close 之后这个 handle 不能再用。
+
+内存命令日志只保留最新的 `VFS_IN_MEMORY_COMMAND_LOG_MAX` 条（默认 2000）。
+
 在 host 路径上，一次成功的 `ensure(db)` 也会为后续 `workspace.flush()` 准备好 checkpoint 持久化路径。
 同一个 workspace handle 还会在第一次看到真实持久层目标后绑定这份目标；首次成功 `ensure/read/write/run` 之后，不应再把这个 handle 切到另一套数据库。
 
@@ -250,6 +269,7 @@ workspace.flush()
 
 - `build_workspace_seed(..., workspace_files={path: content, ...})`
 - `workspace.write(db, path, content, overwrite=True)`
+- `workspace.append(db, path, content)`
 - `workspace.edit(db, path, old_text, new_text, replace_all=False)`
 - `workspace.read_file(db, path)`
 - `workspace.read_directory(db, path, recursive=True)`
@@ -284,6 +304,7 @@ workspace.flush()
 - 数据库 `Session` 按请求创建和传入，不要长期保存在 workspace 对象里
 - 同一个 workspace handle 的持久层目标应保持稳定；首次使用后不要再切换到另一套数据库
 - 在 turn 结束或明确的持久化边界调用 `workspace.flush()`
+- workspace 生命周期结束时调用 `workspace.close(db)`，释放它占用的运行时状态
 
 实践上，最安全的方式是让 workspace 对象只保存标识信息和 seed 配置，而每次命令执行都使用当前请求的 DB session。
 

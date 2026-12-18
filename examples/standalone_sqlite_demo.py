@@ -221,8 +221,15 @@ def main() -> None:
         print("notes:", workspace.read_directory(db, "/workspace/notes"))
         print("docs tree:", workspace.file_tree(db, "/workspace/docs"))
 
+        # A live feed: the host keeps appending while the agent session is open.
+        with workspace.agent_session(db) as shell:
+            workspace.append(db, "/workspace/meeting/transcript.md", "[00:01] A: kickoff\n")
+            workspace.append(db, "/workspace/meeting/transcript.md", "[00:02] B: agreed\n")
+            print("tail:\n", shell.run("tail -n 1 /workspace/meeting/transcript.md")["stdout"])
+
         workspace.flush()
         print("final file after flush:\n", workspace.read_file(db, "/workspace/files/demo_file.md"))
+        print("close:", workspace.close(db))
 
 
 if __name__ == "__main__":

@@ -87,11 +87,13 @@ Stable entry points:
 - `workspace.ensure(db)`
 - `workspace.run(db, "...")`
 - `workspace.agent_session(db)`
+- `workspace.append(db, path, content)`
 - `workspace.write(db, path, content, overwrite=True)`
 - `workspace.edit(db, path, old_text, new_text, replace_all=False)`
 - `workspace.read_file(db, path)` / `workspace.read_directory(db, path)`
 - `workspace.file_tree(db, path="/workspace")`
 - `workspace.flush()`
+- `workspace.close(db)`
 - `iruka_vfs.service.snapshot_virtual_fs_cache_metrics()`
 
 Minimal setup:
@@ -154,13 +156,13 @@ Recommended minimal agent prompt:
 You are in a virtual workspace, not a full OS shell.
 
 Use workspace.run(db, "...") with only these commands:
-pwd, cd, ls, cat, find, rg, grep, status, verify, wc -l, mkdir, touch, cp, mv, rm, head, sort, sed -n 'START,ENDp', basename, dirname, edit, patch, tree, xargs, echo, help
+pwd, cd, ls, cat, find, rg, grep, status, verify, wc -l, mkdir, touch, cp, mv, rm, head, tail, sort, sed -n 'START,ENDp', basename, dirname, edit, patch, tree, xargs, echo, help
 Use `ls -l` when you need type/size/version/mtime.
 When you know a filename but not its exact path, start with `find /workspace -name <name>`.
 When the path is unknown, prefer: `find /workspace -name <name>` -> `cat` -> `edit` / `patch`.
 When you need per-file match counts, prefer `grep -c <pattern> <path>` or `rg -c <pattern> <path>`.
 When you need line-numbered matches, prefer `grep -n <pattern> <path>`.
-To read part of a long file, use `sed -n 'START,ENDp' <file>` (inclusive line range; no other sed forms).
+To read part of a long file, use `sed -n 'START,ENDp' <file>` (inclusive line range; no other sed forms), or `tail -n <count> <file>` for the newest lines.
 For file-management steps, `cp`/`mv` are file-only, `rm` removes one file at a time, and `sort` is available for simple line sorting.
 
 Write rules:
@@ -241,6 +243,22 @@ This facade is intentionally lightweight. It can be reused across turns for the 
 `create_workspace(...)` takes a generic `workspace_seed`. Build it with `build_workspace_seed(...)` and put all initial files into `workspace_files`.
 
 In Redis-backed profiles, Redis is the runtime source of truth. In-process mirror objects are only short-lived working objects inside one transaction or command chain.
+### Live Feeds And Teardown
+
+`write` and `edit` need `host` mode, so they cannot run while an agent session is open. `append` is the exception: it works in both modes and never switches mode, so the host can keep feeding a file while the agent works on the same workspace.
+
+```python
+with workspace.agent_session(db) as shell:
+    workspace.append(db, "/workspace/meeting/transcript.md", "[00:41] Dana: ship it Friday\n")
+    shell.run("tail -n 20 /workspace/meeting/transcript.md")
+```
+
+The read-modify-write happens under the workspace lock, so an append cannot interleave with a running command, and concurrent appends lose nothing. `append` takes any path under `/workspace` and creates the file and its parent directories when they do not exist.
+
+`workspace.close(db)` ends the workspace's life in this process: it removes the live mirror from the state store and clears the caches that reference it. With a durable repository it flushes first, and raises without releasing anything if that flush fails. With the in-memory repositories (`ephemeral-local`, `ephemeral-redis`) it drops the workspace's nodes, session, and command logs, because nothing else would ever free them. The handle is unusable afterwards.
+
+The in-memory command log keeps the newest `VFS_IN_MEMORY_COMMAND_LOG_MAX` entries (default 2000).
+
 On the host path, a successful `ensure(db)` also prepares the checkpoint persistence path used by later `workspace.flush()` calls.
 The handle also binds to the first real persistence target it sees. After the first successful `ensure/read/write/run` with a real DB session, the same workspace handle must not be reused against a different database target.
 
@@ -250,6 +268,7 @@ Besides `workspace.run(...)`, the host can manage virtual workspace files direct
 
 - `build_workspace_seed(..., workspace_files={path: content, ...})`
 - `workspace.write(db, path, content, overwrite=True)`
+- `workspace.append(db, path, content)`
 - `workspace.edit(db, path, old_text, new_text, replace_all=False)`
 - `workspace.read_file(db, path)`
 - `workspace.read_directory(db, path, recursive=True)`
@@ -284,6 +303,7 @@ Recommended rules:
 - keep database sessions request-scoped rather than storing a long-lived `Session` inside a reusable workspace object
 - treat the persistence target as stable for one workspace handle; after first use, do not switch that handle to a different database
 - call `workspace.flush()` explicitly at turn end or another clear durability boundary
+- call `workspace.close(db)` when the workspace's life ends, so its live state is released
 
 In practice, the safest facade is a lightweight workspace object that stores identifiers and seed config, while each command call receives the current request's DB session.
 

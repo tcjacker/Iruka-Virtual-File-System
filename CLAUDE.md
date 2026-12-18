@@ -74,7 +74,8 @@ sqlalchemy_repo/, pgsql_repositories.py, in_memory_repositories.py   implementat
 
 Workspace metadata carries `virtual_access_mode`: `host` or `agent`. `run_virtual_bash` requires `agent`; host writes require `host`; host reads (`read_file`, `read_directory`, `file_tree`) work in both.
 
-- **Converged API** (recommended): `run`, `agent_session`, `write`, `edit`, `read_file`, `read_directory`, `file_tree`, `ensure` / `bootstrap_snapshot`, `refresh`, `flush`. `run`, `agent_session`, `write`, and `edit` go through `VirtualWorkspace._mode_scope`, which switches to the mode the body needs, runs it, and always restores `host`, flushing on each actual switch. If the restore fails, a failed body's exception wins (restore failure attached via `add_note`); a successful body raises the restore error. `run` pays the switch per command; `agent_session` pays it once for a batch.
+- **Converged API** (recommended): `run`, `agent_session`, `write`, `edit`, `append`, `read_file`, `read_directory`, `file_tree`, `ensure` / `bootstrap_snapshot`, `refresh`, `flush`, `close`. `run`, `agent_session`, `write`, and `edit` go through `VirtualWorkspace._mode_scope`, which switches to the mode the body needs, runs it, and always restores `host`, flushing on each actual switch. If the restore fails, a failed body's exception wins (restore failure attached via `add_note`); a successful body raises the restore error. `run` pays the switch per command; `agent_session` pays it once for a batch.
+- `append` is the one host write allowed in `agent` mode (it checks readability, not mode) and runs its read-modify-write inside `execute_workspace_mirror_transaction`, so it is atomic against a running command. `close` (`service_ops/lifecycle.py`) deletes the mirror from the state store and clears the per-workspace caches; with repositories that offer `purge_workspace` (only the in-memory ones) it drops the data instead of flushing. A closed handle rejects everything but `flush` and `close`.
 - **Explicit tier** (supported): `enter_agent_mode`, `bash`, `enter_host_mode`. Needed when an agent turn spans several requests or DB sessions, so no `with agent_session` block can stay open — `examples/vfs_web_demo.py` and the benchmarks in `scripts/` work this way. The caller must restore `host` mode itself.
 - **Deprecated** (warn, removal planned for 0.3, behaviour unchanged): `access_mode`, `write_file`, `tree`, `create_workspace_handle`, `VirtualWorkspaceHandle`.
 
@@ -94,7 +95,7 @@ Workspace metadata carries `virtual_access_mode`: `host` or `agent`. `run_virtua
 
 ### Concurrency contract
 
-One workspace is one agent's execution context. The host must serialize calls on a workspace and keep DB sessions request-scoped. Access mode is workspace-wide state, so the converged API's mode switching gives no isolation between concurrent callers. `workspace.flush()` is the explicit durability boundary at turn end.
+One workspace is one agent's execution context. The host must serialize calls on a workspace and keep DB sessions request-scoped. Access mode is workspace-wide state, so the converged API's mode switching gives no isolation between concurrent callers. The one call meant to run alongside an agent turn, from another thread with its own DB session, is `append`. `workspace.flush()` is the explicit durability boundary at turn end.
 
 ## Conventions
 
