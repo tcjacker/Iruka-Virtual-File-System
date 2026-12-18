@@ -98,8 +98,12 @@ def tool_write_workspace_file(
     *,
     workspace_seed: WorkspaceSeed,
     tenant_id: str | None = None,
+    overwrite: bool = True,
 ) -> dict[str, Any]:
-    """Structured full-file write: create the file or replace its whole content."""
+    """Structured full-file write: create the file or replace its whole content.
+
+    With ``overwrite=False`` an existing file is left untouched and ``FileExistsError`` is raised.
+    """
     payload = write_workspace_file(
         db,
         workspace,
@@ -107,8 +111,10 @@ def tool_write_workspace_file(
         content,
         workspace_seed=workspace_seed,
         tenant_id=tenant_id,
-        overwrite=True,
+        overwrite=overwrite,
     )
+    if payload.get("conflict"):
+        raise FileExistsError(f"tool_write: file already exists: {payload['path']}")
     return {
         "operation": "tool_write",
         "path": str(payload["path"]),

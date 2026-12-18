@@ -130,6 +130,69 @@ class RunTest(ConvergedApiTestBase):
             self.assertIn("missing.txt", logs.output[0])
 
 
+class AgentSessionTest(ConvergedApiTestBase):
+    def test_session_switches_mode_once_and_restores_host(self) -> None:
+        handle = self._handle(961)
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            from iruka_vfs import service
+
+            real_set_mode = service.set_workspace_access_mode
+            switches: list[tuple[str, bool]] = []
+
+            def recording_set_mode(*args, **kwargs):
+                switches.append((kwargs["mode"], kwargs["flush"]))
+                return real_set_mode(*args, **kwargs)
+
+            with patch.object(service, "set_workspace_access_mode", side_effect=recording_set_mode):
+                with handle.agent_session(db) as shell:
+                    self.assertEqual(self._mode(db, handle), "agent")
+                    shell.run("edit /workspace/files/demo.txt --find line1 --replace LINE1")
+                    shell.run("edit /workspace/files/demo.txt --find line2 --replace LINE2")
+                    result = shell.run("sed -n '1,2p' /workspace/files/demo.txt")
+                    self.assertEqual(self._mode(db, handle), "agent")
+            self.assertEqual(result["stdout"], "LINE1\nLINE2")
+            self.assertEqual(switches, [("agent", True), ("host", True)])
+            self.assertEqual(self._mode(db, handle), "host")
+            self.assertEqual(handle.read_file(db, "/workspace/files/demo.txt"), "LINE1\nLINE2\nline3\nline4\n")
+
+    def test_session_restores_host_when_body_raises(self) -> None:
+        handle = self._handle(962)
+        with self.SessionLocal() as db:
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                with handle.agent_session(db) as shell:
+                    shell.run("pwd")
+                    raise RuntimeError("boom")
+            self.assertEqual(self._mode(db, handle), "host")
+            handle.write(db, "/workspace/after.txt", "host can write again")
+
+    def test_shell_is_unusable_after_the_session_ends(self) -> None:
+        handle = self._handle(963)
+        with self.SessionLocal() as db:
+            with handle.agent_session(db) as shell:
+                pass
+            with self.assertRaisesRegex(RuntimeError, "agent session is closed"):
+                shell.run("pwd")
+
+    def test_shell_run_accepts_a_per_command_db_session(self) -> None:
+        handle = self._handle(964)
+        with self.SessionLocal() as db:
+            with handle.agent_session(db) as shell:
+                with self.SessionLocal() as other_db:
+                    result = shell.run("cat /workspace/files/demo.txt", db=other_db)
+            self.assertEqual(result["exit_code"], 0)
+            self.assertEqual(self._mode(db, handle), "host")
+
+    def test_host_write_inside_session_ends_agent_mode(self) -> None:
+        handle = self._handle(965)
+        with self.SessionLocal() as db:
+            with handle.agent_session(db) as shell:
+                handle.write(db, "/workspace/n.md", "n")
+                with self.assertRaises(PermissionError):
+                    shell.run("pwd")
+            self.assertEqual(self._mode(db, handle), "host")
+
+
 class SedRangeTest(ConvergedApiTestBase):
     def test_sed_prints_inclusive_range(self) -> None:
         handle = self._handle(911)
@@ -187,6 +250,16 @@ class WriteEditTest(ConvergedApiTestBase):
             replaced = handle.write(db, "/workspace/notes/new.md", "second!")
             self.assertEqual((replaced["created"], replaced["version"], replaced["bytes_written"]), (False, 2, 7))
             self.assertEqual(handle.read_file(db, "/workspace/notes/new.md"), "second!")
+            self.assertEqual(self._mode(db, handle), "host")
+
+    def test_write_without_overwrite_refuses_existing_file(self) -> None:
+        handle = self._handle(925)
+        with self.SessionLocal() as db:
+            created = handle.write(db, "/workspace/notes/new.md", "first", overwrite=False)
+            self.assertTrue(created["created"])
+            with self.assertRaisesRegex(FileExistsError, "/workspace/notes/new.md"):
+                handle.write(db, "/workspace/notes/new.md", "second", overwrite=False)
+            self.assertEqual(handle.read_file(db, "/workspace/notes/new.md"), "first")
             self.assertEqual(self._mode(db, handle), "host")
 
     def test_write_rejects_paths_outside_workspace(self) -> None:
@@ -401,14 +474,10 @@ class DeprecationTest(ConvergedApiTestBase):
     def test_legacy_handle_methods_warn_but_keep_behaviour(self) -> None:
         handle = self._handle(941)
         with self.SessionLocal() as db:
-            with self.assertWarnsRegex(DeprecationWarning, r"enter_agent_mode\(\) is deprecated"):
-                self.assertEqual(handle.enter_agent_mode(db), "agent")
-            with self.assertWarnsRegex(DeprecationWarning, r"bash\(\) is deprecated"):
-                self.assertEqual(handle.bash(db, "pwd")["stdout"], "/workspace")
+            handle.enter_agent_mode(db)
             with self.assertWarnsRegex(DeprecationWarning, r"access_mode\(\) is deprecated"):
                 self.assertEqual(handle.access_mode(db), "agent")
-            with self.assertWarnsRegex(DeprecationWarning, r"enter_host_mode\(\) is deprecated"):
-                handle.enter_host_mode(db)
+            handle.enter_host_mode(db)
             with self.assertWarnsRegex(DeprecationWarning, r"write_file\(\) is deprecated"):
                 conflict = handle.write_file(db, "/workspace/files/demo.txt", "x")
             self.assertFalse(conflict.get("ok", False))
@@ -426,6 +495,18 @@ class DeprecationTest(ConvergedApiTestBase):
             handle.read_file(db, "/workspace/n.md")
             handle.read_directory(db, "/workspace")
             handle.file_tree(db)
+            with handle.agent_session(db) as shell:
+                shell.run("pwd")
+
+    def test_explicit_mode_tier_does_not_warn(self) -> None:
+        handle = self._handle(944)
+        with self.SessionLocal() as db, warnings.catch_warnings():
+            warnings.filterwarnings("error", message=".*will be removed in 0.3.*", category=DeprecationWarning)
+            self.assertEqual(handle.enter_agent_mode(db), "agent")
+            self.assertEqual(handle.bash(db, "pwd")["stdout"], "/workspace")
+            self.assertEqual(handle.bash(db, "pwd")["exit_code"], 0)
+            self.assertEqual(self._mode(db, handle), "agent")
+            self.assertEqual(handle.enter_host_mode(db), "host")
 
     def test_legacy_aliases_warn(self) -> None:
         with self.assertWarnsRegex(DeprecationWarning, "VirtualWorkspaceHandle is deprecated"):

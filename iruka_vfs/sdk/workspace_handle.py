@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import logging
 import warnings
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -62,6 +63,35 @@ def _log_recovery_failure(
             "action_succeeded": action_exc is None,
         },
     )
+
+
+@dataclass
+class AgentShell:
+    """Command runner handed out by ``VirtualWorkspace.agent_session``.
+
+    The workspace stays in agent mode for the life of the session, so commands run
+    without a mode switch or flush in between.
+    """
+
+    workspace: "VirtualWorkspace"
+    db: Session
+    closed: bool = field(default=False, init=False)
+
+    def run(self, raw_cmd: str, *, db: Session | None = None) -> dict[str, Any]:
+        """Run one command line. Pass ``db`` to use a different session for this command."""
+        from iruka_vfs import service
+
+        if self.closed:
+            raise RuntimeError("agent session is closed")
+        active_db = db if db is not None else self.db
+        self.workspace._assert_bound_db(active_db)
+        return service.run_virtual_bash(
+            active_db,
+            self.workspace.workspace,
+            raw_cmd,
+            workspace_seed=self.workspace.workspace_seed,
+            tenant_id=self.workspace.tenant_id,
+        )
 
 
 @dataclass(frozen=True)
@@ -137,8 +167,11 @@ class VirtualWorkspace:
             ),
         )
 
-    def write(self, db: Session, path: str, content: str) -> dict[str, Any]:
-        """Create ``path`` or replace its whole content."""
+    def write(self, db: Session, path: str, content: str, *, overwrite: bool = True) -> dict[str, Any]:
+        """Create ``path`` or replace its whole content.
+
+        With ``overwrite=False`` an existing file is left alone and ``FileExistsError`` is raised.
+        """
         from iruka_vfs.service_ops.file_api import tool_write_workspace_file
 
         return self._run_with_mode(
@@ -152,6 +185,7 @@ class VirtualWorkspace:
                 content,
                 workspace_seed=self.workspace_seed,
                 tenant_id=self.tenant_id,
+                overwrite=overwrite,
             ),
         )
 
@@ -196,6 +230,27 @@ class VirtualWorkspace:
             tenant_id=self.tenant_id,
         )
 
+    @contextmanager
+    def agent_session(self, db: Session) -> Iterator[AgentShell]:
+        """Hold the workspace in agent mode for a batch of commands.
+
+        ::
+
+            with workspace.agent_session(db) as shell:
+                shell.run("cat /workspace/files/a.md")
+                shell.run("edit /workspace/files/a.md --find x --replace y")
+
+        The mode is switched once on entry and restored to host once on exit, also when
+        the block raises. Do not call ``run``, ``write`` or ``edit`` on the workspace
+        inside the block: they put it back in host mode and the next ``shell.run`` fails.
+        """
+        with self._mode_scope(db, action_name="agent_session", target_mode=VFS_ACCESS_MODE_AGENT):
+            shell = AgentShell(workspace=self, db=db)
+            try:
+                yield shell
+            finally:
+                shell.closed = True
+
     def _run_with_mode(
         self,
         db: Session,
@@ -204,10 +259,15 @@ class VirtualWorkspace:
         target_mode: str,
         action: Callable[[], Any],
     ) -> Any:
-        """Run ``action`` in ``target_mode`` and always restore host mode afterwards.
+        with self._mode_scope(db, action_name=action_name, target_mode=target_mode):
+            return action()
 
-        A failed action wins over a failed restore (the restore failure is attached as a
-        note); a successful action whose restore fails raises the restore error, because
+    @contextmanager
+    def _mode_scope(self, db: Session, *, action_name: str, target_mode: str) -> Iterator[None]:
+        """Run the body in ``target_mode`` and always restore host mode afterwards.
+
+        A failed body wins over a failed restore (the restore failure is attached as a
+        note); a successful body whose restore fails raises the restore error, because
         "workspace is back in host mode" is part of the contract.
         """
         from iruka_vfs import service
@@ -219,12 +279,11 @@ class VirtualWorkspace:
             workspace_seed=self.workspace_seed,
             tenant_id=self.tenant_id,
         )
-        action_result: Any = None
         action_exc: Exception | None = None
         try:
             if original_mode != target_mode:
                 self._set_mode(db, target_mode, flush=True)
-            action_result = action()
+            yield
         except Exception as exc:
             action_exc = exc
         try:
@@ -254,7 +313,6 @@ class VirtualWorkspace:
             )
         if action_exc is not None:
             raise action_exc
-        return action_result
 
     def _set_mode(self, db: Session, mode: str, *, flush: bool) -> str:
         from iruka_vfs import service
@@ -269,12 +327,13 @@ class VirtualWorkspace:
         )
 
     # ------------------------------------------------------------------
-    # Lower-level entry points. The ones marked deprecated keep their
-    # behaviour (explicit access modes) and only add a warning.
+    # Explicit access-mode tier: enter_agent_mode / bash / enter_host_mode are
+    # for an agent turn that spans several requests or DB sessions, where no
+    # single `with agent_session(...)` block can stay open. The caller is then
+    # responsible for switching back to host mode.
     # ------------------------------------------------------------------
 
     def bash(self, db: Session, raw_cmd: str) -> dict[str, Any]:
-        _warn_deprecated("VirtualWorkspace.bash()", "VirtualWorkspace.run()")
         from iruka_vfs import service
         self._assert_bound_db(db)
 
@@ -304,7 +363,6 @@ class VirtualWorkspace:
         return service.flush_workspace(self.workspace_id, tenant_id=self.tenant_id)
 
     def enter_agent_mode(self, db: Session, *, flush: bool = True) -> str:
-        _warn_deprecated("VirtualWorkspace.enter_agent_mode()", "VirtualWorkspace.run()")
         from iruka_vfs import service
         self._assert_bound_db(db)
 
@@ -318,7 +376,6 @@ class VirtualWorkspace:
         )
 
     def enter_host_mode(self, db: Session, *, flush: bool = True) -> str:
-        _warn_deprecated("VirtualWorkspace.enter_host_mode()", "VirtualWorkspace.write() / VirtualWorkspace.edit()")
         from iruka_vfs import service
         self._assert_bound_db(db)
 
