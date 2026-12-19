@@ -32,8 +32,10 @@ _log_engine: Engine | None = None
 _log_session_maker: sessionmaker | None = None
 # One per database scope, so a command log goes to the database its workspace lives in.
 _log_session_makers: dict[str, sessionmaker] = {}
-_log_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=5000)
+_log_queue: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue(maxsize=5000)
 _log_worker_started = False
+_log_worker_generation = -1
+_LOG_WORKER_POLL_SECONDS = 1.0
 _ephemeral_command_lock = threading.Lock()
 _ephemeral_command_id = 1_000_000_000
 _ephemeral_patch_lock = threading.Lock()
@@ -70,33 +72,42 @@ def get_registered_runtime_seed(workspace_id: int, tenant_key: str) -> Workspace
         return runtime_state.runtime_seeds.get((tenant_key, int(workspace_id)))
 
 
+def _log_worker_current() -> bool:
+    return _log_worker_started and _log_worker_generation == runtime_state.worker_generation
+
+
 def ensure_async_log_worker(engine: Engine, repositories, scope_key: str | None = None) -> None:
-    global _log_engine, _log_session_maker, _log_worker_started
+    global _log_engine, _log_session_maker, _log_worker_started, _log_worker_generation, _log_queue
     if not ASYNC_COMMAND_LOGGING:
         return
-    if _log_worker_started and (not scope_key or scope_key in _log_session_makers):
+    if _log_worker_current() and (not scope_key or scope_key in _log_session_makers):
         return
     with _log_lock:
+        if not _log_worker_current():
+            # First start, or dependencies were configured again. The previous worker wrote
+            # through the previous repositories: give this one a queue of its own, and the
+            # old one stops once it has emptied the queue it was started with.
+            _log_session_makers.clear()
+            _log_queue = queue.Queue(maxsize=5000)
+            _log_engine = engine
+            _log_session_maker = sessionmaker(bind=engine, autoflush=False, autocommit=False, class_=Session)
+            _log_worker_generation = runtime_state.worker_generation
+            worker = threading.Thread(
+                target=_virtual_command_log_worker,
+                args=(repositories, _log_worker_generation, _log_queue, _log_session_maker),
+                name="vfs-command-log-worker",
+                daemon=True,
+            )
+            worker.start()
+            _log_worker_started = True
         if scope_key and scope_key not in _log_session_makers:
             _log_session_makers[str(scope_key)] = sessionmaker(
                 bind=engine, autoflush=False, autocommit=False, class_=Session
             )
-        if _log_worker_started:
-            return
-        _log_engine = engine
-        _log_session_maker = sessionmaker(bind=engine, autoflush=False, autocommit=False, class_=Session)
-        worker = threading.Thread(
-            target=_virtual_command_log_worker,
-            args=(repositories,),
-            name="vfs-command-log-worker",
-            daemon=True,
-        )
-        worker.start()
-        _log_worker_started = True
 
 
 def enqueue_virtual_command_log(payload: dict[str, Any], scope_key: str | None = None) -> None:
-    if not ASYNC_COMMAND_LOGGING or not _log_worker_started:
+    if not ASYNC_COMMAND_LOGGING or not _log_worker_current():
         return
     try:
         _log_queue.put_nowait((str(scope_key or ""), payload))
@@ -104,22 +115,28 @@ def enqueue_virtual_command_log(payload: dict[str, Any], scope_key: str | None =
         return
 
 
-def _virtual_command_log_worker(repositories) -> None:
+def _virtual_command_log_worker(repositories, generation: int, log_queue, default_session_maker) -> None:
     while True:
-        first = _log_queue.get()
+        try:
+            first = log_queue.get(timeout=_LOG_WORKER_POLL_SECONDS)
+        except queue.Empty:
+            # Retired by configure_vfs_dependencies (or by a reload of this module): a newer
+            # worker owns a newer queue, and this one has nothing left to write.
+            if runtime_state.worker_generation != generation or log_queue is not _log_queue:
+                return
+            continue
         batch = [first]
         while len(batch) < 100:
             try:
-                batch.append(_log_queue.get_nowait())
+                batch.append(log_queue.get_nowait())
             except queue.Empty:
                 break
-        if _log_session_maker is None:
-            return
+        retired = runtime_state.worker_generation != generation or log_queue is not _log_queue
         by_scope: dict[str, list[dict[str, Any]]] = {}
         for scope_key, payload in batch:
             by_scope.setdefault(scope_key, []).append(payload)
         for scope_key, payloads in by_scope.items():
-            session_maker = _log_session_makers.get(scope_key) or _log_session_maker
+            session_maker = (None if retired else _log_session_makers.get(scope_key)) or default_session_maker
             db = session_maker()
             try:
                 repositories.command_log.bulk_insert_command_logs(db, payloads)

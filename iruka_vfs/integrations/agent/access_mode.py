@@ -129,14 +129,22 @@ def _mutate_workspace_access_mode(db: Session, workspace: Any, tenant_key: str, 
     current.workspace_metadata = metadata
     current.dirty_workspace_metadata = True
     current.revision += 1
-    workspace.metadata_json = metadata
-    _repositories().workspace.update_workspace_metadata(
-        db,
-        workspace_id=int(workspace.id),
-        tenant_key=tenant_key,
-        metadata_json=metadata,
-    )
+    # The checkpoint writes the metadata (dirty_workspace_metadata above). Writing it through
+    # the request session as well would leave a row lock in the caller's open transaction,
+    # and the checkpoint, which holds the workspace lock while it writes the same row from
+    # another connection, would wait on it for as long as the request waits for the workspace.
+    _remember_workspace_metadata(workspace, metadata)
     return normalized_mode, True
+
+
+def _remember_workspace_metadata(workspace: Any, metadata: dict[str, Any]) -> None:
+    """Keep the caller's workspace object in step with the mirror without queueing a write."""
+    try:
+        from sqlalchemy.orm.attributes import set_committed_value
+
+        set_committed_value(workspace, "metadata_json", dict(metadata))
+    except Exception:  # not an ORM instance
+        workspace.metadata_json = dict(metadata)
 
 
 __all__ = [

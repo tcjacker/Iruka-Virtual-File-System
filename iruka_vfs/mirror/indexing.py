@@ -6,6 +6,18 @@ from iruka_vfs.dependency_resolution import resolve_vfs_repositories
 from iruka_vfs.models import WorkspaceMirror
 
 
+class WorkspaceTreeCorruptError(ValueError):
+    """A node is its own ancestor. Without this check a path lookup would never return."""
+
+    def __init__(self, workspace_id: int, node_id: int) -> None:
+        super().__init__(
+            f"workspace {workspace_id} tree is corrupt: node {node_id} is its own ancestor. "
+            "Repair the parent_id of that row, then refresh the workspace."
+        )
+        self.workspace_id = workspace_id
+        self.node_id = node_id
+
+
 def ensure_children_sorted_locked(mirror: WorkspaceMirror, parent_id: int | None) -> None:
     child_ids = mirror.children_by_parent.get(parent_id, [])
     child_ids.sort(key=lambda node_id: (mirror.nodes[node_id].node_type, mirror.nodes[node_id].name))
@@ -16,7 +28,11 @@ def mirror_node_path_locked(mirror: WorkspaceMirror, node) -> str:
         return "/"
     names = [node.name]
     parent_id = node.parent_id
+    seen = {int(node.id)}
     while parent_id is not None:
+        if int(parent_id) in seen:
+            raise WorkspaceTreeCorruptError(int(mirror.workspace_id), int(parent_id))
+        seen.add(int(parent_id))
         parent = mirror.nodes.get(parent_id)
         if not parent or parent.parent_id is None:
             break

@@ -302,5 +302,171 @@ class TwoDatabasesTest(unittest.TestCase):
             second.close(second_db)
 
 
+class TreeCycleTest(_converged.ConvergedApiTestBase):
+    def test_a_parent_loop_raises_instead_of_spinning(self) -> None:
+        from types import SimpleNamespace
+
+        from iruka_vfs.mirror.indexing import WorkspaceTreeCorruptError, mirror_node_path_locked
+
+        first = SimpleNamespace(id=1, parent_id=2, name="a")
+        second = SimpleNamespace(id=2, parent_id=1, name="b")
+        mirror = SimpleNamespace(workspace_id=7, nodes={1: first, 2: second})
+        with self.assertRaisesRegex(WorkspaceTreeCorruptError, "workspace 7 .* node 1 is its own ancestor"):
+            mirror_node_path_locked(mirror, first)
+        own_parent = SimpleNamespace(id=3, parent_id=3, name="c")
+        with self.assertRaises(WorkspaceTreeCorruptError):
+            mirror_node_path_locked(SimpleNamespace(workspace_id=7, nodes={3: own_parent}), own_parent)
+
+    def test_a_node_cannot_be_moved_below_itself(self) -> None:
+        from iruka_vfs import service
+        from iruka_vfs.runtime import filesystem
+
+        handle = self._handle(1411, {"/workspace/a/b/f.txt": "x"})
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+
+            def attempt(mirror):
+                by_name = {node.name: node for node in mirror.nodes.values()}
+                revision = mirror.revision
+                with self.assertRaisesRegex(ValueError, "cannot move /workspace/a into itself"):
+                    filesystem._mutate_move_node(service, mirror, by_name["a"], parent_id=int(by_name["b"].id), name="a")
+                with self.assertRaisesRegex(ValueError, "into itself"):
+                    filesystem._mutate_move_node(service, mirror, by_name["a"], parent_id=int(by_name["a"].id), name="a")
+                self.assertEqual(mirror.revision, revision)
+                return None, False
+
+            service._mutate_workspace_mirror(1411, tenant_key="test-tenant", mutate=attempt)
+            self.assertEqual(handle.read_file(db, "/workspace/a/b/f.txt"), "x")
+
+
+class CommandLogWorkerTest(_converged.ConvergedApiTestBase):
+    def test_reconfiguring_retires_the_previous_log_worker(self) -> None:
+        import threading
+
+        def log_workers() -> list[threading.Thread]:
+            return [thread for thread in threading.enumerate() if thread.name == "vfs-command-log-worker"]
+
+        first = self._handle(1421, {"/workspace/files/demo.txt": "one"})
+        with self.SessionLocal() as db:
+            first.run(db, "cat /workspace/files/demo.txt")
+            first.flush()
+        before = log_workers()  # this configuration's worker, and maybe one still winding down
+        self.assertTrue(before)
+
+        _converged.ConvergedApiTestBase.setUp(self)  # configure_vfs_dependencies again
+        second = self._handle(1422, {"/workspace/files/demo.txt": "one"})
+        with self.SessionLocal() as db:
+            second.run(db, "cat /workspace/files/demo.txt")
+            second.flush()
+        for thread in before:
+            thread.join(5)
+        self.assertFalse(
+            [thread for thread in before if thread.is_alive()],
+            "the worker of the previous configuration kept running",
+        )
+        self.assertEqual(len(log_workers()), 1)
+
+
+class RedisReadReuseTest(unittest.TestCase):
+    """While the workspace lock is held, the mirror is fetched from Redis once, not per lookup."""
+
+    def setUp(self) -> None:
+        _redis_harness.EphemeralRedisFlowTest.setUp(self)
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+
+    def tearDown(self) -> None:
+        _redis_harness.EphemeralRedisFlowTest.tearDown(self)
+
+    def _handle(self, workspace_id: int, files: dict[str, str]):
+        key = f"runtime:reuse-{workspace_id}"
+        row = VFSWorkspace(id=workspace_id, tenant_id="test-tenant", runtime_key=key, metadata_json={})
+        seed = build_workspace_seed(runtime_key=key, tenant_id="test-tenant", workspace_files=files)
+        return create_workspace(workspace=row, tenant_id="test-tenant", workspace_seed=seed)
+
+    def _count_mirror_reads(self):
+        original = self.redis_client.mget
+        reads: list[int] = []
+
+        def counting(keys):
+            reads.append(1)
+            return original(keys)
+
+        patcher = patch.object(self.redis_client, "mget", counting)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return reads
+
+    def test_a_command_reads_the_mirror_a_fixed_number_of_times(self) -> None:
+        files = {f"/workspace/docs/f{index}.md": f"needle {index}\n" for index in range(30)}
+        handle = self._handle(1431, files)
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            with handle.agent_session(db, guidance="compact") as shell:
+                reads = self._count_mirror_reads()
+                self.assertEqual(shell.run("cat /workspace/docs/f1.md")["exit_code"], 0)
+                per_cat = len(reads)
+                reads.clear()
+                result = shell.run("grep -l needle /workspace/docs")
+                self.assertEqual(len(result["stdout"].split()), 30)
+                per_grep = len(reads)
+                reads.clear()
+                self.assertEqual(shell.run("echo more >> /workspace/docs/f1.md")["exit_code"], 0)
+                per_append = len(reads)
+            # Before the lock holder reused its copy, a grep over 30 files read the whole
+            # workspace from Redis more than 60 times.
+            self.assertLessEqual(per_cat, 4)
+            self.assertLessEqual(per_grep, 4)
+            self.assertLessEqual(per_append, 4)
+            self.assertEqual(handle.read_file(db, "/workspace/docs/f1.md"), "needle 1\nmore")
+            handle.close(db)
+
+    def test_a_failed_change_is_not_served_from_the_reused_copy(self) -> None:
+        from iruka_vfs import service
+
+        handle = self._handle(1432, {"/workspace/files/demo.txt": "one"})
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+
+            def half_done(mirror):
+                next(node for node in mirror.nodes.values() if node.name == "demo.txt").content_text = "HALF"
+                raise RuntimeError("failed half way")
+
+            def transaction(mirror, _ref):
+                with self.assertRaisesRegex(RuntimeError, "half way"):
+                    service._mutate_workspace_mirror(1432, tenant_key="test-tenant", mutate=half_done)
+                again = service._get_workspace_mirror(1432, tenant_key="test-tenant")
+                return next(node for node in again.nodes.values() if node.name == "demo.txt").content_text
+
+            from iruka_vfs.mirror.mutation import execute_workspace_mirror_transaction
+
+            self.assertEqual(
+                execute_workspace_mirror_transaction(1432, tenant_key="test-tenant", execute=transaction), "one"
+            )
+            self.assertEqual(handle.read_file(db, "/workspace/files/demo.txt"), "one")
+            handle.close(db)
+
+
+class CheckpointDebounceTest(_converged.ConvergedApiTestBase):
+    def test_a_burst_of_writes_schedules_one_checkpoint(self) -> None:
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+
+        handle = self._handle(1441, {"/workspace/files/demo.txt": "one"})
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            store = get_workspace_state_store()
+            ref = store.workspace_ref(mirror=store.get_workspace_mirror(1441, tenant_key="test-tenant"))
+            before = time.time()
+            handle.write(db, "/workspace/files/demo.txt", "two")
+            first = store.get_checkpoint_due_at(ref)
+            self.assertGreaterEqual(first, before + constants.VFS_CHECKPOINT_DEBOUNCE_SECONDS - 0.001)
+            for index in range(5):
+                handle.append(db, "/workspace/files/demo.txt", str(index))
+            self.assertEqual(store.get_checkpoint_due_at(ref), first)  # not pushed back, not repeated
+            self.assertTrue(handle.flush())
+
+
 if __name__ == "__main__":
     unittest.main()

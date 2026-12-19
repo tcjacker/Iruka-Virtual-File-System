@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from iruka_vfs.command_parser import parse_pipeline_and_redirect_detailed, split_chain
 from iruka_vfs.models import VirtualCommandResult
 from iruka_vfs.limits import WorkspaceLimitError, search_time_budget
+from iruka_vfs.timeutil import utc_now
 
 
 HELP_TEXT = """Virtual workspace shell
@@ -214,7 +215,7 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
             mutate=lambda mirror: _mutate_cd(mirror, int(node.id)),
         )
         if changed is None:
-            session.updated_at = datetime.utcnow()
+            session.updated_at = utc_now()
             db.add(session)
             db.flush()
         return VirtualCommandResult("", "", 0, {"cwd": service._node_path(db, node)})

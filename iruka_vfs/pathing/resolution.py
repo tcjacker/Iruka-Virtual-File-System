@@ -197,7 +197,13 @@ def node_path(db: Session, node: Any) -> str:
     names = [node.name]
     parent_id = node.parent_id
     repositories = resolve_vfs_repositories()
+    seen = {int(node.id)}
     while parent_id is not None:
+        if int(parent_id) in seen:
+            from iruka_vfs.mirror.indexing import WorkspaceTreeCorruptError
+
+            raise WorkspaceTreeCorruptError(int(node.workspace_id), int(parent_id))
+        seen.add(int(parent_id))
         if db is None:
             parent = repositories.node.get_node(db, int(parent_id), tenant_key)
         else:

@@ -46,6 +46,7 @@ from iruka_vfs.workspace_mirror import (
 from iruka_vfs.integrations.agent.access_mode import assert_workspace_access_mode
 from iruka_vfs import constants
 from iruka_vfs.limits import cap_output, shorten_for_log
+from iruka_vfs.timeutil import utc_now
 
 
 logger = logging.getLogger(__name__)
@@ -214,7 +215,7 @@ def _execute_virtual_bash_transaction(service, db: Session, workspace: Any, tena
             env_json={"PWD": VFS_ROOT},
             status="active",
         )
-        started_at = datetime.utcnow()
+        started_at = utc_now()
         set_active_workspace_tenant(tenant_key)
         set_active_workspace_scope(mirror.scope_key)
         if not redis_runtime:
@@ -257,7 +258,7 @@ def _execute_virtual_bash_transaction(service, db: Session, workspace: Any, tena
             "result": result,
             "cwd_path": node_path(db, cwd_node),
             "started_at": started_at,
-            "ended_at": datetime.utcnow(),
+            "ended_at": utc_now(),
             "task_guidance": task_guidance,
         }
 

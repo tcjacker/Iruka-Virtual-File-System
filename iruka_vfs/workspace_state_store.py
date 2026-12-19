@@ -5,6 +5,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from contextvars import ContextVar
 from typing import Any, Protocol
 
 from iruka_vfs.models import WorkspaceMirror
@@ -161,9 +162,70 @@ def _workspace_ref_from_token(token: str) -> WorkspaceStateRef | None:
         return None
 
 
+def _debounced_due_at(pending: float | None) -> float:
+    """When the checkpoint for a write should run.
+
+    The first write of a burst schedules it one debounce interval ahead and the writes that
+    follow leave it there, so a burst is saved once instead of once per write, and a steady
+    stream of writes cannot push it back for ever.
+    """
+    from iruka_vfs import constants
+
+    now = time.time()
+    latest = now + max(float(constants.VFS_CHECKPOINT_DEBOUNCE_SECONDS), 0.0)
+    if pending is not None and now < float(pending) <= latest:
+        return float(pending)
+    return latest
+
+
+# Mirrors held by the caller that owns the workspace lock, by base key: [ref, mirror or None].
+# While the lock is held nobody else can change the mirror in Redis, so every read inside
+# that critical section can use the copy it already loaded instead of fetching and decoding
+# the whole workspace again. None means "reload on next read" (after a failed change).
+_PINNED_MIRRORS: ContextVar[dict[str, list] | None] = ContextVar("vfs_pinned_mirrors", default=None)
+
+
 class RedisWorkspaceStateStore:
     def __init__(self, *, redis_client_factory) -> None:
         self._redis_client_factory = redis_client_factory
+
+    def pin_mirror(self, workspace_ref: WorkspaceStateRef, mirror: WorkspaceMirror):
+        """Serve reads of this workspace from ``mirror`` until ``unpin_mirror``.
+
+        Only for a caller that holds the workspace lock. Returns a token for ``unpin_mirror``,
+        or None when the workspace is already pinned by an enclosing caller.
+        """
+        pins = _PINNED_MIRRORS.get()
+        base_key = self._base_key(workspace_ref)
+        if pins is not None and base_key in pins:
+            return None
+        return _PINNED_MIRRORS.set({**(pins or {}), base_key: [workspace_ref, mirror]})
+
+    def unpin_mirror(self, token) -> None:
+        if token is not None:
+            _PINNED_MIRRORS.reset(token)
+
+    def invalidate_pinned_mirror(self, workspace_ref: WorkspaceStateRef) -> None:
+        """Forget the pinned copy (it may hold half of a change that failed); reload on next read."""
+        pins = _PINNED_MIRRORS.get()
+        entry = pins.get(self._base_key(workspace_ref)) if pins else None
+        if entry is not None:
+            entry[1] = None
+
+    @staticmethod
+    def _pinned_for(workspace_id: int, tenant_key: str, scope_key: str | None) -> WorkspaceMirror | None:
+        pins = _PINNED_MIRRORS.get()
+        if not pins:
+            return None
+        for ref, mirror in pins.values():
+            if (
+                mirror is not None
+                and int(ref.workspace_id) == int(workspace_id)
+                and str(ref.tenant_key) == str(tenant_key)
+                and (scope_key is None or str(ref.scope_key) == str(scope_key))
+            ):
+                return mirror
+        return None
 
     def _client(self):
         return self._redis_client_factory()
@@ -206,6 +268,9 @@ class RedisWorkspaceStateStore:
 
         resolved_tenant_key = mirror_api.effective_tenant_key(tenant_key)
         resolved_scope_key = mirror_api.effective_workspace_scope(scope_key)
+        pinned = self._pinned_for(int(workspace_id), resolved_tenant_key, scope_key)
+        if pinned is not None:
+            return pinned
         client = self._client()
         base_key = client.get(_workspace_index_key(resolved_tenant_key, workspace_id, resolved_scope_key))
         if not base_key and scope_key is None:
@@ -223,6 +288,15 @@ class RedisWorkspaceStateStore:
         return self._load_mirror_at(self._base_key(workspace_ref))
 
     def _load_mirror_at(self, base_key: str) -> WorkspaceMirror | None:
+        pins = _PINNED_MIRRORS.get()
+        entry = pins.get(base_key) if pins else None
+        if entry is None:
+            return self._read_mirror_at(base_key)
+        if entry[1] is None:
+            entry[1] = self._read_mirror_at(base_key)
+        return entry[1]
+
+    def _read_mirror_at(self, base_key: str) -> WorkspaceMirror | None:
         from iruka_vfs.file_history import deserialize_file_history
         from iruka_vfs.mirror.keys import (
             workspace_mirror_dirty_nodes_key,
@@ -309,9 +383,15 @@ class RedisWorkspaceStateStore:
         if writer is not client:
             writer.execute()
         mirror.history_dirty = False
+        pins = _PINNED_MIRRORS.get()
+        pinned = pins.get(self._base_key(workspace_ref)) if pins else None
+        if pinned is not None:
+            pinned[1] = mirror  # what was just stored is what the lock holder reads next
         if dirty:
             self.mark_workspace_dirty(workspace_ref)
-            self.enqueue_workspace_checkpoint(workspace_ref)
+            self.enqueue_workspace_checkpoint(
+                workspace_ref, due_at=_debounced_due_at(self.get_checkpoint_due_at(workspace_ref))
+            )
         else:
             self.clear_workspace_dirty(workspace_ref)
         return workspace_ref
@@ -359,6 +439,7 @@ class RedisWorkspaceStateStore:
             workspace_id=int(workspace_id),
             scope_key=resolved_scope_key,
         )
+        self.invalidate_pinned_mirror(workspace_ref)
         base_key = client.get(_workspace_index_key(resolved_tenant_key, workspace_id, resolved_scope_key))
         if not base_key:
             return
@@ -405,11 +486,20 @@ class RedisWorkspaceStateStore:
             base_key = self._base_key(resolved_ref)
         from iruka_vfs import constants
 
-        return client.lock(
-            workspace_lock_key(base_key),
-            timeout=max(float(constants.VFS_REDIS_LOCK_TIMEOUT_SECONDS), 1.0),
-            blocking_timeout=max(float(constants.VFS_REDIS_LOCK_WAIT_SECONDS), 0.1),
-        )
+        options = {
+            "timeout": max(float(constants.VFS_REDIS_LOCK_TIMEOUT_SECONDS), 1.0),
+            "blocking_timeout": max(float(constants.VFS_REDIS_LOCK_WAIT_SECONDS), 0.1),
+        }
+        try:
+            # redis-py waits 0.1 s between attempts by default, which is longer than most
+            # commands hold the lock.
+            return client.lock(
+                workspace_lock_key(base_key),
+                sleep=max(float(constants.VFS_REDIS_LOCK_RETRY_SECONDS), 0.001),
+                **options,
+            )
+        except TypeError:  # a stand-in client whose lock() has no retry interval
+            return client.lock(workspace_lock_key(base_key), **options)
 
     def enqueue_workspace_checkpoint(
         self,
@@ -704,7 +794,9 @@ class LocalMemoryStateStore:
         self._state.local_workspace_indexes[(workspace_ref.tenant_key, workspace_ref.workspace_id, None)] = base_key
         if _mirror_has_dirty_state(mirror):
             self.mark_workspace_dirty(workspace_ref)
-            self.enqueue_workspace_checkpoint(workspace_ref)
+            self.enqueue_workspace_checkpoint(
+                workspace_ref, due_at=_debounced_due_at(self.get_checkpoint_due_at(workspace_ref))
+            )
         else:
             self.clear_workspace_dirty(workspace_ref)
         return workspace_ref

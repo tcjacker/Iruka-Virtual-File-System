@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from iruka_vfs.cache.ops import cache_metric_inc
 from iruka_vfs.constants import MEMORY_CACHE_ENABLED, MEMORY_CACHE_FLUSH_BATCH, MEMORY_CACHE_FLUSH_INTERVAL_SECONDS
 from iruka_vfs import runtime_state as state
+from iruka_vfs.timeutil import utc_now
 
 
 def ensure_mem_cache_worker(engine: Engine) -> None:
@@ -72,7 +73,7 @@ def mem_cache_flush_worker(generation: int | None = None) -> None:
                     {
                         "content_text": final_content,
                         "new_version_no": final_version,
-                        "updated_at": datetime.utcnow(),
+                        "updated_at": utc_now(),
                         "file_id": file_id,
                         "expected_version_no": expected_db_version,
                     },

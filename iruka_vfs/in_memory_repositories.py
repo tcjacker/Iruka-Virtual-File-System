@@ -6,6 +6,7 @@ from threading import Lock
 from typing import Any
 
 from iruka_vfs.repositories import VFSRepositories
+from iruka_vfs.timeutil import utc_now
 
 
 def _construct_row(row_type: type[Any], **payload: Any) -> Any:
@@ -159,9 +160,9 @@ class InMemorySessionRepository:
             status=status,
         )
         if hasattr(session, "created_at"):
-            session.created_at = datetime.utcnow()
+            session.created_at = utc_now()
         if hasattr(session, "updated_at"):
-            session.updated_at = datetime.utcnow()
+            session.updated_at = utc_now()
         self.state.sessions[int(session_id)] = session
         return session
 
@@ -178,7 +179,7 @@ class InMemorySessionRepository:
             return
         session.cwd_node_id = int(cwd_node_id)
         if hasattr(session, "updated_at"):
-            session.updated_at = datetime.utcnow()
+            session.updated_at = utc_now()
 
 
 @dataclass(frozen=True)
@@ -237,7 +238,7 @@ class InMemoryNodeRepository:
         with self.state.lock:
             node_id = self.state.next_node_id
             self.state.next_node_id += 1
-        now = datetime.utcnow()
+        now = utc_now()
         node = _construct_row(
             self.VirtualFileNode,
             id=node_id,
@@ -319,11 +320,11 @@ class InMemoryNodeRepository:
         node.content_text = content_text
         node.version_no = int(version_no)
         if hasattr(node, "updated_at"):
-            node.updated_at = datetime.utcnow()
+            node.updated_at = utc_now()
 
     def touch_node(self, db, *, node: Any) -> None:
         if hasattr(node, "updated_at"):
-            node.updated_at = datetime.utcnow()
+            node.updated_at = utc_now()
 
     def search_subtree_files(
         self,

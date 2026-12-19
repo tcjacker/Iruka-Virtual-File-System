@@ -932,5 +932,36 @@ class DeprecationTest(ConvergedApiTestBase):
         self.assertNotIn("VirtualWorkspaceHandle", iruka_vfs.__all__)
 
 
+class RequestSessionStaysCleanTest(ConvergedApiTestBase):
+    def test_mode_switches_do_not_write_through_the_request_session(self) -> None:
+        # Access mode is persisted by the checkpoint, on its own connection. A write through
+        # the request session would become a row lock in the caller's open transaction, and
+        # the checkpoint would wait on it while holding the workspace lock (see the
+        # PostgreSQL integration test for the real thing).
+        from iruka_vfs.dependency_resolution import resolve_vfs_repositories
+
+        handle = self._handle(1301, {"/workspace/files/demo.txt": "one"})
+        repository_type = type(resolve_vfs_repositories().workspace)
+        original = repository_type.update_workspace_metadata
+        sessions_used: list[object] = []
+
+        def recording(repository, db, **kwargs):
+            sessions_used.append(db)
+            return original(repository, db, **kwargs)
+
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            with patch.object(repository_type, "update_workspace_metadata", recording):
+                handle.run(db, "cat /workspace/files/demo.txt")
+                with handle.agent_session(db) as shell:
+                    self.assertEqual(self._mode(db, handle), "agent")
+                    shell.run("echo two > /workspace/files/demo.txt")
+                self.assertTrue(handle.flush())
+            self.assertTrue(sessions_used, "the checkpoint should have written the metadata")
+            self.assertFalse([used for used in sessions_used if used is db])
+            self.assertEqual(self._mode(db, handle), "host")
+            self.assertEqual(handle.workspace.metadata_json["virtual_access_mode"], "host")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -33,6 +33,9 @@ def _engine_with_search_path(database_url: str, schema_name: str) -> Engine:
             cursor.execute(f"SET search_path TO {_quote_ident(schema_name)}")
         finally:
             cursor.close()
+        # SET is transactional: without this commit, a rollback of the first transaction on
+        # the connection (a checkpoint that failed, say) would put the search path back.
+        dbapi_connection.commit()
 
     return engine
 
@@ -315,6 +318,140 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
                 tenant_key=self.test_tenant,
             )
             self.assertFalse(bool(current_mirror.dirty_content_node_ids))
+
+    # --- request transactions and checkpoints -------------------------------------------
+
+    def _converged_workspace(self, db, runtime_key: str, *, commit_row: bool = True):
+        from iruka_vfs import build_workspace_seed, create_workspace
+
+        configure_vfs_dependencies(self._base_dependencies(workspace_state_backend="local-memory"))
+        for name in (
+            "iruka_vfs.dependency_resolution",
+            "iruka_vfs.service_ops.state",
+            "iruka_vfs.workspace_mirror",
+            "iruka_vfs.service",
+            "iruka_vfs.mirror.checkpoint",
+        ):
+            importlib.reload(importlib.import_module(name))
+        row = VFSWorkspace(tenant_id=self.test_tenant, runtime_key=runtime_key, metadata_json={})
+        db.add(row)
+        if commit_row:
+            db.commit()
+            db.refresh(row)
+        seed = build_workspace_seed(
+            runtime_key=runtime_key,
+            tenant_id=self.test_tenant,
+            workspace_files={"/workspace/files/demo.txt": "hello"},
+        )
+        return create_workspace(workspace=row, tenant_id=self.test_tenant, workspace_seed=seed)
+
+    def _run_bounded(self, body, seconds: float = 30.0) -> None:
+        """Run ``body`` in a thread so that a deadlock fails the test instead of hanging it."""
+        import threading
+
+        failures: list[BaseException] = []
+
+        def target() -> None:
+            try:
+                body()
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                failures.append(exc)
+
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        thread.join(seconds)
+        self.assertFalse(thread.is_alive(), "the request and the checkpoint are waiting on each other")
+        if failures:
+            raise failures[0]
+
+    def test_autoflush_session_does_not_block_checkpoints(self) -> None:
+        # The default sessionmaker (autoflush=True) flushes pending changes before each query.
+        # A mode switch must therefore leave nothing pending on the request session, or the
+        # checkpoint would wait on that row while the request waits for the workspace lock.
+        AutoflushSession = sessionmaker(bind=self.engine, class_=Session)
+
+        def body() -> None:
+            with AutoflushSession() as db:
+                workspace = self._converged_workspace(db, "runtime:autoflush")
+                workspace.ensure(db, include_tree=False)
+                db.commit()
+                for index in range(5):
+                    result = workspace.run(db, f"echo {index} >> /workspace/files/log.txt")
+                    self.assertEqual(result["exit_code"], 0)
+                    self.assertEqual(list(db.dirty), [])
+                    self.assertTrue(workspace.flush())
+                workspace.write(db, "/workspace/notes/n.md", "note")
+                self.assertTrue(workspace.flush())
+                db.commit()
+                workspace_id = int(workspace.workspace.id)
+            with self.SessionLocal() as db:
+                files = {
+                    row.name: row.content_text
+                    for row in db.scalars(
+                        select(VFSFileNode).where(
+                            VFSFileNode.workspace_id == workspace_id, VFSFileNode.node_type == "file"
+                        )
+                    )
+                }
+                self.assertEqual(files, {"demo.txt": "hello", "log.txt": "01234", "n.md": "note"})
+                stored = db.get(VFSWorkspace, workspace_id)
+                self.assertEqual(stored.metadata_json["virtual_access_mode"], "host")
+
+        self._run_bounded(body)
+
+    def test_uncommitted_bootstrap_postpones_the_checkpoint(self) -> None:
+        def body() -> None:
+            with self.SessionLocal() as db:
+                workspace = self._converged_workspace(db, "runtime:uncommitted")
+                workspace.ensure(db, include_tree=False)  # not committed: other connections cannot see the rows
+                with self.assertLogs("iruka_vfs.mirror.checkpoint", level="WARNING") as logs:
+                    self.assertEqual(workspace.run(db, "echo hi > /workspace/files/new.txt")["exit_code"], 0)
+                    self.assertFalse(workspace.flush())
+                self.assertTrue(any("checkpoint postponed" in line for line in logs.output))
+                self.assertEqual(workspace.read_file(db, "/workspace/files/new.txt"), "hi")
+                db.commit()
+                self.assertTrue(workspace.flush())
+                self.assertEqual(self._stored_files(int(workspace.workspace.id)), {"demo.txt": "hello", "new.txt": "hi"})
+
+        self._run_bounded(body)
+
+    def test_a_row_lock_held_by_the_request_times_out_instead_of_hanging(self) -> None:
+        from unittest.mock import patch
+
+        from iruka_vfs import constants
+
+        def body() -> None:
+            with self.SessionLocal() as db, patch.object(constants, "VFS_CHECKPOINT_DB_LOCK_TIMEOUT_MS", 200):
+                workspace = self._converged_workspace(db, "runtime:row-lock")
+                workspace.ensure(db, include_tree=False)
+                db.commit()
+                workspace_id = int(workspace.workspace.id)
+                # The host's own transaction locks the rows the checkpoint has to update.
+                db.execute(
+                    text("SELECT id FROM virtual_file_nodes WHERE workspace_id = :id FOR UPDATE"),
+                    {"id": workspace_id},
+                )
+                workspace.write(db, "/workspace/files/demo.txt", "changed")
+                with self.assertLogs("iruka_vfs.mirror.checkpoint", level="WARNING") as logs:
+                    self.assertFalse(workspace.flush())
+                self.assertTrue(any("checkpoint postponed" in line for line in logs.output))
+                self.assertEqual(self._stored_files(workspace_id), {"demo.txt": "hello"})
+                db.commit()
+                self.assertTrue(workspace.flush())
+                self.assertEqual(self._stored_files(workspace_id), {"demo.txt": "changed"})
+
+        self._run_bounded(body)
+
+    def _stored_files(self, workspace_id: int) -> dict[str, str]:
+        with self.SessionLocal() as db:
+            return {
+                row.name: row.content_text
+                for row in db.scalars(
+                    select(VFSFileNode).where(
+                        VFSFileNode.workspace_id == workspace_id, VFSFileNode.node_type == "file"
+                    )
+                )
+            }
 
 
 if __name__ == "__main__":

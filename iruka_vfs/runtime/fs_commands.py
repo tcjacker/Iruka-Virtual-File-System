@@ -6,6 +6,7 @@ from pathlib import PurePosixPath
 from sqlalchemy.orm import Session
 
 from iruka_vfs.models import VirtualCommandResult
+from iruka_vfs.timeutil import utc_now
 
 
 def exec_touch(db: Session, session, args: list[str]) -> VirtualCommandResult:
@@ -41,7 +42,7 @@ def exec_touch(db: Session, session, args: list[str]) -> VirtualCommandResult:
                 mutate=lambda mirror: _mutate_touch_existing_file(mirror, node),
             )
             if updated is None:
-                node.updated_at = datetime.utcnow()
+                node.updated_at = utc_now()
                 service._repositories.node.touch_node(db, node=node)
             existing.append(service._node_path(db, node))
             continue
@@ -62,7 +63,7 @@ def exec_touch(db: Session, session, args: list[str]) -> VirtualCommandResult:
 
 def _mutate_touch_existing_file(mirror, node):
     mirror_node = mirror.nodes.get(int(node.id), node)
-    mirror_node.updated_at = datetime.utcnow()
+    mirror_node.updated_at = utc_now()
     mirror.dirty_content_node_ids.add(int(mirror_node.id))
     mirror.revision += 1
     return True, True

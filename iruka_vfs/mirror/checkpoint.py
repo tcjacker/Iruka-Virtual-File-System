@@ -21,6 +21,7 @@ from iruka_vfs.limits import shorten_for_log
 from iruka_vfs.models import WorkspaceMirror
 from iruka_vfs.service_ops.state import get_workspace_state_store
 from iruka_vfs import runtime_state
+from iruka_vfs.timeutil import utc_now
 
 
 def mirror_has_dirty_state(mirror: WorkspaceMirror) -> bool:
@@ -85,7 +86,7 @@ def _record_checkpoint_failure(workspace_ref, *, reason: str, error_payload: dic
                 "failure_count": failure_count,
                 "reason": reason,
                 "last_failure": error_payload,
-                "ts": datetime.utcnow().isoformat(),
+                "ts": utc_now().isoformat(),
             },
         )
         return True, failure_count
@@ -363,7 +364,7 @@ def workspace_checkpoint_worker(generation: int | None = None) -> None:
         except Exception as exc:
             service._cache_metric_inc("flush_error")
             error_payload = {
-                "ts": datetime.utcnow().isoformat(),
+                "ts": utc_now().isoformat(),
                 "error_type": type(exc).__name__,
                 "error_message": str(exc),
                 "traceback": traceback.format_exc(limit=20),
@@ -397,6 +398,35 @@ def run_checkpoint_cycle(workspace_ref) -> tuple[bool, bool]:
     return ok, has_more_dirty
 
 
+def _apply_db_lock_timeout(db: Session) -> None:
+    """Bound row-lock waits of a checkpoint transaction (PostgreSQL only).
+
+    A checkpoint holds the workspace lock while it writes. If a request transaction holds a
+    lock on one of those rows and is itself waiting for the workspace lock, the database
+    cannot see the cycle; without a bound both would wait forever.
+    """
+    from iruka_vfs import constants
+
+    timeout_ms = int(constants.VFS_CHECKPOINT_DB_LOCK_TIMEOUT_MS)
+    if timeout_ms <= 0:
+        return
+    try:
+        dialect_name = db.get_bind().dialect.name
+    except Exception:
+        return
+    if dialect_name != "postgresql":
+        return
+    from sqlalchemy import text
+
+    db.execute(text("SELECT set_config('lock_timeout', :value, true)"), {"value": f"{timeout_ms}ms"})
+
+
+def _blocked_by_open_transaction(exc: BaseException) -> bool:
+    """PostgreSQL: a row-lock wait that timed out (55P03), or a parent row that is not visible
+    yet because the transaction that inserted it has not committed (23503)."""
+    return str(getattr(getattr(exc, "orig", None), "sqlstate", "") or "") in {"55P03", "23503"}
+
+
 def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None) -> bool:
     from iruka_vfs import service
     from iruka_vfs import workspace_mirror as mirror_api
@@ -413,6 +443,10 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
         return True
     mirror = transaction["mirror"]
     lock = transaction["lock"]
+    # The lock is held from here on, so the mirror just loaded stays the stored one:
+    # let the reads below reuse it instead of fetching the workspace again.
+    pin = getattr(store, "pin_mirror", None)
+    pin_token = pin(resolved_ref, mirror) if pin is not None else None
     try:
         with mirror.lock:
             snapshot = _snapshot_dirty_batch_locked(mirror)
@@ -423,6 +457,7 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
 
         db = session_maker()
         try:
+            _apply_db_lock_timeout(db)
             repositories = resolve_vfs_repositories()
             remapped_ids: list[tuple[int, int]] = []
             pending_payloads = [dict(item) for item in list(snapshot["dirty_payloads"])]
@@ -491,12 +526,20 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
         except Exception as exc:
             db.rollback()
             service._cache_metric_inc("flush_error")
+            if _blocked_by_open_transaction(exc):
+                logger.warning(
+                    "checkpoint postponed: rows of workspace %s (tenant %s) are locked by, or not yet "
+                    "committed by, another transaction. Commit the request session after ensure() "
+                    "and before long-running work.",
+                    resolved_ref.workspace_id,
+                    resolved_ref.tenant_key,
+                )
             store.set_error_payload(
                 resolved_ref,
                 {
                     "workspace_id": int(snapshot["workspace_id"]) if "snapshot" in locals() else None,
                     "tenant_key": str(snapshot["tenant_key"]) if "snapshot" in locals() else None,
-                    "ts": datetime.utcnow().isoformat(),
+                    "ts": utc_now().isoformat(),
                     "error_type": type(exc).__name__,
                     "error_message": str(exc),
                     "traceback": traceback.format_exc(limit=20),
@@ -515,6 +558,8 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
                 )
                 if not lock.acquire(blocking=True):
                     raise TimeoutError(f"failed to re-acquire workspace lock: {resolved_ref.workspace_id}")
+                if pin_token is not None:
+                    store.invalidate_pinned_mirror(resolved_ref)  # someone else may have written
             current = store.load_workspace_mirror(resolved_ref)
             if not current:
                 store.clear_workspace_dirty(resolved_ref)
@@ -528,6 +573,8 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
         finally:
             db.close()
     finally:
+        if pin_token is not None:
+            store.unpin_mirror(pin_token)
         release_workspace_lock(lock, resolved_ref.workspace_id)
     return True
 

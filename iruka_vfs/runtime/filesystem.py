@@ -9,6 +9,7 @@ from iruka_vfs.memory_cache import update_cache_after_write as _update_cache_aft
 from iruka_vfs.change_events import record_change
 from iruka_vfs.file_history import drop_file_history, record_file_version
 from iruka_vfs.limits import check_file_size, check_workspace_totals
+from iruka_vfs.timeutil import utc_now
 
 
 def get_or_create_session(db: Session, workspace_id: int):
@@ -113,8 +114,8 @@ def _mutate_get_or_create_child_dir(service, mirror, tenant_key: str, workspace_
         node_type="dir",
         content_text="",
         version_no=1,
-        created_at=datetime.utcnow(),
-        updated_at=datetime.utcnow(),
+        created_at=utc_now(),
+        updated_at=utc_now(),
     )
     mirror.next_temp_id -= 1
     mirror.nodes[int(node.id)] = node
@@ -225,8 +226,8 @@ def _mutate_get_or_create_child_file(
         node_type="file",
         content_text=content,
         version_no=1,
-        created_at=datetime.utcnow(),
-        updated_at=datetime.utcnow(),
+        created_at=utc_now(),
+        updated_at=utc_now(),
     )
     mirror.next_temp_id -= 1
     mirror.nodes[int(node.id)] = node
@@ -256,7 +257,7 @@ def write_file(db: Session, node, content: str, *, op: str) -> int:
         next_version = base_version + 1
         node.content_text = content
         node.version_no = next_version
-        node.updated_at = datetime.utcnow()
+        node.updated_at = utc_now()
         service._repositories.node.touch_node(db, node=node)
         return int(next_version)
 
@@ -278,7 +279,7 @@ def _mutate_write_file(service, mirror, node, content: str):
         record_file_version(mirror, int(mirror_node.id), version_no=base_version, content=previous_content)
     mirror_node.content_text = content
     mirror_node.version_no = next_version
-    mirror_node.updated_at = datetime.utcnow()
+    mirror_node.updated_at = utc_now()
     mirror.dirty_content_node_ids.add(int(mirror_node.id))
     mirror.revision += 1
     record_change(
@@ -315,10 +316,20 @@ def _mutate_move_node(service, mirror, node, *, parent_id: int, name: str):
         mirror_node = node
         service._rebuild_workspace_mirror_indexes_locked(mirror)
     old_path = service._mirror_node_path_locked(mirror, mirror_node)
+    # Refuse a move that would put the node below itself: the result would be a loop
+    # that no path lookup can leave.
+    ancestor_id: int | None = int(parent_id)
+    hops = 0
+    while ancestor_id is not None and hops <= len(mirror.nodes):
+        if ancestor_id == int(mirror_node.id):
+            raise ValueError(f"cannot move {old_path} into itself")
+        ancestor = mirror.nodes.get(ancestor_id)
+        ancestor_id = int(ancestor.parent_id) if ancestor is not None and ancestor.parent_id is not None else None
+        hops += 1
     mirror_node.parent_id = int(parent_id)
     mirror_node.name = str(name)
     mirror_node.version_no = int(mirror_node.version_no or 1) + 1
-    mirror_node.updated_at = datetime.utcnow()
+    mirror_node.updated_at = utc_now()
     mirror.dirty_structure_node_ids.add(int(mirror_node.id))
     mirror.revision += 1
     service._rebuild_workspace_mirror_indexes_locked(mirror)

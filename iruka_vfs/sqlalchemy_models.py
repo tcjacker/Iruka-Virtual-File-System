@@ -4,6 +4,7 @@ from datetime import datetime
 
 from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from iruka_vfs.timeutil import utc_now
 
 class Base(DeclarativeBase):
     pass
@@ -21,8 +22,8 @@ class VFSWorkspace(Base):
     current_objective: Mapped[str] = mapped_column(Text, nullable=False, default="")
     focus_json: Mapped[dict] = mapped_column(JSON, default=dict)
     metadata_json: Mapped[dict] = mapped_column(JSON, default=dict)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
 
 
 class VFSFileNode(Base):
@@ -40,8 +41,8 @@ class VFSFileNode(Base):
     node_type: Mapped[str] = mapped_column(String(16), nullable=False, default="file")
     content_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
     version_no: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
 
 
 class VFSShellSession(Base):
@@ -54,8 +55,8 @@ class VFSShellSession(Base):
     cwd_node_id: Mapped[int | None] = mapped_column(ForeignKey("virtual_file_nodes.id"), nullable=True)
     env_json: Mapped[dict] = mapped_column(JSON, default=dict)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
 
 
 class VFSShellCommand(Base):
@@ -71,8 +72,8 @@ class VFSShellCommand(Base):
     stdout_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
     stderr_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
     artifacts_json: Mapped[dict] = mapped_column(JSON, default=dict)
-    started_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-    ended_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    started_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    ended_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
 
 
 class VFSPatch(Base):
@@ -88,7 +89,7 @@ class VFSPatch(Base):
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="applied")
     conflict_json: Mapped[dict] = mapped_column(JSON, default=dict)
     applied_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
 
 
 # Backward-compatible aliases for host repos still expecting the old names.
