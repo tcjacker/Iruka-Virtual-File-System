@@ -329,7 +329,7 @@ class RunLeavesNothingUnsavedTest(ConvergedApiTestBase):
                 for node in repositories.node.list_workspace_nodes(db, 981, "test-tenant")
                 if node.node_type == "file"
             }
-            self.assertEqual(stored.get("new.txt"), "saved")
+            self.assertEqual(stored.get("new.txt"), "saved\n")
 
     def test_agent_session_saves_host_writes_before_the_agent_starts(self) -> None:
         from tests.support import without_background_checkpoints
@@ -352,7 +352,7 @@ class RunLeavesNothingUnsavedTest(ConvergedApiTestBase):
             with handle.agent_session(db) as shell:
                 self.assertEqual(stored().get("host.txt"), "from host")
                 shell.run("echo agent > /workspace/files/agent.txt")
-            self.assertEqual(stored().get("agent.txt"), "agent")
+            self.assertEqual(stored().get("agent.txt"), "agent\n")
 
 
 class TailTest(ConvergedApiTestBase):
@@ -650,6 +650,42 @@ class LimitsTest(ConvergedApiTestBase):
         self.assertIn("workspace_id=1013", captured.output[0])
         self.assertIn("database is gone", captured.output[0])
         self.assertIn("dead-lettered", captured.output[-1])
+
+
+class RedirectNewlineTest(ConvergedApiTestBase):
+    """A redirect writes what a shell would: the command's lines, each ended by a newline."""
+
+    def test_echo_appends_lines_not_fragments(self) -> None:
+        handle = self._handle(921)
+        with self.SessionLocal() as db:
+            with handle.agent_session(db, guidance="compact") as shell:
+                for command in (
+                    "echo first > /workspace/files/out-log.txt",
+                    "echo second >> /workspace/files/out-log.txt",
+                    "echo >> /workspace/files/out-log.txt",
+                    "echo -n no newline >> /workspace/files/out-log.txt",
+                ):
+                    self.assertEqual(shell.run(command)["exit_code"], 0, command)
+                # What is shown for a command still has no trailing newline.
+                self.assertEqual(shell.run("echo shown")["stdout"], "shown")
+                self.assertEqual(shell.run("cat /workspace/files/out-log.txt | wc -l")["stdout"].split()[0], "3")
+            self.assertEqual(handle.read_file(db, "/workspace/files/out-log.txt"), "first\nsecond\n\nno newline")
+
+    def test_line_output_gets_its_newline_and_file_content_is_copied_as_it_is(self) -> None:
+        handle = self._handle(922)
+        with self.SessionLocal() as db:
+            handle.write(db, "/workspace/files/open.txt", "no newline at the end")
+            with handle.agent_session(db, guidance="compact") as shell:
+                for command in (
+                    "sed -n '1,1p' /workspace/files/demo.txt > /workspace/files/out-lines.txt",
+                    "sed -n '3,3p' /workspace/files/demo.txt >> /workspace/files/out-lines.txt",
+                    "cat /workspace/files/open.txt > /workspace/files/out-copy.txt",
+                    "cat <<'EOF' > /workspace/files/out-doc.txt\nalpha\nbeta\nEOF",
+                ):
+                    self.assertEqual(shell.run(command)["exit_code"], 0, command)
+            self.assertEqual(handle.read_file(db, "/workspace/files/out-lines.txt"), "line1\nline3\n")
+            self.assertEqual(handle.read_file(db, "/workspace/files/out-copy.txt"), "no newline at the end")
+            self.assertEqual(handle.read_file(db, "/workspace/files/out-doc.txt"), "alpha\nbeta\n")
 
 
 class SedRangeTest(ConvergedApiTestBase):

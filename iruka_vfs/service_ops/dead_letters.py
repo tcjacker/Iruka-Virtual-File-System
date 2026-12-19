@@ -7,8 +7,9 @@ def list_dead_letter_workspaces() -> list[dict[str, Any]]:
     """Workspaces whose background checkpoint gave up after repeated failures.
 
     Their changes are still in the live mirror and are not in the repository. Each
-    entry carries the workspace id, tenant, database scope, failure count, the reason
-    and the last error.
+    entry carries the workspace id, tenant, database scope, failure count, the reason,
+    the last error and how often the worker has retried it since. The worker retries
+    every ``VFS_CHECKPOINT_DEAD_LETTER_RETRY_SECONDS``; an entry disappears once saved.
     """
     from iruka_vfs.service_ops.state import get_workspace_state_store
 
@@ -25,6 +26,7 @@ def list_dead_letter_workspaces() -> list[dict[str, Any]]:
                 "failure_count": int(payload.get("failure_count") or 0),
                 "reason": str(payload.get("reason") or ""),
                 "dead_lettered_at": payload.get("ts"),
+                "auto_retries": int(payload.get("auto_retries") or 0),
                 "error_type": last_failure.get("error_type"),
                 "error_message": last_failure.get("error_message") or last_failure.get("error"),
             }

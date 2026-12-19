@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime
 import logging
 import threading
@@ -88,6 +89,7 @@ def _record_checkpoint_failure(workspace_ref, *, reason: str, error_payload: dic
                 "reason": reason,
                 "last_failure": error_payload,
                 "ts": utc_now().isoformat(),
+                "retried_at": time.time(),  # the automatic retry counts its interval from here
             },
         )
         return True, failure_count
@@ -366,19 +368,16 @@ def workspace_checkpoint_worker(generation: int | None = None) -> None:
     next_orphan_check = 0.0
     while not superseded():
         if time.time() >= next_orphan_check:
-            next_orphan_check = time.time() + _requeue_orphaned_checkpoints(store)
+            next_orphan_check = time.time() + min(
+                _requeue_orphaned_checkpoints(store), _retry_dead_letters(store, superseded)
+            )
         try:
             workspace_ref = store.pop_checkpoint(timeout_seconds=max(int(MEMORY_CACHE_FLUSH_INTERVAL_SECONDS), 1))
         except Exception:
             continue
         if not workspace_ref:
             continue
-        # Announce the work before looking at the exit flag: the exit hook sets the flag
-        # and then waits for the announced workers, so one of the two sees the other.
-        me = threading.get_ident()
-        with runtime_state.checkpoint_busy_changed:
-            runtime_state.checkpoint_busy_workers.add(me)
-        try:
+        with _announced_work():
             if superseded():
                 # Reconfigured, or the process is exiting: hand the entry back untouched.
                 try:
@@ -387,10 +386,71 @@ def workspace_checkpoint_worker(generation: int | None = None) -> None:
                     pass
                 return
             _process_checkpoint_entry(store, workspace_ref)
-        finally:
-            with runtime_state.checkpoint_busy_changed:
-                runtime_state.checkpoint_busy_workers.discard(me)
-                runtime_state.checkpoint_busy_changed.notify_all()
+
+
+@contextmanager
+def _announced_work():
+    """Mark this worker thread as writing, so the exit hook waits for it.
+
+    Enter this before looking at the exit flag: the exit hook sets the flag and then waits
+    for the announced workers, so one of the two sees the other.
+    """
+    me = threading.get_ident()
+    with runtime_state.checkpoint_busy_changed:
+        runtime_state.checkpoint_busy_workers.add(me)
+    try:
+        yield
+    finally:
+        with runtime_state.checkpoint_busy_changed:
+            runtime_state.checkpoint_busy_workers.discard(me)
+            runtime_state.checkpoint_busy_changed.notify_all()
+
+
+def _retry_dead_letters(store, superseded=lambda: False) -> float:
+    """Try dead-lettered workspaces again. Returns the seconds until the next look.
+
+    Most dead letters come from an outage that ends (the database restarts, the network
+    comes back). Without this each one waits for somebody to call
+    retry_dead_letter_workspace(), with its changes unsaved meanwhile.
+    """
+    from iruka_vfs import constants
+
+    interval = float(constants.VFS_CHECKPOINT_DEAD_LETTER_RETRY_SECONDS)
+    if interval <= 0:
+        return 60.0
+    try:
+        refs = list(store.list_dead_letter_refs())
+    except Exception:
+        logger.exception("could not list dead-lettered workspaces")
+        refs = []
+    for workspace_ref in refs:
+        if _checkpoint_session_maker_for(workspace_ref.scope_key) is None:
+            continue  # a process connected to that workspace's database has to do it
+        try:
+            payload = dict(store.get_dead_letter_payload(workspace_ref) or {})
+            if time.time() - float(payload.get("retried_at") or 0.0) < interval:
+                continue
+            # Stamp it first, so workers of other processes do not try at the same moment.
+            payload["retried_at"] = time.time()
+            payload["auto_retries"] = int(payload.get("auto_retries") or 0) + 1
+            store.set_dead_letter_payload(workspace_ref, payload)
+            with _announced_work():
+                if superseded():
+                    return interval
+                ok, has_more_dirty = run_checkpoint_cycle(workspace_ref)
+                while ok and has_more_dirty and not superseded():
+                    ok, has_more_dirty = run_checkpoint_cycle(workspace_ref)
+            if ok:
+                logger.warning(
+                    "dead-lettered workspace saved on automatic retry: workspace_id=%s tenant_id=%s",
+                    workspace_ref.workspace_id,
+                    workspace_ref.tenant_key,
+                )
+        except Exception:
+            logger.exception(
+                "automatic retry of dead-lettered workspace %s failed", workspace_ref.workspace_id
+            )
+    return max(min(interval / 4, 15.0), 1.0)
 
 
 def _process_checkpoint_entry(store, workspace_ref) -> None:

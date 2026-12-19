@@ -393,7 +393,7 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
                         )
                     )
                 }
-                self.assertEqual(files, {"demo.txt": "hello", "log.txt": "01234", "n.md": "note"})
+                self.assertEqual(files, {"demo.txt": "hello", "log.txt": "0\n1\n2\n3\n4\n", "n.md": "note"})
                 stored = db.get(VFSWorkspace, workspace_id)
                 self.assertEqual(stored.metadata_json["virtual_access_mode"], "host")
 
@@ -408,10 +408,10 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
                     self.assertEqual(workspace.run(db, "echo hi > /workspace/files/new.txt")["exit_code"], 0)
                     self.assertFalse(workspace.flush())
                 self.assertTrue(any("checkpoint postponed" in line for line in logs.output))
-                self.assertEqual(workspace.read_file(db, "/workspace/files/new.txt"), "hi")
+                self.assertEqual(workspace.read_file(db, "/workspace/files/new.txt"), "hi\n")
                 db.commit()
                 self.assertTrue(workspace.flush())
-                self.assertEqual(self._stored_files(int(workspace.workspace.id)), {"demo.txt": "hello", "new.txt": "hi"})
+                self.assertEqual(self._stored_files(int(workspace.workspace.id)), {"demo.txt": "hello", "new.txt": "hi\n"})
 
         self._run_bounded(body)
 

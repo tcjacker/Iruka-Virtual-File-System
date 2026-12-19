@@ -43,7 +43,7 @@ Supported commands:
 - patch --path <file> --unified <diff>
 - tree
 - xargs <command> [args...]
-- echo <text>
+- echo [-n] <text>
 - help
 
 Discovery tips:
@@ -176,7 +176,12 @@ def _run_single_command(db: Session, session, cmd: str) -> VirtualCommandResult:
         effective_stderr = ""
 
     if redirect:
-        write_result = apply_redirect(db, session, output_text=effective_stdout, redirect=redirect)
+        write_result = apply_redirect(
+            db,
+            session,
+            output_text=_text_for_redirect(pipeline, last_result, effective_stdout),
+            redirect=redirect,
+        )
         if write_result.exit_code != 0:
             artifacts = {"pipeline": pipeline_artifacts}
             if isinstance(write_result.artifacts, dict):
@@ -381,6 +386,8 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
     if name == "tree":
         return VirtualCommandResult(service.render_virtual_tree(db, session.workspace_id), "", 0, {})
     if name == "echo":
+        if args and args[0] == "-n":
+            return VirtualCommandResult(" ".join(args[1:]), "", 0, {"no_trailing_newline": True})
         return VirtualCommandResult(" ".join(args), "", 0, {})
     if name == ":":
         return VirtualCommandResult("", "", 0, {"noop": True})
@@ -571,6 +578,24 @@ def _format_missing_target_hint(command: str, target: str, *, db: Session, sessi
     from iruka_vfs import service
 
     return service._format_missing_path_error(command, target, directory_style=directory_style, db=db, session=session)
+
+
+def _text_for_redirect(pipeline: list[list[str]], last_result: VirtualCommandResult, output_text: str) -> str:
+    """What a redirect writes: the command's output as a shell would have produced it.
+
+    Commands here return their lines without the final newline (results are shown that way).
+    Written to a file as they are, two `echo line >> file` would run the lines together.
+    `cat` (and a heredoc, which runs as `cat`) passes content through unchanged, and
+    `echo -n` asks for no newline.
+    """
+    if output_text.endswith("\n"):
+        return output_text
+    command = pipeline[-1][0] if pipeline and pipeline[-1] else ""
+    if command == "cat" or (last_result.artifacts or {}).get("no_trailing_newline"):
+        return output_text
+    if not output_text and command != "echo":
+        return output_text  # nothing was printed; a bare `echo` prints an empty line
+    return output_text + "\n"
 
 
 def apply_redirect(db: Session, session, *, output_text: str, redirect: dict[str, str]) -> VirtualCommandResult:

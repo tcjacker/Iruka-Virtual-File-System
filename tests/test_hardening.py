@@ -228,6 +228,51 @@ class BlockedCheckpointTest(_converged.ConvergedApiTestBase):
             self.assertEqual([entry["workspace_id"] for entry in iruka_vfs.list_dead_letter_workspaces()], [1152])
             self.assertTrue(iruka_vfs.retry_dead_letter_workspace(1152)["flushed"])
 
+    def test_a_dead_lettered_workspace_is_retried_and_leaves_the_list_once_saved(self) -> None:
+        from iruka_vfs.mirror import checkpoint
+
+        handle = self._handle(1155)
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            handle.write(db, "/workspace/files/demo.txt", "unsaved")
+            store, ref = self._failing_flush(handle, RuntimeError("database is down"))
+            self.assertEqual([entry["auto_retries"] for entry in iruka_vfs.list_dead_letter_workspaces()], [0])
+            # Just dead-lettered: the worker leaves it alone until the interval has passed.
+            checkpoint._retry_dead_letters(store)
+            self.assertEqual([entry["auto_retries"] for entry in iruka_vfs.list_dead_letter_workspaces()], [0])
+
+            def a_minute_later() -> None:
+                payload = dict(store.get_dead_letter_payload(ref))
+                payload["retried_at"] = time.time() - 61
+                store.set_dead_letter_payload(ref, payload)
+
+            # The database is still down: tried once more, still listed.
+            a_minute_later()
+            repositories = checkpoint.resolve_vfs_repositories()
+            with patch.object(
+                type(repositories.node), "update_node_content", side_effect=RuntimeError("database is down")
+            ):
+                checkpoint._retry_dead_letters(store)
+            self.assertEqual([entry["auto_retries"] for entry in iruka_vfs.list_dead_letter_workspaces()], [1])
+            # It is back: saved without anybody calling retry_dead_letter_workspace().
+            a_minute_later()
+            with self.assertLogs("iruka_vfs.mirror.checkpoint", level="WARNING"):
+                checkpoint._retry_dead_letters(store)
+            self.assertEqual(iruka_vfs.list_dead_letter_workspaces(), [])
+            self.assertFalse(store.peek_workspace(1155, tenant_key="test-tenant").dirty)
+            # And background checkpoints work again for later changes.
+            handle.write(db, "/workspace/files/demo.txt", "later")
+            self.assertIsNotNone(store.get_checkpoint_due_at(ref))
+            # Switched off: only the explicit call retries.
+            store, ref = self._failing_flush(handle, RuntimeError("database is down"))
+            a_minute_later()
+            with patch.object(constants, "VFS_CHECKPOINT_DEAD_LETTER_RETRY_SECONDS", 0.0):
+                checkpoint._retry_dead_letters(store)
+            self.assertEqual([entry["workspace_id"] for entry in iruka_vfs.list_dead_letter_workspaces()], [1155])
+            self.assertTrue(iruka_vfs.retry_dead_letter_workspace(1155)["flushed"])
+
     def test_other_failures_are_counted_at_once(self) -> None:
         handle = self._handle(1153)
         stack = without_background_checkpoints(self.SessionLocal)
@@ -471,8 +516,8 @@ class TwoDatabasesTest(unittest.TestCase):
             first_db.rollback()
             second_db.rollback()
 
-            self.assertEqual(self._files(first_db, 11), {"demo.txt": "first", "first.txt": "one"})
-            self.assertEqual(self._files(second_db, 22), {"demo.txt": "second", "second.txt": "two"})
+            self.assertEqual(self._files(first_db, 11), {"demo.txt": "first", "first.txt": "one\n"})
+            self.assertEqual(self._files(second_db, 22), {"demo.txt": "second", "second.txt": "two\n"})
             self.assertEqual(self._files(first_db, 22), {})
             self.assertEqual(self._files(second_db, 11), {})
 
@@ -598,7 +643,7 @@ class RedisReadReuseTest(unittest.TestCase):
             self.assertLessEqual(per_cat, 1)
             self.assertLessEqual(per_grep, 1)
             self.assertLessEqual(per_append, 1)
-            self.assertEqual(handle.read_file(db, "/workspace/docs/f1.md"), "needle 1\nmore")
+            self.assertEqual(handle.read_file(db, "/workspace/docs/f1.md"), "needle 1\nmore\n")
             handle.close(db)
 
     def _record_stores(self, store):
@@ -644,8 +689,8 @@ class RedisReadReuseTest(unittest.TestCase):
                 self.assertEqual(shell.run("cat f1.md")["stdout"], "needle 1\nmore")
                 self.assertEqual(shell.run("cat new.md")["stdout"], "new")
                 self.assertEqual(shell.run("echo again >> f2.md")["exit_code"], 0)
-            self.assertEqual(handle.read_file(db, "/workspace/docs/f2.md"), "needle 2\nagain")
-            self.assertEqual(handle.read_file(db, "/workspace/docs/new.md"), "new")
+            self.assertEqual(handle.read_file(db, "/workspace/docs/f2.md"), "needle 2\nagain\n")
+            self.assertEqual(handle.read_file(db, "/workspace/docs/new.md"), "new\n")
             self.assertFalse(store.peek_workspace(1437, tenant_key="test-tenant").dirty)
             handle.close(db)
 
@@ -694,9 +739,9 @@ class RedisReadReuseTest(unittest.TestCase):
             state_now = store.peek_workspace(1441, tenant_key="test-tenant")
             self.assertEqual(state_now.workspace_metadata["virtual_access_mode"], "agent")
             self.assertTrue(state_now.dirty)
-            self.assertEqual(other.read_file(db, "/workspace/docs/a.md"), "saved\nunsaved")
+            self.assertEqual(other.read_file(db, "/workspace/docs/a.md"), "saved\nunsaved\n")
             self.assertEqual(other.append(db, "/workspace/docs/b.md", "!")["created"], False)
-            self.assertEqual(other.bash(db, "cat /workspace/docs/b.md")["stdout"], "new!")
+            self.assertEqual(other.bash(db, "cat /workspace/docs/b.md")["stdout"], "new\n!")
             other.enter_host_mode(db)
             other.close(db)
 
