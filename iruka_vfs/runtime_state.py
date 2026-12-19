@@ -31,6 +31,11 @@ ephemeral_patch_id = 2_000_000_000
 worker_generation = 0
 
 workspace_checkpoint_worker_started = False
+# Worker threads that are dealing with a queue entry right now; the exit hook waits for them.
+checkpoint_busy_workers: set[int] = set()
+checkpoint_busy_changed = threading.Condition()
+checkpoint_exiting = threading.Event()
+checkpoint_exit_hook_registered = False
 workspace_checkpoint_session_maker: sessionmaker | None = None
 # One session maker per database scope, so a checkpoint writes to the database its workspace lives in.
 workspace_checkpoint_session_makers: dict[str, sessionmaker] = {}

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import logging
+import threading
 import time
 import traceback
 
@@ -266,6 +267,12 @@ def _confirm_flushed_snapshot_locked(
         current.dirty_workspace_metadata = False
 
     current.checkpoint_revision = max(int(current.checkpoint_revision), snapshot_revision)
+    # A store that keeps "all nodes as of the last full write" plus "the dirty nodes" can no
+    # longer describe this mirror that way: nodes that just lost their dirty mark have their
+    # latest content only among the dirty ones, and new nodes changed id. With more dirty
+    # nodes than one batch, some stay dirty, and writing just those would leave the stored
+    # mirror with the old content and the temporary ids.
+    current.nodes_snapshot_stale = True
 
 
 def _checkpoint_session_maker_for(scope_key: str | None):
@@ -283,6 +290,36 @@ def _checkpoint_session_maker_for(scope_key: str | None):
     if makers:
         return None
     return runtime_state.workspace_checkpoint_session_maker
+
+
+def _register_exit_hook() -> None:
+    # The state lives in runtime_state: this module can be reloaded, and a second hook
+    # would wait a second time for a lock the first one keeps.
+    if runtime_state.checkpoint_exit_hook_registered:
+        return
+    import atexit
+
+    atexit.register(_finish_checkpoint_work_at_exit)
+    runtime_state.checkpoint_exit_hook_registered = True
+
+
+def _finish_checkpoint_work_at_exit() -> None:
+    """Let a checkpoint that is being written finish before the interpreter stops.
+
+    The worker is a daemon thread: without this it is cut off wherever it is. Cut off
+    in the middle of a write, it leaves the workspace lock in Redis until the lock expires
+    (``VFS_REDIS_LOCK_TIMEOUT_SECONDS``), and other processes cannot use the workspace
+    meanwhile; cut off just after taking an entry from the queue, it loses the entry.
+    """
+    from iruka_vfs import constants
+
+    runtime_state.checkpoint_exiting.set()  # no new entry is started from here on
+    wait_seconds = float(constants.VFS_CHECKPOINT_EXIT_WAIT_SECONDS)
+    if wait_seconds > 0:
+        with runtime_state.checkpoint_busy_changed:
+            runtime_state.checkpoint_busy_changed.wait_for(
+                lambda: not runtime_state.checkpoint_busy_workers, timeout=wait_seconds
+            )
 
 
 def ensure_workspace_checkpoint_worker(engine: Engine, scope_key: str | None = None) -> None:
@@ -310,6 +347,7 @@ def ensure_workspace_checkpoint_worker(engine: Engine, scope_key: str | None = N
         )
         worker.start()
         runtime_state.workspace_checkpoint_worker_started = True
+        _register_exit_hook()
 
 
 def workspace_checkpoint_worker(generation: int | None = None) -> None:
@@ -322,74 +360,137 @@ def workspace_checkpoint_worker(generation: int | None = None) -> None:
         generation = runtime_state.worker_generation
 
     def superseded() -> bool:
-        return runtime_state.worker_generation != generation
+        return runtime_state.worker_generation != generation or runtime_state.checkpoint_exiting.is_set()
 
     store = get_workspace_state_store()
+    next_orphan_check = 0.0
     while not superseded():
+        if time.time() >= next_orphan_check:
+            next_orphan_check = time.time() + _requeue_orphaned_checkpoints(store)
         try:
             workspace_ref = store.pop_checkpoint(timeout_seconds=max(int(MEMORY_CACHE_FLUSH_INTERVAL_SECONDS), 1))
         except Exception:
             continue
         if not workspace_ref:
             continue
-        if superseded():
-            # Dependencies were reconfigured while this worker waited: hand the request
-            # back untouched and let the worker of the new configuration deal with it.
-            try:
-                store.requeue_checkpoint(workspace_ref)
-            except Exception:
-                pass
-            return
+        # Announce the work before looking at the exit flag: the exit hook sets the flag
+        # and then waits for the announced workers, so one of the two sees the other.
+        me = threading.get_ident()
+        with runtime_state.checkpoint_busy_changed:
+            runtime_state.checkpoint_busy_workers.add(me)
         try:
-            if store.get_dead_letter_payload(workspace_ref):
-                store.clear_checkpoint_schedule(workspace_ref)
-                continue
-            if _checkpoint_session_maker_for(workspace_ref.scope_key) is None:
-                # Another process, connected to that workspace's database, has to take it.
-                time.sleep(max(VFS_CHECKPOINT_DEBOUNCE_SECONDS, 0.2))
+            if superseded():
+                # Reconfigured, or the process is exiting: hand the entry back untouched.
+                try:
+                    store.requeue_checkpoint(workspace_ref)
+                except Exception:
+                    pass
+                return
+            _process_checkpoint_entry(store, workspace_ref)
+        finally:
+            with runtime_state.checkpoint_busy_changed:
+                runtime_state.checkpoint_busy_workers.discard(me)
+                runtime_state.checkpoint_busy_changed.notify_all()
+
+
+def _process_checkpoint_entry(store, workspace_ref) -> None:
+    """One entry taken from the checkpoint queue: save it, put it back, or record the failure."""
+    from iruka_vfs import service
+
+    try:
+        if store.get_dead_letter_payload(workspace_ref):
+            store.clear_checkpoint_schedule(workspace_ref)
+            return
+        if _checkpoint_session_maker_for(workspace_ref.scope_key) is None:
+            # Another process, connected to that workspace's database, has to take it.
+            time.sleep(max(VFS_CHECKPOINT_DEBOUNCE_SECONDS, 0.2))
+            store.requeue_checkpoint(workspace_ref)
+            service._cache_metric_inc("checkpoint_requeue")
+            return
+        due_at = store.get_checkpoint_due_at(workspace_ref)
+        if due_at is not None:
+            remaining = due_at - time.time()
+            if remaining > 0:
+                time.sleep(min(remaining, max(VFS_CHECKPOINT_DEBOUNCE_SECONDS, 0.01)))
                 store.requeue_checkpoint(workspace_ref)
                 service._cache_metric_inc("checkpoint_requeue")
-                continue
-            due_at = store.get_checkpoint_due_at(workspace_ref)
-            if due_at is not None:
-                remaining = due_at - time.time()
-                if remaining > 0:
-                    time.sleep(min(remaining, max(VFS_CHECKPOINT_DEBOUNCE_SECONDS, 0.01)))
-                    store.requeue_checkpoint(workspace_ref)
-                    service._cache_metric_inc("checkpoint_requeue")
-                    continue
-            ok, has_more_dirty = run_checkpoint_cycle(workspace_ref)
-            if has_more_dirty:
-                service._cache_metric_inc("checkpoint_requeue")
-                continue
-            if not ok:
-                _after_failed_cycle(store, workspace_ref)
-                continue
-            _clear_checkpoint_failure_state(workspace_ref)
-        except Exception as exc:
-            service._cache_metric_inc("flush_error")
-            error_payload = {
-                "ts": utc_now().isoformat(),
-                "error_type": type(exc).__name__,
-                "error_message": str(exc),
-                "traceback": traceback.format_exc(limit=20),
-            }
-            store.set_error_payload(workspace_ref, error_payload)
-            store.clear_checkpoint_schedule(workspace_ref)
-            dead_lettered, failure_count = _record_checkpoint_failure(
-                workspace_ref,
-                reason="worker-exception",
-                error_payload=error_payload,
-            )
-            if dead_lettered:
-                service._cache_metric_inc("checkpoint_dead_letter")
-                continue
-            enqueue_workspace_checkpoint(
-                workspace_ref,
-                due_at=time.time() + _checkpoint_retry_delay_seconds(failure_count),
-                force=True,
-            )
-            service._cache_metric_inc("checkpoint_retry")
+                return
+        try:
+            ok, has_more_dirty = run_checkpoint_cycle(workspace_ref, only_if_due=True)
+        except CheckpointNotDue:
+            # Rescheduled while this worker waited for the workspace lock (another worker
+            # has just failed and backed off, or a new write restarted the debounce).
+            time.sleep(max(VFS_CHECKPOINT_DEBOUNCE_SECONDS, 0.01))
+            store.requeue_checkpoint(workspace_ref)
+            service._cache_metric_inc("checkpoint_requeue")
+            return
+        _after_cycle(store, workspace_ref, ok=ok, has_more_dirty=has_more_dirty)
+    except Exception as exc:
+        service._cache_metric_inc("flush_error")
+        error_payload = {
+            "ts": utc_now().isoformat(),
+            "error_type": type(exc).__name__,
+            "error_message": str(exc),
+            "traceback": traceback.format_exc(limit=20),
+        }
+        store.set_error_payload(workspace_ref, error_payload)
+        store.clear_checkpoint_schedule(workspace_ref)
+        dead_lettered, failure_count = _record_checkpoint_failure(
+            workspace_ref,
+            reason="worker-exception",
+            error_payload=error_payload,
+        )
+        if dead_lettered:
+            service._cache_metric_inc("checkpoint_dead_letter")
+            return
+        enqueue_workspace_checkpoint(
+            workspace_ref,
+            due_at=time.time() + _checkpoint_retry_delay_seconds(failure_count),
+            force=True,
+        )
+        service._cache_metric_inc("checkpoint_retry")
+
+
+def _requeue_orphaned_checkpoints(store) -> float:
+    """Put back checkpoints whose queue entry was lost. Returns the seconds until the next look."""
+    from iruka_vfs import constants, service
+
+    overdue_seconds = float(constants.VFS_CHECKPOINT_ORPHAN_SECONDS)
+    requeue = getattr(store, "requeue_overdue_checkpoints", None)
+    if overdue_seconds <= 0 or requeue is None:
+        return 60.0
+    try:
+        requeued = int(requeue(overdue_seconds=overdue_seconds) or 0)
+    except Exception:
+        logger.exception("could not look for orphaned workspace checkpoints")
+        requeued = 0
+    if requeued:
+        logger.warning("requeued %s workspace checkpoint(s) whose queue entry was lost", requeued)
+        for _ in range(requeued):
+            service._cache_metric_inc("checkpoint_orphan_requeue")
+    return max(overdue_seconds / 2, 1.0)
+
+
+def _after_cycle(store, workspace_ref, *, ok: bool, has_more_dirty: bool) -> None:
+    """What the worker does with the outcome of one checkpoint cycle.
+
+    A failed write leaves the mirror dirty, so "still dirty" must not be looked at first:
+    that sent every failure back into the queue after one debounce interval, without
+    backoff and without counting it, and the dead-letter set was never reached. Each such
+    retry holds the workspace lock while it waits for the database.
+    """
+    from iruka_vfs import service
+
+    if not ok:
+        if _checkpoint_session_maker_for(workspace_ref.scope_key) is None:
+            service._cache_metric_inc("checkpoint_requeue")  # another process has to take it
+            return
+        _after_failed_cycle(store, workspace_ref)
+        return
+    if has_more_dirty:
+        service._cache_metric_inc("checkpoint_requeue")
+        return
+    _clear_checkpoint_failure_state(workspace_ref)
 
 
 def _after_failed_cycle(store, workspace_ref) -> None:
@@ -419,7 +520,17 @@ def _after_failed_cycle(store, workspace_ref) -> None:
     service._cache_metric_inc("checkpoint_retry")
 
 
-def run_checkpoint_cycle(workspace_ref) -> tuple[bool, bool]:
+class CheckpointNotDue(Exception):
+    """The checkpoint was rescheduled to a later time while the caller waited for the lock."""
+
+
+def run_checkpoint_cycle(workspace_ref, *, only_if_due: bool = False) -> tuple[bool, bool]:
+    """Save the workspace's unsaved changes. Returns (written without error, still dirty).
+
+    ``only_if_due`` is for the background worker: it raises ``CheckpointNotDue``, leaving the
+    schedule alone, if the checkpoint turns out to be scheduled for later once the workspace
+    lock is held. An explicit flush always writes.
+    """
     store = get_workspace_state_store()
     if _workspace_is_clean(store, workspace_ref):
         # Already saved by an earlier flush: no need to load the workspace to find that out.
@@ -430,7 +541,7 @@ def run_checkpoint_cycle(workspace_ref) -> tuple[bool, bool]:
         if has_more_dirty:
             enqueue_workspace_checkpoint(workspace_ref)
         return True, has_more_dirty
-    ok = flush_workspace_mirror(None, workspace_ref=workspace_ref)
+    ok = flush_workspace_mirror(None, workspace_ref=workspace_ref, only_if_due=only_if_due)
     store.clear_checkpoint_schedule(workspace_ref)
     has_more_dirty = _workspace_still_dirty(store, workspace_ref)
     if has_more_dirty:
@@ -493,7 +604,7 @@ def _blocked_by_open_transaction(exc: BaseException) -> bool:
     return str(getattr(getattr(exc, "orig", None), "sqlstate", "") or "") in {"55P03", "23503"}
 
 
-def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None) -> bool:
+def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None, only_if_due: bool = False) -> bool:
     from iruka_vfs import service
     from iruka_vfs import workspace_mirror as mirror_api
 
@@ -504,7 +615,9 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
     session_maker = _checkpoint_session_maker_for(resolved_ref.scope_key)
     if session_maker is None:
         return False
-    transaction = _load_checkpoint_transaction_context(store, mirror=mirror, workspace_ref=resolved_ref)
+    transaction = _load_checkpoint_transaction_context(
+        store, mirror=mirror, workspace_ref=resolved_ref, only_if_due=only_if_due
+    )
     if transaction is None:
         return True
     mirror = transaction["mirror"]
@@ -613,6 +726,13 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
                     "error_message": str(exc),
                     "traceback": traceback.format_exc(limit=20),
                     **({"blocked_since": blocked_since} if blocked_since is not None else {}),
+                    # Written while the workspace lock is still held: a worker that was
+                    # waiting for the lock sees it and does not try again back to back.
+                    "retry_not_before": time.time()
+                    + (
+                        _blocked_retry_delay_seconds({"blocked_since": blocked_since})
+                        or max(VFS_CHECKPOINT_RETRY_BASE_SECONDS, 0.01)
+                    ),
                 },
             )
             return False
@@ -649,11 +769,26 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
     return True
 
 
-def _load_checkpoint_transaction_context(store, *, mirror: WorkspaceMirror | None, workspace_ref):
+def _load_checkpoint_transaction_context(
+    store, *, mirror: WorkspaceMirror | None, workspace_ref, only_if_due: bool = False
+):
     # The copy read before the lock is thrown away below, so do not read one at all.
     lock = store.workspace_lock(mirror=mirror, workspace_ref=workspace_ref)
     if not lock.acquire(blocking=True):
         return None
+    if only_if_due:
+        # While this worker waited for the lock, another one may have tried, failed and
+        # backed off. Trying again at once would hold the lock for another database wait,
+        # back to back with the first, and starve the requests waiting for the workspace.
+        due_at = store.get_checkpoint_due_at(workspace_ref)
+        not_before = (store.get_error_payload(workspace_ref) or {}).get("retry_not_before")
+        latest = max(float(due_at or 0.0), float(not_before or 0.0))
+        if latest - time.time() > 0.05:
+            try:
+                lock.release()
+            except Exception:
+                pass
+            raise CheckpointNotDue(str(workspace_ref.workspace_id))
     invalidate = getattr(store, "invalidate_pinned_mirror", None)
     if invalidate is not None:
         invalidate(workspace_ref)  # a read snapshot taken before the lock may be out of date

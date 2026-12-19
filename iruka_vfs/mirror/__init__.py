@@ -37,6 +37,7 @@ from iruka_vfs.mirror.serialization import (
     serialize_workspace_mirror,
     serialize_workspace_mirror_meta,
     serialize_workspace_nodes,
+    set_workspace_metadata,
     set_workspace_mirror,
     workspace_lock,
 )
@@ -68,6 +69,7 @@ __all__ = [
     "set_active_workspace_mirror",
     "set_active_workspace_scope",
     "set_active_workspace_tenant",
+    "set_workspace_metadata",
     "set_workspace_mirror",
     "snapshot_workspace_checkpoint_metrics",
     "workspace_lock",

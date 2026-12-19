@@ -168,9 +168,10 @@ class BlockedCheckpointTest(_converged.ConvergedApiTestBase):
             "iruka_vfs.mirror.checkpoint", level="WARNING"
         ):
             for _ in range(int(checkpoint.VFS_CHECKPOINT_MAX_FAILURES) + 3):
-                ok, _more = checkpoint.run_checkpoint_cycle(ref)
+                ok, more = checkpoint.run_checkpoint_cycle(ref)
                 self.assertFalse(ok)
-                checkpoint._after_failed_cycle(store, ref)
+                self.assertTrue(more)  # a failed write leaves the changes unsaved
+                checkpoint._after_cycle(store, ref, ok=ok, has_more_dirty=more)  # as the worker does
         return store, ref
 
     def test_blocked_checkpoints_do_not_reach_the_dead_letter_set(self) -> None:
@@ -188,6 +189,33 @@ class BlockedCheckpointTest(_converged.ConvergedApiTestBase):
             # Once the other transaction is gone the next attempt goes through and clears the mark.
             self.assertTrue(handle.flush())
             self.assertIsNone(store.get_error_payload(ref))
+
+    def test_a_worker_does_not_retry_back_to_back_with_one_that_just_failed(self) -> None:
+        from iruka_vfs.mirror import checkpoint
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+
+        handle = self._handle(1154)
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            handle.write(db, "/workspace/files/demo.txt", "unsaved")
+            store = get_workspace_state_store()
+            ref = checkpoint.resolve_workspace_ref_for_flush(1154, tenant_key="test-tenant")
+            repositories = checkpoint.resolve_vfs_repositories()
+            with patch.object(
+                type(repositories.node), "update_node_content", side_effect=self._blocked_error()
+            ), self.assertLogs("iruka_vfs.mirror.checkpoint", level="WARNING"):
+                self.assertEqual(checkpoint.run_checkpoint_cycle(ref), (False, True))
+            # A second worker that was waiting for the workspace lock gets it now. Each try
+            # holds the lock while it waits for the database, so two in a row would keep
+            # requests out of the workspace for twice as long.
+            with self.assertRaises(checkpoint.CheckpointNotDue):
+                checkpoint.run_checkpoint_cycle(ref, only_if_due=True)
+            self.assertTrue(store.peek_workspace(1154, tenant_key="test-tenant").dirty)
+            # An explicit flush is not held back.
+            self.assertTrue(handle.flush())
+            self.assertEqual(checkpoint.run_checkpoint_cycle(ref, only_if_due=True), (True, False))
 
     def test_a_block_that_outlasts_the_grace_period_is_counted(self) -> None:
         handle = self._handle(1152)
@@ -222,6 +250,92 @@ class RedisStoreHardeningTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         _redis_harness.EphemeralRedisFlowTest.tearDown(self)
+
+    def test_a_checkpoint_whose_queue_entry_was_lost_is_put_back(self) -> None:
+        from iruka_vfs.mirror import checkpoint
+        from iruka_vfs.mirror.keys import workspace_due_key, workspace_queue_key
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+        from iruka_vfs.workspace_state_store import RedisWorkspaceStateStore, _workspace_ref_from_token
+        from tests.support import InMemoryRedis
+
+        handle = _handle(1127)
+        with self.SessionLocal() as db:
+            handle.write(db, "/workspace/files/demo.txt", "unsaved")
+            ref = checkpoint.resolve_workspace_ref_for_flush(1127, tenant_key="test-tenant")
+            mirror = get_workspace_state_store().load_workspace_mirror(ref)
+            handle.close(db)
+
+        # A Redis of its own, so no worker of this test run takes entries out of the queue.
+        client = InMemoryRedis()
+        store = RedisWorkspaceStateStore(redis_client_factory=lambda: client)
+
+        def queued() -> list:
+            return [_workspace_ref_from_token(token) for token in client.queues.get(workspace_queue_key(), ())]
+
+        store.set_workspace_mirror(mirror)
+        self.assertEqual(queued(), [ref])
+        # A worker took the workspace out of the queue and its process died before saving.
+        self.assertEqual(store.pop_checkpoint(timeout_seconds=1), ref)
+        store.set_workspace_mirror(mirror)  # a later write: still "enqueued", so nothing is added
+        self.assertEqual(queued(), [])
+        # Not yet overdue: left alone.
+        self.assertEqual(store.requeue_overdue_checkpoints(overdue_seconds=15), 0)
+        self.assertEqual(queued(), [])
+        # A minute later it is: any worker puts it back.
+        due_key = workspace_due_key(store._base_key(ref))
+        client.set(due_key, str(time.time() - 60))
+        self.assertEqual(store.requeue_overdue_checkpoints(overdue_seconds=15), 1)
+        self.assertEqual(queued(), [ref])
+        self.assertEqual(store.requeue_overdue_checkpoints(overdue_seconds=15), 0)  # once, not on every look
+        # A dead-lettered workspace waits for an explicit retry, and a saved one needs nothing.
+        client.queues[workspace_queue_key()].clear()
+        client.set(due_key, str(time.time() - 60))
+        store.set_dead_letter_payload(ref, {"error_message": "gave up"})
+        self.assertEqual(store.requeue_overdue_checkpoints(overdue_seconds=15), 0)
+        store.clear_dead_letter_payload(ref)
+        store.clear_workspace_dirty(ref)
+        self.assertEqual(store.requeue_overdue_checkpoints(overdue_seconds=15), 0)
+        self.assertEqual(queued(), [])
+
+    def test_a_checkpoint_in_several_batches_keeps_the_stored_mirror_whole(self) -> None:
+        from iruka_vfs.mirror import checkpoint
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+
+        store = get_workspace_state_store()
+        files = {f"/workspace/files/f{index}.md": f"old {index}" for index in range(6)}
+        row = VFSWorkspace(id=1129, tenant_id="test-tenant", runtime_key="runtime:batches", metadata_json={})
+        seed = build_workspace_seed(runtime_key="runtime:batches", tenant_id="test-tenant", workspace_files=files)
+        handle = create_workspace(workspace=row, tenant_id="test-tenant", workspace_seed=seed)
+        with self.SessionLocal() as db, patch.object(checkpoint, "MEMORY_CACHE_FLUSH_BATCH", 2):
+            handle.ensure(db, include_tree=False)
+            while not handle.flush():
+                pass
+            ref = checkpoint.resolve_workspace_ref_for_flush(1129, tenant_key="test-tenant")
+            for index in range(6):
+                handle.write(db, f"/workspace/files/f{index}.md", f"new {index}")
+            handle.write(db, "/workspace/notes/n.md", "created")  # a new directory and file: temporary ids
+            expected = {f"/workspace/files/f{index}.md": f"new {index}" for index in range(6)}
+            expected["/workspace/notes/n.md"] = "created"
+            # More dirty nodes than one batch: each cycle saves some and leaves the rest
+            # dirty. The mirror in Redis used to be rewritten from the still-dirty nodes
+            # only, so the files just saved went back to their old content there, and new
+            # files kept their temporary id while the directory index named the real one.
+            cycles = 0
+            while store.peek_workspace(1129, tenant_key="test-tenant").dirty:
+                self.assertTrue(checkpoint.run_checkpoint_cycle(ref)[0])
+                cycles += 1
+                self.assertLess(cycles, 20)
+                stored = store.load_workspace_mirror(ref)
+                self.assertEqual(
+                    sorted(child for children in stored.children_by_parent.values() for child in children),
+                    sorted(stored.nodes),
+                )
+                for path, content in expected.items():
+                    self.assertEqual(handle.read_file(db, path), content, f"{path} after cycle {cycles}")
+            self.assertGreater(cycles, 1)
+            handle.append(db, "/workspace/notes/n.md", "!")
+            self.assertEqual(handle.read_file(db, "/workspace/notes/n.md"), "created!")
+            handle.close(db)
 
     def test_dead_letters_are_listed_from_redis(self) -> None:
         from iruka_vfs.mirror import checkpoint
@@ -486,6 +600,105 @@ class RedisReadReuseTest(unittest.TestCase):
             self.assertLessEqual(per_append, 1)
             self.assertEqual(handle.read_file(db, "/workspace/docs/f1.md"), "needle 1\nmore")
             handle.close(db)
+
+    def _record_stores(self, store):
+        """Each store of the mirror, as True when only the metadata key was written."""
+        stores: list[bool] = []
+        original = type(store)._store_mirror
+
+        def recording(self_store, mirror, *, nodes_unchanged):
+            stores.append(bool(nodes_unchanged))
+            return original(self_store, mirror, nodes_unchanged=nodes_unchanged)
+
+        patcher = patch.object(type(store), "_store_mirror", recording)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return stores
+
+    def test_reading_commands_do_not_store_the_files_again(self) -> None:
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+
+        store = get_workspace_state_store()
+        handle = self._handle(1437, {f"/workspace/docs/f{index}.md": f"needle {index}\n" for index in range(10)})
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            with handle.agent_session(db, guidance="compact") as shell:
+                self.assertEqual(shell.run("echo more >> /workspace/docs/f1.md")["exit_code"], 0)
+                self.assertEqual(shell.run("echo new > /workspace/docs/new.md")["exit_code"], 0)
+                self.assertTrue(store.peek_workspace(1437, tenant_key="test-tenant").dirty)
+                stores = self._record_stores(store)
+                # With unsaved changes pending, each of these used to write every file back
+                # to Redis although it changed none. What they may record (which paths were
+                # read back, the working directory) goes to the metadata key alone.
+                self.assertEqual(shell.run("cat /workspace/docs/f2.md")["exit_code"], 0)
+                self.assertEqual(shell.run("grep -l needle /workspace/docs")["exit_code"], 0)
+                self.assertEqual(shell.run("ls /workspace/docs")["exit_code"], 0)
+                self.assertEqual(shell.run("cd /workspace/docs")["exit_code"], 0)
+                self.assertNotIn(False, stores)
+                self.assertIn(True, stores)  # the change of directory at least
+                stores.clear()
+                # The same read again has nothing new to record: no store at all.
+                self.assertEqual(shell.run("cat /workspace/docs/f2.md")["exit_code"], 0)
+                self.assertEqual(stores, [])
+                # What the metadata-only stores left in Redis still fits the files.
+                self.assertEqual(shell.run("cat f1.md")["stdout"], "needle 1\nmore")
+                self.assertEqual(shell.run("cat new.md")["stdout"], "new")
+                self.assertEqual(shell.run("echo again >> f2.md")["exit_code"], 0)
+            self.assertEqual(handle.read_file(db, "/workspace/docs/f2.md"), "needle 2\nagain")
+            self.assertEqual(handle.read_file(db, "/workspace/docs/new.md"), "new")
+            self.assertFalse(store.peek_workspace(1437, tenant_key="test-tenant").dirty)
+            handle.close(db)
+
+    def test_switching_mode_on_a_saved_workspace_stores_only_the_metadata(self) -> None:
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+
+        store = get_workspace_state_store()
+        handle = self._handle(1439, {f"/workspace/docs/f{index}.md": "text\n" for index in range(10)})
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            self.assertTrue(handle.flush())
+            self.assertEqual(handle.run(db, "cat /workspace/docs/f1.md", guidance="compact")["exit_code"], 0)
+            stores = self._record_stores(store)
+            self.assertEqual(handle.run(db, "cat /workspace/docs/f1.md", guidance="compact")["stdout"], "text")
+            # To agent and back: two metadata stores. The save that follows the switch back
+            # is the checkpoint's own store.
+            self.assertEqual(stores.count(True), 2)
+            state = store.peek_workspace(1439, tenant_key="test-tenant")
+            self.assertFalse(state.dirty)
+            self.assertEqual(state.workspace_metadata["virtual_access_mode"], "host")
+            self.assertEqual(handle.read_file(db, "/workspace/docs/f3.md"), "text\n")
+            handle.close(db)
+
+    def test_a_process_that_has_not_seen_the_workspace_uses_the_live_mirror(self) -> None:
+        from iruka_vfs.service_ops import state
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+
+        store = get_workspace_state_store()
+        handle = self._handle(1441, {"/workspace/docs/a.md": "saved\n"})
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            self.assertTrue(handle.flush())
+            handle.enter_agent_mode(db)
+            self.assertEqual(handle.bash(db, "echo unsaved >> /workspace/docs/a.md")["exit_code"], 0)
+            self.assertEqual(handle.bash(db, "echo new > /workspace/docs/b.md")["exit_code"], 0)
+            # Another process (or this one after a restart) has no per-process record of the
+            # workspace. Its first call used to rebuild the mirror from the repository and
+            # store that, dropping the unsaved changes and the access mode.
+            with state._workspace_cache_lock:
+                state._workspace_cache.clear()
+            other = self._handle(1441, {"/workspace/docs/a.md": "saved\n"})
+            stores = self._record_stores(store)
+            snapshot = other.ensure(db, include_tree=False)
+            self.assertEqual(stores, [])
+            self.assertEqual(snapshot["workspace_id"], 1441)
+            state_now = store.peek_workspace(1441, tenant_key="test-tenant")
+            self.assertEqual(state_now.workspace_metadata["virtual_access_mode"], "agent")
+            self.assertTrue(state_now.dirty)
+            self.assertEqual(other.read_file(db, "/workspace/docs/a.md"), "saved\nunsaved")
+            self.assertEqual(other.append(db, "/workspace/docs/b.md", "!")["created"], False)
+            self.assertEqual(other.bash(db, "cat /workspace/docs/b.md")["stdout"], "new!")
+            other.enter_host_mode(db)
+            other.close(db)
 
     def test_run_with_its_mode_switches_reads_the_mirror_a_few_times(self) -> None:
         from iruka_vfs.service_ops.state import get_workspace_state_store

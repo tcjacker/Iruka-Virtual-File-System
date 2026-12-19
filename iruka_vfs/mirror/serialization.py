@@ -72,6 +72,19 @@ def set_workspace_mirror(mirror: WorkspaceMirror) -> None:
     get_workspace_state_store().set_workspace_mirror(mirror)
 
 
+def set_workspace_metadata(mirror: WorkspaceMirror) -> None:
+    """Store ``mirror`` after a change that touched no node (mode, working directory, guidance).
+
+    Stores that can write the metadata alone do so; the others store the whole mirror.
+    """
+    store = get_workspace_state_store()
+    metadata_only = getattr(store, "set_workspace_metadata", None)
+    if metadata_only is not None:
+        metadata_only(mirror)
+    else:
+        store.set_workspace_mirror(mirror)
+
+
 def delete_workspace_mirror(workspace_id: int, tenant_id: str | None = None, scope_key: str | None = None) -> None:
     get_workspace_state_store().delete_workspace_mirror(
         workspace_id,

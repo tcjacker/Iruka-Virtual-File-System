@@ -478,8 +478,9 @@ class EphemeralRedisFlowTest(unittest.TestCase):
             scope_key="scope-1",
         )
         store.enqueue_workspace_checkpoint(workspace_ref, due_at=123.0)
-        popped = store.pop_checkpoint(timeout_seconds=1)
-        self.assertEqual(popped, workspace_ref)
+        # The workspace made in setUp may be waiting in the queue too, ahead of this one.
+        popped = [store.pop_checkpoint(timeout_seconds=1) for _ in range(3)]
+        self.assertIn(workspace_ref, popped)
 
 
 if __name__ == "__main__":

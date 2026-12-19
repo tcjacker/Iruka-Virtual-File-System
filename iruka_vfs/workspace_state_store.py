@@ -36,6 +36,7 @@ class WorkspacePeek:
     ref: WorkspaceStateRef
     workspace_metadata: dict
     dirty: bool
+    session_id: int | None = None
 
 
 def _peek_from_mirror(mirror: WorkspaceMirror) -> WorkspacePeek:
@@ -43,6 +44,7 @@ def _peek_from_mirror(mirror: WorkspaceMirror) -> WorkspacePeek:
         ref=WorkspaceStateRef(str(mirror.tenant_key), int(mirror.workspace_id), str(mirror.scope_key)),
         workspace_metadata=dict(mirror.workspace_metadata or {}),
         dirty=_mirror_has_dirty_state(mirror),
+        session_id=int(mirror.session_id) if mirror.session_id is not None else None,
     )
 
 
@@ -346,6 +348,7 @@ class RedisWorkspaceStateStore:
                 or payload.get("dirty_session")
                 or payload.get("dirty_workspace_metadata")
             ),
+            session_id=int(payload["session_id"]) if payload.get("session_id") is not None else None,
         )
 
     def load_workspace_mirror(self, workspace_ref: WorkspaceStateRef) -> WorkspaceMirror | None:
@@ -391,6 +394,18 @@ class RedisWorkspaceStateStore:
         return mirror
 
     def set_workspace_mirror(self, mirror: WorkspaceMirror) -> WorkspaceStateRef:
+        return self._store_mirror(mirror, nodes_unchanged=False)
+
+    def set_workspace_metadata(self, mirror: WorkspaceMirror) -> WorkspaceStateRef:
+        """Store a mirror whose nodes are exactly what the last store wrote.
+
+        For changes to the access mode, the working directory or the guidance state: only
+        the small meta key is written, not every file. The caller holds the workspace lock
+        and must not have touched ``mirror.nodes`` or the dirty node ids since loading it.
+        """
+        return self._store_mirror(mirror, nodes_unchanged=True)
+
+    def _store_mirror(self, mirror: WorkspaceMirror, *, nodes_unchanged: bool) -> WorkspaceStateRef:
         from iruka_vfs import constants
         from iruka_vfs.change_events import encode_pending_changes, workspace_changes_channel
         from iruka_vfs.file_history import serialize_file_history
@@ -401,7 +416,7 @@ class RedisWorkspaceStateStore:
         workspace_ref = self.workspace_ref(mirror=mirror)
         base_key = self._base_key(workspace_ref)
         dirty_node_ids = mirror.dirty_content_node_ids | mirror.dirty_structure_node_ids
-        use_full_snapshot = (
+        use_full_snapshot = bool(getattr(mirror, "nodes_snapshot_stale", False)) or (not nodes_unchanged) and (
             not dirty_node_ids
             or bool(mirror.dirty_structure_node_ids)
             or any(int(node_id) <= 0 for node_id in dirty_node_ids)
@@ -416,7 +431,7 @@ class RedisWorkspaceStateStore:
         if use_full_snapshot:
             writer.set(workspace_mirror_nodes_key(base_key), serialize_workspace_nodes(mirror.nodes))
             writer.delete(workspace_mirror_dirty_nodes_key(base_key))
-        elif dirty_node_ids:
+        elif dirty_node_ids and not nodes_unchanged:
             writer.set(
                 workspace_mirror_dirty_nodes_key(base_key),
                 _serialize_nodes_payload(mirror, dirty_node_ids),
@@ -447,6 +462,8 @@ class RedisWorkspaceStateStore:
         if writer is not client:
             writer.execute()
         mirror.history_dirty = False
+        if use_full_snapshot:
+            mirror.nodes_snapshot_stale = False
         pins = _PINNED_MIRRORS.get()
         pinned = pins.get(self._base_key(workspace_ref)) if pins else None
         if pinned is not None:
@@ -596,6 +613,62 @@ class RedisWorkspaceStateStore:
         from iruka_vfs.mirror.keys import workspace_queue_key
 
         self._client().rpush(workspace_queue_key(), _queue_token(workspace_ref))
+
+    def requeue_overdue_checkpoints(self, *, overdue_seconds: float) -> int:
+        """Put dirty workspaces whose checkpoint is long overdue back into the queue.
+
+        A worker takes a workspace out of the queue before it saves it. If its process exits
+        in between, nothing is left in the queue, and later writes do not add an entry either
+        because the workspace still counts as enqueued: its changes would stay unsaved until
+        someone called flush(). Returns how many were put back.
+        """
+        from iruka_vfs.mirror.keys import (
+            workspace_dirty_set_key,
+            workspace_due_key,
+            workspace_enqueued_key,
+            workspace_mirror_key,
+            workspace_queue_key,
+        )
+
+        client = self._client()
+        if not hasattr(client, "smembers"):
+            return 0
+        now = time.time()
+        requeued = 0
+        for raw_base_key in list(client.smembers(workspace_dirty_set_key()) or ()):
+            base_key = raw_base_key.decode() if isinstance(raw_base_key, bytes) else str(raw_base_key)
+            raw_due = client.get(workspace_due_key(base_key))
+            if raw_due is None:
+                # Dirty with no schedule (a process stopped between clearing and renewing it):
+                # start the clock now, and requeue if nobody has dealt with it by next time.
+                client.set(workspace_due_key(base_key), str(now))
+                continue
+            try:
+                due_at = float(raw_due)
+            except (TypeError, ValueError):
+                due_at = 0.0
+            if now - due_at < overdue_seconds:
+                continue
+            raw_meta = client.get(workspace_mirror_key(base_key))
+            if not raw_meta:
+                client.srem(workspace_dirty_set_key(), base_key)  # the mirror is gone
+                continue
+            try:
+                payload = json.loads(raw_meta)
+                workspace_ref = WorkspaceStateRef(
+                    tenant_key=str(payload["tenant_key"]),
+                    workspace_id=int(payload["workspace_id"]),
+                    scope_key=str(payload["scope_key"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            if self.get_dead_letter_payload(workspace_ref):
+                continue
+            client.set(workspace_due_key(base_key), str(now))  # other workers see it as just scheduled
+            client.sadd(workspace_enqueued_key(), base_key)
+            client.rpush(workspace_queue_key(), _queue_token(workspace_ref))
+            requeued += 1
+        return requeued
 
     def clear_checkpoint_schedule(self, workspace_ref: WorkspaceStateRef) -> None:
         from iruka_vfs.mirror.keys import workspace_due_key, workspace_enqueued_key

@@ -107,6 +107,14 @@ def ensure_virtual_workspace(
             scope_key=scope_key,
         )
         cached = get_cached_workspace_state(scope_key, workspace.id)
+        if mirror and not cached and getattr(mirror, "session_id", None) is not None:
+            # The mirror is live in the state store but this process has not seen it: another
+            # process created it, or this one restarted. The store is the source of truth and
+            # may hold changes the repository does not have yet, so use it as it is. Building
+            # a new mirror from the repository here would overwrite those changes and the
+            # access mode.
+            cached = {"workspace_id": workspace.id, "session_id": int(mirror.session_id)}
+            set_cached_workspace_state(scope_key, workspace.id, cached)
         if cached and mirror:
             if include_tree:
                 cached["tree"] = render_virtual_tree(db, workspace.id)

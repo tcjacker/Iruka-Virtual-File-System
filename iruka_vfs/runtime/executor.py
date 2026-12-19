@@ -213,6 +213,7 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
             session.workspace_id,
             tenant_key=getattr(session, "tenant_id", None),
             mutate=lambda mirror: _mutate_cd(mirror, int(node.id)),
+            metadata_only=True,
         )
         if changed is None:
             session.updated_at = utc_now()

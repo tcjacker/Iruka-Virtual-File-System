@@ -134,6 +134,7 @@ from iruka_vfs.workspace_mirror import (
     set_active_workspace_scope as _set_active_workspace_scope,
     set_active_workspace_tenant as _set_active_workspace_tenant,
     set_workspace_mirror as _set_workspace_mirror_api,
+    set_workspace_metadata as _set_workspace_metadata_api,
     workspace_lock as _workspace_lock_api,
     workspace_scope_for_db as _workspace_scope_for_db,
 )

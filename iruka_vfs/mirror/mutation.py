@@ -125,7 +125,13 @@ def mutate_workspace_mirror(
     tenant_key: str | None = None,
     scope_key: str | None = None,
     mutate: Callable[[WorkspaceMirror], tuple[T, bool]],
+    metadata_only: bool = False,
 ) -> T | None:
+    """Apply ``mutate`` under the workspace lock and store the mirror if it reports a change.
+
+    ``metadata_only``: the change touches no node (access mode, guidance state), so a store
+    that keeps nodes apart from the metadata need not write the nodes again.
+    """
     store = get_workspace_state_store()
     workspace_ref = _resolve_workspace_ref(store, workspace_id, tenant_key=tenant_key, scope_key=scope_key)
     if workspace_ref is None:
@@ -158,7 +164,8 @@ def mutate_workspace_mirror(
                 # Renewing also proves the lock is still ours. Without it, a write made
                 # after the lock expired could overwrite another caller's change.
                 _renew_before_write(lock if lock is not None else _HELD_WORKSPACE_LOCKS.get().get(ref_key), workspace_id)
-                store.set_workspace_mirror(current)
+                store_metadata = getattr(store, "set_workspace_metadata", None) if metadata_only else None
+                (store_metadata or store.set_workspace_mirror)(current)
                 dispatch_pending_changes(current)
             else:
                 current.pending_events.clear()

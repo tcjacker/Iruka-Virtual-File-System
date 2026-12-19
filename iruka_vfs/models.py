@@ -49,6 +49,10 @@ class WorkspaceMirror:
     # True until the history has been written to the store once, so a newly built
     # mirror replaces whatever history an earlier mirror of the workspace left there.
     history_dirty: bool = True
+    # Set when nodes changed in a way the dirty sets no longer describe (a checkpoint cleared
+    # dirty marks or gave new nodes their real ids): the next store must write every node,
+    # not only the dirty ones. Not persisted.
+    nodes_snapshot_stale: bool = False
     # Change events waiting for the store write that makes them true.
     pending_events: list[dict[str, Any]] = field(default_factory=list)
     lock: RLock = field(default_factory=RLock)

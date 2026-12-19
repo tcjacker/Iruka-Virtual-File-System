@@ -227,25 +227,36 @@ def _execute_virtual_bash_transaction(service, db: Session, workspace: Any, tena
         original_cwd_node_id = int(mirror.cwd_node_id)
         original_revision = int(mirror.revision)
         result = run_command_chain(db, session, raw_cmd)
-        previous_guidance_state = dict((mirror.workspace_metadata or {}).get(GUIDANCE_STATE_KEY) or {})
+        if redis_runtime:
+            # The copy the commands left behind: each change they made is already stored.
+            target = service._get_workspace_mirror_api(workspace.id, tenant_key=tenant_key, scope_key=scope_key)
+            if not target:
+                raise ValueError(f"workspace mirror missing for workspace {workspace.id}")
+        else:
+            target = mirror
+        previous_guidance_state = dict((target.workspace_metadata or {}).get(GUIDANCE_STATE_KEY) or {})
         task_guidance = build_task_guidance(previous_guidance_state, dict(result.artifacts or {}))
+        changed_here = False
         if task_guidance.state != previous_guidance_state:
-            metadata = dict(mirror.workspace_metadata or {})
+            metadata = dict(target.workspace_metadata or {})
             metadata[GUIDANCE_STATE_KEY] = task_guidance.state
-            mirror.workspace_metadata = metadata
-            mirror.dirty_workspace_metadata = True
-            mirror.revision += 1
+            target.workspace_metadata = metadata
+            target.dirty_workspace_metadata = True
+            target.revision += 1
+            changed_here = True
         next_cwd_node_id = int(session.cwd_node_id or mirror.cwd_node_id)
         if redis_runtime:
-            current = service._get_workspace_mirror_api(workspace.id, tenant_key=tenant_key, scope_key=scope_key)
-            if not current:
-                raise ValueError(f"workspace mirror missing for workspace {workspace.id}")
+            current = target
             if next_cwd_node_id != int(current.cwd_node_id):
                 current.cwd_node_id = next_cwd_node_id
                 current.dirty_session = True
                 current.revision += 1
-            if int(current.revision) != int(mirror.revision) or mirror_has_dirty_state(current):
-                service._set_workspace_mirror_api(current)
+                changed_here = True
+            # Only what this function changed needs storing. Writing whenever the mirror is
+            # dirty would re-serialize the whole workspace after every read-only command.
+            if changed_here:
+                # Guidance state and working directory live in the metadata; no node changed.
+                service._set_workspace_metadata_api(current)
             cwd_source = current
         else:
             if next_cwd_node_id != original_cwd_node_id:

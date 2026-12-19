@@ -117,6 +117,7 @@ def set_workspace_access_mode(
             mirror,
             normalized_mode,
         ),
+        metadata_only=True,
     )
     if current_mode is None:
         raise ValueError(f"workspace mirror missing for workspace {workspace.id}")
