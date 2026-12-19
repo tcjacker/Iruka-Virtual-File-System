@@ -33,6 +33,9 @@ VFS_REDIS_LOCK_WAIT_SECONDS = float(os.getenv("VFS_REDIS_LOCK_WAIT_SECONDS", "5"
 VFS_REDIS_LOCK_RETRY_SECONDS = float(os.getenv("VFS_REDIS_LOCK_RETRY_SECONDS", "0.01"))
 # PostgreSQL only: how long a checkpoint waits for a row lock held by another transaction
 # (usually a request that has not committed yet) before it gives up and is retried. 0 = wait forever.
+# How long a checkpoint that another open transaction keeps blocking is retried before
+# those failures start counting towards the dead-letter limit. 0 = they count at once.
+VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS = float(os.getenv("VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS", "600"))
 VFS_CHECKPOINT_DB_LOCK_TIMEOUT_MS = int(os.getenv("VFS_CHECKPOINT_DB_LOCK_TIMEOUT_MS", "3000"))
 # File history kept in the live mirror: versions per file, and characters per workspace. 0 = off / no cap.
 VFS_FILE_HISTORY_MAX_VERSIONS = int(os.getenv("VFS_FILE_HISTORY_MAX_VERSIONS", "5"))

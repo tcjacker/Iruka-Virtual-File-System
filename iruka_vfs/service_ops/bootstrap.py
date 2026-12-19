@@ -32,6 +32,7 @@ from iruka_vfs.workspace_mirror import (
     build_workspace_mirror,
     delete_workspace_mirror,
     get_workspace_mirror,
+    peek_workspace,
     set_active_workspace_scope,
     set_active_workspace_tenant,
     set_workspace_mirror,
@@ -99,7 +100,8 @@ def ensure_virtual_workspace(
     set_active_workspace_tenant(tenant_key)
     set_active_workspace_scope(scope_key)
     try:
-        mirror = get_workspace_mirror(
+        # Only whether the mirror is still there matters here, not its contents.
+        mirror = peek_workspace(
             workspace.id,
             tenant_key=tenant_key,
             scope_key=scope_key,

@@ -25,24 +25,26 @@ from iruka_vfs.workspace_mirror import (
     effective_tenant_key,
     flush_workspace_mirror,
     get_workspace_mirror,
+    peek_workspace,
     set_active_workspace_scope,
     set_active_workspace_tenant,
     workspace_scope_for_db,
 )
-from iruka_vfs.mirror.checkpoint import resolve_workspace_ref_for_flush, run_checkpoint_cycle
+from iruka_vfs.mirror.checkpoint import run_checkpoint_cycle
 
 
-def flush_workspace(workspace_id: int, tenant_id: str | None = None) -> bool:
+def flush_workspace(workspace_id: int, tenant_id: str | None = None, scope_key: str | None = None) -> bool:
     tenant_key = effective_tenant_key(tenant_id)
-    scope_key = active_workspace_scope()
-    workspace_ref = resolve_workspace_ref_for_flush(
-        workspace_id,
-        tenant_key=tenant_key,
-        scope_key=scope_key,
-    )
-    if workspace_ref is None:
+    scope_key = scope_key or active_workspace_scope()
+    state = peek_workspace(workspace_id, tenant_key=tenant_key, scope_key=scope_key)
+    if state is None and scope_key:
+        state = peek_workspace(workspace_id, tenant_key=tenant_key)
+    if state is None:
         return True
-    ok, _ = run_checkpoint_cycle(workspace_ref)
+    if not state.dirty:
+        # Nothing to save: skip loading the workspace, the lock and the database round trip.
+        return True
+    ok, _ = run_checkpoint_cycle(state.ref)
     return ok
 
 

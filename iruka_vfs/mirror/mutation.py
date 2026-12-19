@@ -98,6 +98,27 @@ def mark_workspace_lock_held(workspace_ref, lock=None, mirror=None) -> object:
         _LOCKED_WORKSPACE_REFS.reset(token)
 
 
+def _drop_stale_copy(store, workspace_ref) -> None:
+    """After taking the lock: a copy kept from before it (a read snapshot) may be out of date."""
+    invalidate = getattr(store, "invalidate_pinned_mirror", None)
+    if invalidate is not None:
+        invalidate(workspace_ref)
+
+
+def _resolve_workspace_ref(store, workspace_id: int, *, tenant_key: str | None, scope_key: str | None):
+    """Where the workspace's mirror lives, or None if it has none.
+
+    The mirror itself is read after the lock is taken; reading it here as well would fetch
+    and decode the whole workspace twice per change.
+    """
+    peek = getattr(store, "peek_workspace", None)
+    if peek is not None:
+        state = peek(workspace_id, tenant_key=tenant_key, scope_key=scope_key)
+        return state.ref if state is not None else None
+    current = store.get_workspace_mirror(workspace_id, tenant_key=tenant_key, scope_key=scope_key)
+    return store.workspace_ref(mirror=current) if current is not None else None
+
+
 def mutate_workspace_mirror(
     workspace_id: int,
     *,
@@ -106,14 +127,9 @@ def mutate_workspace_mirror(
     mutate: Callable[[WorkspaceMirror], tuple[T, bool]],
 ) -> T | None:
     store = get_workspace_state_store()
-    current = store.get_workspace_mirror(
-        workspace_id,
-        tenant_key=tenant_key,
-        scope_key=scope_key,
-    )
-    if current is None:
+    workspace_ref = _resolve_workspace_ref(store, workspace_id, tenant_key=tenant_key, scope_key=scope_key)
+    if workspace_ref is None:
         return None
-    workspace_ref = store.workspace_ref(mirror=current)
     ref_key = (workspace_ref.tenant_key, int(workspace_ref.workspace_id), workspace_ref.scope_key)
     lock = None
     needs_lock = ref_key not in _LOCKED_WORKSPACE_REFS.get()
@@ -121,6 +137,7 @@ def mutate_workspace_mirror(
         lock = store.workspace_lock(workspace_ref=workspace_ref)
         if not lock.acquire(blocking=True):
             raise TimeoutError(f"failed to acquire workspace lock: {workspace_id}")
+        _drop_stale_copy(store, workspace_ref)
     try:
         current = store.load_workspace_mirror(workspace_ref)
         if current is None:
@@ -160,14 +177,9 @@ def execute_workspace_mirror_transaction(
     execute: Callable[[WorkspaceMirror, object], T],
 ) -> T | None:
     store = get_workspace_state_store()
-    current = store.get_workspace_mirror(
-        workspace_id,
-        tenant_key=tenant_key,
-        scope_key=scope_key,
-    )
-    if current is None:
+    workspace_ref = _resolve_workspace_ref(store, workspace_id, tenant_key=tenant_key, scope_key=scope_key)
+    if workspace_ref is None:
         return None
-    workspace_ref = store.workspace_ref(mirror=current)
     ref_key = (workspace_ref.tenant_key, int(workspace_ref.workspace_id), workspace_ref.scope_key)
     lock = None
     needs_lock = ref_key not in _LOCKED_WORKSPACE_REFS.get()
@@ -175,6 +187,7 @@ def execute_workspace_mirror_transaction(
         lock = store.workspace_lock(workspace_ref=workspace_ref)
         if not lock.acquire(blocking=True):
             raise TimeoutError(f"failed to acquire workspace lock: {workspace_id}")
+        _drop_stale_copy(store, workspace_ref)
     try:
         current = store.load_workspace_mirror(workspace_ref)
         if current is None:

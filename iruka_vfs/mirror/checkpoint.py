@@ -93,6 +93,26 @@ def _record_checkpoint_failure(workspace_ref, *, reason: str, error_payload: dic
     return False, failure_count
 
 
+def _blocked_retry_delay_seconds(error_payload: dict[str, object] | None) -> float | None:
+    """Delay before retrying a checkpoint that another open transaction blocked, or None.
+
+    A request that has not committed its bootstrap yet, or that holds a row lock, is not a
+    fault of the workspace: it clears as soon as that request commits. Such failures are
+    retried without counting towards the dead-letter limit, for a bounded time, so that a
+    transaction that never ends is still reported.
+    """
+    from iruka_vfs import constants
+
+    blocked_since = (error_payload or {}).get("blocked_since")
+    if blocked_since is None:
+        return None
+    elapsed = max(time.time() - float(blocked_since), 0.0)
+    if elapsed >= float(constants.VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS):
+        return None
+    base = max(VFS_CHECKPOINT_RETRY_BASE_SECONDS, 0.01)
+    return min(max(base, elapsed / 2), max(VFS_CHECKPOINT_RETRY_MAX_SECONDS, 0.01))
+
+
 def snapshot_workspace_checkpoint_metrics() -> dict[str, int]:
     return get_workspace_state_store().get_checkpoint_metrics()
 
@@ -343,22 +363,7 @@ def workspace_checkpoint_worker(generation: int | None = None) -> None:
                 service._cache_metric_inc("checkpoint_requeue")
                 continue
             if not ok:
-                error_payload = store.get_error_payload(workspace_ref) or {"error_message": "flush returned false"}
-                dead_lettered, failure_count = _record_checkpoint_failure(
-                    workspace_ref,
-                    reason="flush-returned-false",
-                    error_payload=dict(error_payload),
-                )
-                if dead_lettered:
-                    service._cache_metric_inc("checkpoint_dead_letter")
-                    store.clear_checkpoint_schedule(workspace_ref)
-                    continue
-                enqueue_workspace_checkpoint(
-                    workspace_ref,
-                    due_at=time.time() + _checkpoint_retry_delay_seconds(failure_count),
-                    force=True,
-                )
-                service._cache_metric_inc("checkpoint_retry")
+                _after_failed_cycle(store, workspace_ref)
                 continue
             _clear_checkpoint_failure_state(workspace_ref)
         except Exception as exc:
@@ -387,15 +392,76 @@ def workspace_checkpoint_worker(generation: int | None = None) -> None:
             service._cache_metric_inc("checkpoint_retry")
 
 
+def _after_failed_cycle(store, workspace_ref) -> None:
+    """Schedule the retry of a checkpoint that could not be written, or dead-letter it."""
+    from iruka_vfs import service
+
+    error_payload = store.get_error_payload(workspace_ref) or {"error_message": "flush returned false"}
+    blocked_delay = _blocked_retry_delay_seconds(dict(error_payload))
+    if blocked_delay is not None:
+        enqueue_workspace_checkpoint(workspace_ref, due_at=time.time() + blocked_delay, force=True)
+        service._cache_metric_inc("checkpoint_blocked_retry")
+        return
+    dead_lettered, failure_count = _record_checkpoint_failure(
+        workspace_ref,
+        reason="flush-returned-false",
+        error_payload=dict(error_payload),
+    )
+    if dead_lettered:
+        service._cache_metric_inc("checkpoint_dead_letter")
+        store.clear_checkpoint_schedule(workspace_ref)
+        return
+    enqueue_workspace_checkpoint(
+        workspace_ref,
+        due_at=time.time() + _checkpoint_retry_delay_seconds(failure_count),
+        force=True,
+    )
+    service._cache_metric_inc("checkpoint_retry")
+
+
 def run_checkpoint_cycle(workspace_ref) -> tuple[bool, bool]:
     store = get_workspace_state_store()
+    if _workspace_is_clean(store, workspace_ref):
+        # Already saved by an earlier flush: no need to load the workspace to find that out.
+        # A write that lands after the schedule is cleared queues its own checkpoint; one that
+        # landed just before is caught by the second look.
+        store.clear_checkpoint_schedule(workspace_ref)
+        has_more_dirty = _workspace_still_dirty(store, workspace_ref)
+        if has_more_dirty:
+            enqueue_workspace_checkpoint(workspace_ref)
+        return True, has_more_dirty
     ok = flush_workspace_mirror(None, workspace_ref=workspace_ref)
     store.clear_checkpoint_schedule(workspace_ref)
-    current = store.load_workspace_mirror(workspace_ref)
-    has_more_dirty = bool(current and mirror_has_dirty_state(current))
+    has_more_dirty = _workspace_still_dirty(store, workspace_ref)
     if has_more_dirty:
         enqueue_workspace_checkpoint(workspace_ref)
     return ok, has_more_dirty
+
+
+def _workspace_is_clean(store, workspace_ref) -> bool:
+    """True only when the mirror is there and known to have nothing unsaved."""
+    peek = getattr(store, "peek_workspace", None)
+    if peek is None:
+        return False
+    state = peek(
+        workspace_ref.workspace_id,
+        tenant_key=workspace_ref.tenant_key,
+        scope_key=workspace_ref.scope_key,
+    )
+    return state is not None and not state.dirty
+
+
+def _workspace_still_dirty(store, workspace_ref) -> bool:
+    peek = getattr(store, "peek_workspace", None)
+    if peek is not None:
+        state = peek(
+            workspace_ref.workspace_id,
+            tenant_key=workspace_ref.tenant_key,
+            scope_key=workspace_ref.scope_key,
+        )
+        return bool(state and state.dirty)
+    current = store.load_workspace_mirror(workspace_ref)
+    return bool(current and mirror_has_dirty_state(current))
 
 
 def _apply_db_lock_timeout(db: Session) -> None:
@@ -526,7 +592,10 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
         except Exception as exc:
             db.rollback()
             service._cache_metric_inc("flush_error")
+            blocked_since = None
             if _blocked_by_open_transaction(exc):
+                previous = store.get_error_payload(resolved_ref) or {}
+                blocked_since = previous.get("blocked_since") or time.time()
                 logger.warning(
                     "checkpoint postponed: rows of workspace %s (tenant %s) are locked by, or not yet "
                     "committed by, another transaction. Commit the request session after ensure() "
@@ -543,6 +612,7 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
                     "error_type": type(exc).__name__,
                     "error_message": str(exc),
                     "traceback": traceback.format_exc(limit=20),
+                    **({"blocked_since": blocked_since} if blocked_since is not None else {}),
                 },
             )
             return False
@@ -580,13 +650,13 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
 
 
 def _load_checkpoint_transaction_context(store, *, mirror: WorkspaceMirror | None, workspace_ref):
-    current = mirror if mirror is not None else store.load_workspace_mirror(workspace_ref)
-    if not current:
-        store.clear_workspace_dirty(workspace_ref)
-        return None
-    lock = store.workspace_lock(mirror=current, workspace_ref=workspace_ref)
+    # The copy read before the lock is thrown away below, so do not read one at all.
+    lock = store.workspace_lock(mirror=mirror, workspace_ref=workspace_ref)
     if not lock.acquire(blocking=True):
         return None
+    invalidate = getattr(store, "invalidate_pinned_mirror", None)
+    if invalidate is not None:
+        invalidate(workspace_ref)  # a read snapshot taken before the lock may be out of date
     current = store.load_workspace_mirror(workspace_ref)
     if not current:
         try:

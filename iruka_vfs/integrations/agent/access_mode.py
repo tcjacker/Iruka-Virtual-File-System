@@ -9,7 +9,7 @@ from iruka_vfs.runtime_seed import WorkspaceSeed
 from iruka_vfs.service_ops.bootstrap import ensure_virtual_workspace, workspace_access_mode_from_metadata
 from iruka_vfs.workspace_mirror import (
     assert_workspace_tenant,
-    get_workspace_mirror,
+    peek_workspace,
     mutate_workspace_mirror,
     workspace_scope_for_db,
 )
@@ -27,10 +27,9 @@ def workspace_access_mode_for_runtime(
     tenant_key: str,
     scope_key: str | None = None,
 ) -> str:
-    mirror = get_workspace_mirror(workspace_id, tenant_key=tenant_key, scope_key=scope_key)
-    if mirror:
-        with mirror.lock:
-            return workspace_access_mode_from_metadata(dict(mirror.workspace_metadata or {}))
+    state = peek_workspace(workspace_id, tenant_key=tenant_key, scope_key=scope_key)
+    if state:
+        return workspace_access_mode_from_metadata(dict(state.workspace_metadata or {}))
     return workspace_access_mode_from_metadata(dict(getattr(workspace, "metadata_json", {}) or {}))
 
 
@@ -99,10 +98,14 @@ def set_workspace_access_mode(
         include_tree=False,
         tenant_id=tenant_key,
     )
-    if flush:
-        from iruka_vfs.service_ops.file_api import flush_workspace
+    from iruka_vfs.service_ops.file_api import flush_workspace
 
-        flush_workspace(int(workspace.id), tenant_id=tenant_key)
+    # Going to the agent: save what the host wrote, then switch. Going back to the host:
+    # switch first, so the one save below covers the agent's changes and the mode together
+    # and leaves the mirror clean (the next switch then has nothing to save).
+    flush_after = flush and normalized_mode == VFS_ACCESS_MODE_HOST
+    if flush and not flush_after:
+        flush_workspace(int(workspace.id), tenant_id=tenant_key, scope_key=scope_key)
     current_mode = mutate_workspace_mirror(
         int(workspace.id),
         tenant_key=tenant_key,
@@ -117,6 +120,8 @@ def set_workspace_access_mode(
     )
     if current_mode is None:
         raise ValueError(f"workspace mirror missing for workspace {workspace.id}")
+    if flush_after:
+        flush_workspace(int(workspace.id), tenant_id=tenant_key, scope_key=scope_key)
     return current_mode
 
 

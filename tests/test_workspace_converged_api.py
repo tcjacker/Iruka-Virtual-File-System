@@ -309,6 +309,52 @@ class AppendTest(ConvergedApiTestBase):
             self.assertEqual(stored, ["one\ntwo\n"])
 
 
+class RunLeavesNothingUnsavedTest(ConvergedApiTestBase):
+    def test_run_saves_the_command_and_the_restored_mode_together(self) -> None:
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+        from tests.support import without_background_checkpoints
+
+        handle = self._handle(981)
+        stack = without_background_checkpoints(self.SessionLocal)  # only run() itself may save
+        self.addCleanup(stack.close)
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            self.assertEqual(handle.run(db, "echo saved > /workspace/files/new.txt")["exit_code"], 0)
+            state = get_workspace_state_store().peek_workspace(981, tenant_key="test-tenant")
+            self.assertFalse(state.dirty)
+            self.assertEqual(state.workspace_metadata["virtual_access_mode"], "host")
+            repositories = self.dependency_resolution.resolve_vfs_repositories()
+            stored = {
+                node.name: node.content_text
+                for node in repositories.node.list_workspace_nodes(db, 981, "test-tenant")
+                if node.node_type == "file"
+            }
+            self.assertEqual(stored.get("new.txt"), "saved")
+
+    def test_agent_session_saves_host_writes_before_the_agent_starts(self) -> None:
+        from tests.support import without_background_checkpoints
+
+        handle = self._handle(982)
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+        with self.SessionLocal() as db:
+            handle.write(db, "/workspace/files/host.txt", "from host")
+            repositories = self.dependency_resolution.resolve_vfs_repositories()
+
+            def stored() -> dict[str, str]:
+                return {
+                    node.name: node.content_text
+                    for node in repositories.node.list_workspace_nodes(db, 982, "test-tenant")
+                    if node.node_type == "file"
+                }
+
+            self.assertNotIn("host.txt", stored())
+            with handle.agent_session(db) as shell:
+                self.assertEqual(stored().get("host.txt"), "from host")
+                shell.run("echo agent > /workspace/files/agent.txt")
+            self.assertEqual(stored().get("agent.txt"), "agent")
+
+
 class TailTest(ConvergedApiTestBase):
     def test_tail_prints_last_lines(self) -> None:
         handle = self._handle(981)

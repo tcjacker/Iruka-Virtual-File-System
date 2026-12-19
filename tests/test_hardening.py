@@ -146,6 +146,72 @@ class DeadLetterTest(_converged.ConvergedApiTestBase):
             self.assertEqual(iruka_vfs.list_dead_letter_workspaces(), [])
 
 
+class BlockedCheckpointTest(_converged.ConvergedApiTestBase):
+    """A checkpoint that another open transaction blocks is retried without being counted."""
+
+    def _blocked_error(self):
+        class _Driver(Exception):
+            sqlstate = "23503"  # the parent row is not visible yet: its transaction has not committed
+
+        from sqlalchemy.exc import IntegrityError
+
+        return IntegrityError("INSERT INTO virtual_file_nodes ...", {}, _Driver("not present in table"))
+
+    def _failing_flush(self, handle, error):
+        from iruka_vfs.mirror import checkpoint
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+
+        store = get_workspace_state_store()
+        ref = checkpoint.resolve_workspace_ref_for_flush(handle.workspace_id, tenant_key="test-tenant")
+        repositories = checkpoint.resolve_vfs_repositories()
+        with patch.object(type(repositories.node), "update_node_content", side_effect=error), self.assertLogs(
+            "iruka_vfs.mirror.checkpoint", level="WARNING"
+        ):
+            for _ in range(int(checkpoint.VFS_CHECKPOINT_MAX_FAILURES) + 3):
+                ok, _more = checkpoint.run_checkpoint_cycle(ref)
+                self.assertFalse(ok)
+                checkpoint._after_failed_cycle(store, ref)
+        return store, ref
+
+    def test_blocked_checkpoints_do_not_reach_the_dead_letter_set(self) -> None:
+        handle = self._handle(1151)
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            handle.write(db, "/workspace/files/demo.txt", "unsaved")
+            store, ref = self._failing_flush(handle, self._blocked_error())
+            self.assertEqual(iruka_vfs.list_dead_letter_workspaces(), [])
+            self.assertIsNotNone(store.get_checkpoint_due_at(ref))  # still scheduled
+            first_blocked = store.get_error_payload(ref)["blocked_since"]
+            self.assertLessEqual(first_blocked, time.time())
+            # Once the other transaction is gone the next attempt goes through and clears the mark.
+            self.assertTrue(handle.flush())
+            self.assertIsNone(store.get_error_payload(ref))
+
+    def test_a_block_that_outlasts_the_grace_period_is_counted(self) -> None:
+        handle = self._handle(1152)
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+        with self.SessionLocal() as db, patch.object(constants, "VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS", 0.0):
+            handle.ensure(db, include_tree=False)
+            handle.write(db, "/workspace/files/demo.txt", "unsaved")
+            self._failing_flush(handle, self._blocked_error())
+            self.assertEqual([entry["workspace_id"] for entry in iruka_vfs.list_dead_letter_workspaces()], [1152])
+            self.assertTrue(iruka_vfs.retry_dead_letter_workspace(1152)["flushed"])
+
+    def test_other_failures_are_counted_at_once(self) -> None:
+        handle = self._handle(1153)
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            handle.write(db, "/workspace/files/demo.txt", "unsaved")
+            self._failing_flush(handle, RuntimeError("database is down"))
+            self.assertEqual([entry["workspace_id"] for entry in iruka_vfs.list_dead_letter_workspaces()], [1153])
+            self.assertTrue(iruka_vfs.retry_dead_letter_workspace(1153)["flushed"])
+
+
 class RedisStoreHardeningTest(unittest.TestCase):
     """Runs against the in-memory fake Redis of the ephemeral-redis harness."""
 
@@ -415,10 +481,85 @@ class RedisReadReuseTest(unittest.TestCase):
                 per_append = len(reads)
             # Before the lock holder reused its copy, a grep over 30 files read the whole
             # workspace from Redis more than 60 times.
-            self.assertLessEqual(per_cat, 4)
-            self.assertLessEqual(per_grep, 4)
-            self.assertLessEqual(per_append, 4)
+            self.assertLessEqual(per_cat, 1)
+            self.assertLessEqual(per_grep, 1)
+            self.assertLessEqual(per_append, 1)
             self.assertEqual(handle.read_file(db, "/workspace/docs/f1.md"), "needle 1\nmore")
+            handle.close(db)
+
+    def test_run_with_its_mode_switches_reads_the_mirror_a_few_times(self) -> None:
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+
+        handle = self._handle(1433, {f"/workspace/docs/f{index}.md": "text\n" for index in range(30)})
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            self.assertTrue(handle.flush())
+            reads = self._count_mirror_reads()
+            self.assertEqual(handle.run(db, "echo more >> /workspace/docs/f1.md")["exit_code"], 0)
+            # Switch to agent, the command, its outline, switch back, one save. Checking the
+            # access mode and "is there anything to save" used to load the whole workspace
+            # each time, and the outline loaded it once per file: forty reads for this command.
+            self.assertLessEqual(len(reads), 5)
+            reads.clear()
+            self.assertEqual(handle.run(db, "cat /workspace/docs/f1.md", guidance="compact")["exit_code"], 0)
+            self.assertLessEqual(len(reads), 4)
+            # The save on the way back covers the command and the mode, so nothing is left
+            # for the background worker and the next run has nothing to save first.
+            state = get_workspace_state_store().peek_workspace(1433, tenant_key="test-tenant")
+            self.assertFalse(state.dirty)
+            self.assertEqual(state.workspace_metadata["virtual_access_mode"], "host")
+            handle.close(db)
+
+    def test_flushing_a_saved_workspace_does_not_load_it(self) -> None:
+        from iruka_vfs.mirror import checkpoint
+
+        handle = self._handle(1434, {"/workspace/files/demo.txt": "one"})
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            handle.write(db, "/workspace/files/demo.txt", "two")
+            self.assertTrue(handle.flush())
+            reads = self._count_mirror_reads()
+            with patch.object(checkpoint, "flush_workspace_mirror", side_effect=AssertionError("not needed")):
+                self.assertTrue(handle.flush())
+                ref = checkpoint.resolve_workspace_ref_for_flush(1434, tenant_key="test-tenant")
+                reads.clear()
+                self.assertEqual(checkpoint.run_checkpoint_cycle(ref), (True, False))  # what the worker runs
+            self.assertEqual(reads, [])
+            # With something to save the flush runs as before.
+            handle.write(db, "/workspace/files/demo.txt", "three")
+            state = checkpoint.get_workspace_state_store().peek_workspace(1434, tenant_key="test-tenant")
+            self.assertTrue(state.dirty)
+            self.assertTrue(handle.flush())
+            state = checkpoint.get_workspace_state_store().peek_workspace(1434, tenant_key="test-tenant")
+            self.assertFalse(state.dirty)
+            handle.close(db)
+
+    def test_a_change_inside_a_read_snapshot_starts_from_the_stored_mirror(self) -> None:
+        import threading
+
+        from iruka_vfs import service
+        from iruka_vfs.mirror.serialization import workspace_read_snapshot
+
+        handle = self._handle(1435, {"/workspace/files/log.txt": "start\n"})
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+
+            def other_caller() -> None:
+                with self.SessionLocal() as other:
+                    handle.append(other, "/workspace/files/log.txt", "other\n")
+
+            with workspace_read_snapshot(1435, tenant_key="test-tenant"):
+                self.assertEqual(handle.read_file(db, "/workspace/files/log.txt"), "start\n")
+                reads = self._count_mirror_reads()
+                self.assertEqual(handle.read_file(db, "/workspace/files/log.txt"), "start\n")
+                self.assertIsNotNone(service._get_workspace_mirror(1435, tenant_key="test-tenant"))
+                self.assertEqual(reads, [])  # served from the snapshot
+                thread = threading.Thread(target=other_caller)
+                thread.start()
+                thread.join()
+                # A change takes the lock and must not build on the snapshot taken before it.
+                handle.append(db, "/workspace/files/log.txt", "mine\n")
+            self.assertEqual(handle.read_file(db, "/workspace/files/log.txt"), "start\nother\nmine\n")
             handle.close(db)
 
     def test_a_failed_change_is_not_served_from_the_reused_copy(self) -> None:

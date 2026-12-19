@@ -29,6 +29,23 @@ class WorkspaceStateRef:
     scope_key: str
 
 
+@dataclass(frozen=True)
+class WorkspacePeek:
+    """What callers most often need to know about a workspace, without its file contents."""
+
+    ref: WorkspaceStateRef
+    workspace_metadata: dict
+    dirty: bool
+
+
+def _peek_from_mirror(mirror: WorkspaceMirror) -> WorkspacePeek:
+    return WorkspacePeek(
+        ref=WorkspaceStateRef(str(mirror.tenant_key), int(mirror.workspace_id), str(mirror.scope_key)),
+        workspace_metadata=dict(mirror.workspace_metadata or {}),
+        dirty=_mirror_has_dirty_state(mirror),
+    )
+
+
 class WorkspaceStateStore(Protocol):
     def workspace_ref(
         self,
@@ -283,6 +300,53 @@ class RedisWorkspaceStateStore:
         # latest-index (no scope given), that key belongs to the scope the mirror was
         # stored under, which is not necessarily the default scope resolved above.
         return self._load_mirror_at(str(base_key))
+
+    def peek_workspace(
+        self,
+        workspace_id: int,
+        *,
+        tenant_key: str | None = None,
+        scope_key: str | None = None,
+    ) -> WorkspacePeek | None:
+        """Metadata and dirty state of a workspace, read from the small meta key only.
+
+        Answering "which access mode?" or "anything to save?" with get_workspace_mirror
+        fetches and decodes every file of the workspace.
+        """
+        from iruka_vfs import workspace_mirror as mirror_api
+        from iruka_vfs.mirror.keys import workspace_mirror_key
+
+        resolved_tenant_key = mirror_api.effective_tenant_key(tenant_key)
+        resolved_scope_key = mirror_api.effective_workspace_scope(scope_key)
+        pinned = self._pinned_for(int(workspace_id), resolved_tenant_key, scope_key)
+        if pinned is not None:
+            return _peek_from_mirror(pinned)
+        client = self._client()
+        base_key = client.get(_workspace_index_key(resolved_tenant_key, workspace_id, resolved_scope_key))
+        if not base_key and scope_key is None:
+            from iruka_vfs.mirror.keys import workspace_latest_index_key
+
+            base_key = client.get(workspace_latest_index_key(resolved_tenant_key, workspace_id))
+        if not base_key:
+            return None
+        raw_value = client.get(workspace_mirror_key(str(base_key)))
+        if not raw_value:
+            return None
+        payload = json.loads(raw_value)
+        return WorkspacePeek(
+            ref=WorkspaceStateRef(
+                tenant_key=str(payload.get("tenant_key") or resolved_tenant_key),
+                workspace_id=int(payload.get("workspace_id") or workspace_id),
+                scope_key=str(payload.get("scope_key") or resolved_scope_key),
+            ),
+            workspace_metadata=dict(payload.get("workspace_metadata") or {}),
+            dirty=bool(
+                payload.get("dirty_content_node_ids")
+                or payload.get("dirty_structure_node_ids")
+                or payload.get("dirty_session")
+                or payload.get("dirty_workspace_metadata")
+            ),
+        )
 
     def load_workspace_mirror(self, workspace_ref: WorkspaceStateRef) -> WorkspaceMirror | None:
         return self._load_mirror_at(self._base_key(workspace_ref))
@@ -782,6 +846,16 @@ class LocalMemoryStateStore:
         if not base_key:
             return None
         return self._state.local_workspace_mirrors.get(base_key)
+
+    def peek_workspace(
+        self,
+        workspace_id: int,
+        *,
+        tenant_key: str | None = None,
+        scope_key: str | None = None,
+    ) -> WorkspacePeek | None:
+        mirror = self.get_workspace_mirror(workspace_id, tenant_key=tenant_key, scope_key=scope_key)
+        return _peek_from_mirror(mirror) if mirror is not None else None
 
     def load_workspace_mirror(self, workspace_ref: WorkspaceStateRef) -> WorkspaceMirror | None:
         return self._state.local_workspace_mirrors.get(self._base_key(workspace_ref))

@@ -135,18 +135,22 @@ def run_virtual_bash(
         if guidance == GUIDANCE_COMPACT:
             shell_guidance = assemble_compact_shell_guidance_payload(base_artifacts, task_guidance=task_guidance)
         else:
-            workspace_outline = service.render_virtual_tree(
-                db,
-                workspace.id,
-                max_depth=3,
-                max_entries=constants.VFS_OUTLINE_MAX_ENTRIES,
-            )
-            path_guidance = build_workspace_path_guidance(
-                service,
-                db,
-                workspace,
-                workspace_outline=workspace_outline,
-            )
+            from iruka_vfs.mirror.serialization import workspace_read_snapshot
+
+            # The outline and the path hints walk the tree node by node: read it once.
+            with workspace_read_snapshot(int(workspace.id), tenant_key=tenant_key, scope_key=scope_key):
+                workspace_outline = service.render_virtual_tree(
+                    db,
+                    workspace.id,
+                    max_depth=3,
+                    max_entries=constants.VFS_OUTLINE_MAX_ENTRIES,
+                )
+                path_guidance = build_workspace_path_guidance(
+                    service,
+                    db,
+                    workspace,
+                    workspace_outline=workspace_outline,
+                )
             shell_guidance = assemble_shell_guidance_payload(
                 base_artifacts,
                 workspace_outline=workspace_outline,

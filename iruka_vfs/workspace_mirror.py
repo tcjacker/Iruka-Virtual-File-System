@@ -38,6 +38,7 @@ from iruka_vfs.mirror.serialization import (
     delete_workspace_mirror,
     deserialize_workspace_mirror,
     get_workspace_mirror,
+    peek_workspace,
     serialize_workspace_mirror,
     serialize_workspace_mirror_meta,
     serialize_workspace_nodes,
