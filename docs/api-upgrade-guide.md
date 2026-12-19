@@ -125,6 +125,8 @@ Limits, all set through environment variables read at import; `0` disables a lim
 | Variable | Default | Effect |
 |---|---|---|
 | `VFS_MAX_FILE_BYTES` | 8 MiB | A write that would make a file larger fails. Host calls raise `WorkspaceLimitError` (a `ValueError`); shell commands exit 1 |
+| `VFS_MAX_WORKSPACE_NODES` | 10000 | Creating a file or directory fails once the workspace holds this many. Same error handling as the file size limit |
+| `VFS_MAX_WORKSPACE_BYTES` | 64 MiB | A write that makes the workspace's total file content larger than this fails. Writes that shrink or keep the size always pass. Near the limit the size of the new content is estimated from its character count |
 | `VFS_COMMAND_MAX_OUTPUT_CHARS` | 100000 | Returned `stdout` / `stderr` are cut there, with a notice and `artifacts["output_truncated"]`. Pipes inside the command see the full text |
 | `VFS_OUTLINE_MAX_ENTRIES` | 80 | Lines in `workspace_outline` |
 | `VFS_REGEX_MAX_PATTERN_CHARS` | 512 | Longest `rg` / `grep` pattern |
@@ -148,14 +150,41 @@ With a Redis state store, a workspace's mirror keys expire after `VFS_REDIS_MIRR
 
 `workspace.close(db)` is still the right way to end a workspace. Expiry is the safety net for the ones that were abandoned.
 
+### Dead-lettered checkpoints
+
+A workspace whose background checkpoint fails `VFS_CHECKPOINT_MAX_FAILURES` times (default 5) is dead-lettered: the worker stops retrying, and its changes stay in the live mirror without reaching the repository. Its Redis keys do not expire while that is so.
+
+```python
+import iruka_vfs
+
+for entry in iruka_vfs.list_dead_letter_workspaces():
+    # workspace_id, tenant_id, scope_key, failure_count, reason, error_type, error_message, dead_lettered_at
+    result = iruka_vfs.retry_dead_letter_workspace(entry["workspace_id"], tenant_id=entry["tenant_id"], scope_key=entry["scope_key"])
+    # {"flushed": True, ...} or {"flushed": False, "error_type": ..., "error_message": ...}
+```
+
+`retry_dead_letter_workspace` persists in the calling thread. On success the workspace leaves the list and background checkpoints resume; on failure it stays listed with the new error. It raises `LookupError` for a workspace that is not dead-lettered. `workspace.flush()` on a handle has the same effect, and `workspace.close(db)` removes the entry.
+
+### Redis writes and the workspace lock
+
+- A mirror is written to Redis in one `MULTI`/`EXEC`, so a crash or a dropped connection cannot leave it half-written.
+- The workspace lock in Redis expires after `VFS_REDIS_LOCK_TIMEOUT_SECONDS` (default 30) so a crashed process cannot block a workspace for good. Callers wait up to `VFS_REDIS_LOCK_WAIT_SECONDS` (default 5) for it.
+- Every write renews the lock. If the lock has already expired when a write is about to be stored, the write is refused with `WorkspaceLockLostError` (a `RuntimeError`, in `iruka_vfs.mirror.mutation`) instead of overwriting what another caller may have written. Raise the timeout if one step of your workload can take longer than it.
+
+### More than one database
+
+A process may use several databases with one Redis. Checkpoints and command logs are written to the database the workspace was opened with. Databases are told apart by URL, so two engines with the same URL count as one database.
+
 ### Fixes that change what you may observe
 
 - `workspace.flush()` with a Redis store could look up the mirror under the wrong scope, find nothing, and return `True` without writing. It now loads the mirror from the key the index points at.
 - After a checkpoint inserted new files or directories, the workspace stayed marked dirty for good, so the background worker kept re-queuing it. The dirty marks are now cleared.
 - `write` and `edit` run under the workspace lock from start to finish. A background checkpoint can no longer land between the steps of a `write` that creates parent directories (which could fail with `invalid virtual parent`).
 - `configure_vfs_dependencies` now stops the background workers of the previous configuration.
+- In a process using two databases, checkpoints and command logs of the second database's workspaces were written to the first. They now go to their own database.
+- A command log that cannot be written is still dropped, but now logs a WARNING on `iruka_vfs.service_ops.state`.
 
-These limits change behaviour for existing hosts: a write past 8 MiB that used to succeed now fails, output past 100000 characters is cut, the outline is cut at 80 lines, and nested-repetition search patterns are refused. Set the matching variable to `0` to get the old behaviour.
+These limits change behaviour for existing hosts: a write past 8 MiB that used to succeed now fails, output past 100000 characters is cut, the outline is cut at 80 lines, nested-repetition search patterns are refused, and a workspace past 10000 nodes or 64 MiB of content can no longer grow. Set the matching variable to `0` to get the old behaviour.
 
 ## Shell Additions
 

@@ -97,6 +97,7 @@ iruka_vfs_repo/
 - `workspace.file_tree(db, path="/workspace")`
 - `workspace.flush()`
 - `workspace.close(db)`
+- `iruka_vfs.list_dead_letter_workspaces()` / `iruka_vfs.retry_dead_letter_workspace(workspace_id)`
 - `iruka_vfs.service.snapshot_virtual_fs_cache_metrics()`
 
 最小接入示例：
@@ -275,6 +276,8 @@ with workspace.agent_session(db) as shell:
 | 变量 | 默认值 | 作用 |
 |---|---|---|
 | `VFS_MAX_FILE_BYTES` | 8 MiB | 会让文件超过此大小的写入失败。宿主调用抛 `WorkspaceLimitError`（`ValueError` 的子类），shell 命令退出码为 1 |
+| `VFS_MAX_WORKSPACE_NODES` | 10000 | workspace 里的文件和目录达到这个数量后，再新建会失败。出错方式和单文件大小限制相同 |
+| `VFS_MAX_WORKSPACE_BYTES` | 64 MiB | 会让 workspace 文件内容总量超过此值的写入失败。缩小或不改变大小的写入始终放行。接近上限时，新内容的大小按字符数估算 |
 | `VFS_COMMAND_MAX_OUTPUT_CHARS` | 100000 | 返回的 `stdout` / `stderr` 在此处截断，附带说明和 `artifacts["output_truncated"]`。命令内部的管道仍能看到完整文本 |
 | `VFS_OUTLINE_MAX_ENTRIES` | 80 | `workspace_outline` 的行数 |
 | `VFS_REGEX_MAX_PATTERN_CHARS` | 512 | `rg` / `grep` 模式的最大长度 |
@@ -297,6 +300,31 @@ with workspace.agent_session(db) as shell:
 - 把该变量设为 `0`，镜像会一直保留到 `close`。
 
 结束一个 workspace 仍然应该调用 `workspace.close(db)`。过期只是给被遗弃的 workspace 兜底。
+
+### 死信的落盘
+
+后台落盘连续失败 `VFS_CHECKPOINT_MAX_FAILURES` 次（默认 5）的 workspace 会进入死信：后台线程不再重试，它的修改留在运行时镜像里，没有写进仓储。在这期间它的 Redis 键不会过期。
+
+```python
+import iruka_vfs
+
+for entry in iruka_vfs.list_dead_letter_workspaces():
+    # workspace_id, tenant_id, scope_key, failure_count, reason, error_type, error_message, dead_lettered_at
+    result = iruka_vfs.retry_dead_letter_workspace(entry["workspace_id"], tenant_id=entry["tenant_id"], scope_key=entry["scope_key"])
+    # {"flushed": True, ...} 或 {"flushed": False, "error_type": ..., "error_message": ...}
+```
+
+`retry_dead_letter_workspace` 在调用线程里落盘。成功后 workspace 离开死信列表，后台落盘恢复；失败则继续留在列表里，并记录新的错误。对不在死信里的 workspace 调用会抛 `LookupError`。对 handle 调用 `workspace.flush()` 效果相同，`workspace.close(db)` 会移除死信记录。
+
+### Redis 写入与 workspace 锁
+
+- 镜像通过一次 `MULTI`/`EXEC` 写入 Redis，进程崩溃或连接中断不会留下写了一半的镜像。
+- Redis 里的 workspace 锁在 `VFS_REDIS_LOCK_TIMEOUT_SECONDS`（默认 30）后过期，崩溃的进程不会永久卡住一个 workspace。调用方最多等待 `VFS_REDIS_LOCK_WAIT_SECONDS`（默认 5）。
+- 每次写入都会给锁续期。如果准备写入时锁已经过期，这次写入会被拒绝并抛 `WorkspaceLockLostError`（`RuntimeError` 的子类，位于 `iruka_vfs.mirror.mutation`），而不是覆盖别的调用方可能已经写入的内容。如果你的业务里单步操作可能超过这个时长，请调大超时。
+
+### 多个数据库
+
+一个进程可以用同一个 Redis 接多个数据库。落盘和命令日志会写进打开该 workspace 时所用的数据库。数据库按 URL 区分，URL 相同的两个 engine 视为同一个数据库。
 
 ## 宿主文件 API
 

@@ -125,6 +125,8 @@ with workspace.agent_session(db) as shell:
 | 变量 | 默认值 | 作用 |
 |---|---|---|
 | `VFS_MAX_FILE_BYTES` | 8 MiB | 会让文件超过此大小的写入失败。宿主调用抛 `WorkspaceLimitError`（`ValueError` 的子类），shell 命令退出码为 1 |
+| `VFS_MAX_WORKSPACE_NODES` | 10000 | workspace 里的文件和目录达到这个数量后，再新建会失败。出错方式和单文件大小限制相同 |
+| `VFS_MAX_WORKSPACE_BYTES` | 64 MiB | 会让 workspace 文件内容总量超过此值的写入失败。缩小或不改变大小的写入始终放行。接近上限时，新内容的大小按字符数估算 |
 | `VFS_COMMAND_MAX_OUTPUT_CHARS` | 100000 | 返回的 `stdout` / `stderr` 在此处截断，附带说明和 `artifacts["output_truncated"]`。命令内部的管道仍能看到完整文本 |
 | `VFS_OUTLINE_MAX_ENTRIES` | 80 | `workspace_outline` 的行数 |
 | `VFS_REGEX_MAX_PATTERN_CHARS` | 512 | `rg` / `grep` 模式的最大长度 |
@@ -148,14 +150,41 @@ with workspace.agent_session(db) as shell:
 
 结束一个 workspace 仍然应该调用 `workspace.close(db)`。过期只是给被遗弃的 workspace 兜底。
 
+### 死信的落盘
+
+后台落盘连续失败 `VFS_CHECKPOINT_MAX_FAILURES` 次（默认 5）的 workspace 会进入死信：后台线程不再重试，它的修改留在运行时镜像里，没有写进仓储。在这期间它的 Redis 键不会过期。
+
+```python
+import iruka_vfs
+
+for entry in iruka_vfs.list_dead_letter_workspaces():
+    # workspace_id, tenant_id, scope_key, failure_count, reason, error_type, error_message, dead_lettered_at
+    result = iruka_vfs.retry_dead_letter_workspace(entry["workspace_id"], tenant_id=entry["tenant_id"], scope_key=entry["scope_key"])
+    # {"flushed": True, ...} 或 {"flushed": False, "error_type": ..., "error_message": ...}
+```
+
+`retry_dead_letter_workspace` 在调用线程里落盘。成功后 workspace 离开死信列表，后台落盘恢复；失败则继续留在列表里，并记录新的错误。对不在死信里的 workspace 调用会抛 `LookupError`。对 handle 调用 `workspace.flush()` 效果相同，`workspace.close(db)` 会移除死信记录。
+
+### Redis 写入与 workspace 锁
+
+- 镜像通过一次 `MULTI`/`EXEC` 写入 Redis，进程崩溃或连接中断不会留下写了一半的镜像。
+- Redis 里的 workspace 锁在 `VFS_REDIS_LOCK_TIMEOUT_SECONDS`（默认 30）后过期，崩溃的进程不会永久卡住一个 workspace。调用方最多等待 `VFS_REDIS_LOCK_WAIT_SECONDS`（默认 5）。
+- 每次写入都会给锁续期。如果准备写入时锁已经过期，这次写入会被拒绝并抛 `WorkspaceLockLostError`（`RuntimeError` 的子类，位于 `iruka_vfs.mirror.mutation`），而不是覆盖别的调用方可能已经写入的内容。如果你的业务里单步操作可能超过这个时长，请调大超时。
+
+### 多个数据库
+
+一个进程可以用同一个 Redis 接多个数据库。落盘和命令日志会写进打开该 workspace 时所用的数据库。数据库按 URL 区分，URL 相同的两个 engine 视为同一个数据库。
+
 ### 会改变可观察行为的修复
 
 - 使用 Redis 存储时，`workspace.flush()` 可能按错误的 scope 查找镜像，找不到就直接返回 `True` 而什么都没写。现在它从索引指向的键加载镜像。
 - 落盘插入了新文件或目录之后，workspace 会一直保持“脏”状态，后台线程会不停地把它重新入队。现在脏标记会被清掉。
 - `write` 和 `edit` 全程持有 workspace 锁。后台落盘不会再插到需要创建父目录的 `write` 的两步之间（之前可能报 `invalid virtual parent`）。
 - `configure_vfs_dependencies` 现在会让上一套配置的后台线程退出。
+- 一个进程接两个数据库时，第二个库的 workspace 的落盘和命令日志之前会写进第一个库。现在写进各自的数据库。
+- 写不进去的命令日志仍然会被丢弃，但现在会在 `iruka_vfs.service_ops.state` 上记一条 WARNING。
 
-这些限额会改变已有宿主看到的行为：原来能成功的超过 8 MiB 的写入现在会失败，超过 100000 字符的输出会被截断，目录概览最多 80 行，嵌套重复的搜索模式会被拒绝。把对应变量设为 `0` 可以恢复原来的行为。
+这些限额会改变已有宿主看到的行为：原来能成功的超过 8 MiB 的写入现在会失败，超过 100000 字符的输出会被截断，目录概览最多 80 行，嵌套重复的搜索模式会被拒绝，超过 10000 个节点或 64 MiB 内容的 workspace 不能再增长。把对应变量设为 `0` 可以恢复原来的行为。
 
 ## Shell 新增能力
 
