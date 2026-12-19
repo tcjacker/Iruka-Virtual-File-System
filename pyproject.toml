@@ -26,12 +26,20 @@ classifiers = [
 ]
 dependencies = [
     "sqlalchemy>=2.0",
-    "redis>=5.0",
 ]
 
 [project.optional-dependencies]
+# Needed for the `persistent` and `ephemeral-redis` profiles (a Redis state store).
+redis = [
+    "redis>=5.0",
+]
+# A PostgreSQL driver for the `persistent` profile. Any SQLAlchemy-supported driver works.
+postgres = [
+    "psycopg[binary]>=3.1",
+]
 dev = [
     "pytest>=8,<9",
+    "redis>=5.0",
 ]
 
 [project.urls]

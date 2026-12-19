@@ -44,4 +44,11 @@ class WorkspaceMirror:
     dirty_session: bool = False
     dirty_workspace_metadata: bool = False
     next_temp_id: int = -1
+    # Earlier versions of files: node id -> [{version, content, replaced_at}], oldest first.
+    file_history: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    # True until the history has been written to the store once, so a newly built
+    # mirror replaces whatever history an earlier mirror of the workspace left there.
+    history_dirty: bool = True
+    # Change events waiting for the store write that makes them true.
+    pending_events: list[dict[str, Any]] = field(default_factory=list)
     lock: RLock = field(default_factory=RLock)

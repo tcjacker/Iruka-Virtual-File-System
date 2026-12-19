@@ -218,6 +218,9 @@ def _confirm_flushed_snapshot_locked(
 
     mirror_api.rebuild_workspace_mirror_indexes_locked(current)
 
+    from iruka_vfs.file_history import remap_file_history
+
+    remap_file_history(current, remap)
     # The dirty sets still name the temporary ids. Move them to the real ids, otherwise
     # the discards below miss and a workspace that ever created a node stays dirty forever.
     # An id with no node behind it has nothing left to write, so it is dropped as well.

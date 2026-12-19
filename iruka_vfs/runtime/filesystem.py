@@ -6,6 +6,8 @@ from sqlalchemy.orm import Session
 
 from iruka_vfs.memory_cache import cache_metric_inc as _cache_metric_inc
 from iruka_vfs.memory_cache import update_cache_after_write as _update_cache_after_write
+from iruka_vfs.change_events import record_change
+from iruka_vfs.file_history import drop_file_history, record_file_version
 from iruka_vfs.limits import check_file_size, check_workspace_totals
 
 
@@ -121,6 +123,7 @@ def _mutate_get_or_create_child_dir(service, mirror, tenant_key: str, workspace_
     mirror.path_to_id[target_path] = int(node.id)
     mirror.dirty_structure_node_ids.add(int(node.id))
     mirror.revision += 1
+    record_change(mirror, "created", target_path, node_type="dir", version=1)
     _cache_metric_inc("write_ops")
     return node, True
 
@@ -232,6 +235,7 @@ def _mutate_get_or_create_child_file(
     mirror.path_to_id[target_path] = int(node.id)
     mirror.dirty_structure_node_ids.add(int(node.id))
     mirror.revision += 1
+    record_change(mirror, "created", target_path, node_type="file", version=1)
     _cache_metric_inc("write_ops")
     return node, True
 
@@ -269,11 +273,21 @@ def _mutate_write_file(service, mirror, node, content: str):
     check_workspace_totals(mirror, added_chars=len(content or "") - len(mirror_node.content_text or ""))
     base_version = int(mirror_node.version_no or 1)
     next_version = base_version + 1
+    previous_content = str(mirror_node.content_text or "")
+    if previous_content != content:
+        record_file_version(mirror, int(mirror_node.id), version_no=base_version, content=previous_content)
     mirror_node.content_text = content
     mirror_node.version_no = next_version
     mirror_node.updated_at = datetime.utcnow()
     mirror.dirty_content_node_ids.add(int(mirror_node.id))
     mirror.revision += 1
+    record_change(
+        mirror,
+        "modified",
+        service._mirror_node_path_locked(mirror, mirror_node),
+        node_type="file",
+        version=next_version,
+    )
     _cache_metric_inc("write_ops")
     return next_version, True
 
@@ -300,6 +314,7 @@ def _mutate_move_node(service, mirror, node, *, parent_id: int, name: str):
         mirror.nodes[int(node.id)] = node
         mirror_node = node
         service._rebuild_workspace_mirror_indexes_locked(mirror)
+    old_path = service._mirror_node_path_locked(mirror, mirror_node)
     mirror_node.parent_id = int(parent_id)
     mirror_node.name = str(name)
     mirror_node.version_no = int(mirror_node.version_no or 1) + 1
@@ -307,6 +322,14 @@ def _mutate_move_node(service, mirror, node, *, parent_id: int, name: str):
     mirror.dirty_structure_node_ids.add(int(mirror_node.id))
     mirror.revision += 1
     service._rebuild_workspace_mirror_indexes_locked(mirror)
+    record_change(
+        mirror,
+        "moved",
+        service._mirror_node_path_locked(mirror, mirror_node),
+        node_type=str(mirror_node.node_type or "file"),
+        version=int(mirror_node.version_no),
+        old_path=old_path,
+    )
     _cache_metric_inc("write_ops")
     return int(mirror_node.version_no), True
 
@@ -325,9 +348,18 @@ def delete_node(db: Session, node) -> None:
 
 def _mutate_delete_node(service, mirror, node):
     node_id = int(node.id)
-    mirror_node = mirror.nodes.pop(node_id, None)
-    if mirror_node is None:
+    doomed = mirror.nodes.get(node_id)
+    if doomed is None:
         return False, False
+    record_change(
+        mirror,
+        "deleted",
+        service._mirror_node_path_locked(mirror, doomed),
+        node_type=str(doomed.node_type or "file"),
+        version=None,
+    )
+    drop_file_history(mirror, node_id)
+    mirror_node = mirror.nodes.pop(node_id, None)
     parent_id = int(mirror_node.parent_id) if mirror_node.parent_id is not None else None
     if parent_id is not None:
         children = mirror.children_by_parent.get(parent_id, [])

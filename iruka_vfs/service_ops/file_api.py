@@ -286,6 +286,107 @@ def tool_edit_workspace_file(
         set_active_workspace_scope(None)
 
 
+def get_workspace_file_history(
+    db: Session,
+    workspace: Any,
+    path: str,
+    *,
+    include_content: bool = False,
+    workspace_seed: WorkspaceSeed,
+    tenant_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Versions of a file, newest first: the current one, then the remembered ones."""
+    from iruka_vfs.file_history import file_versions
+    from iruka_vfs.service_ops.state import get_workspace_state_store
+
+    tenant_key = assert_workspace_tenant(workspace, tenant_id)
+    scope_key = workspace_scope_for_db(db)
+    try:
+        ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
+        assert_workspace_readable(workspace, tenant_key=tenant_key, scope_key=scope_key)
+        set_active_workspace_tenant(tenant_key)
+        set_active_workspace_scope(scope_key)
+        normalized = normalize_workspace_path(path, require_file=True)
+        mirror = get_workspace_state_store().get_workspace_mirror(
+            int(workspace.id), tenant_key=tenant_key, scope_key=scope_key
+        )
+        node_id = mirror.path_to_id.get(normalized) if mirror is not None else None
+        node = mirror.nodes.get(node_id) if node_id is not None else None
+        if node is None or node.node_type != "file":
+            raise FileNotFoundError(f"history: workspace file not found: {normalized}")
+        versions = file_versions(mirror, node)
+        if not include_content:
+            for entry in versions:
+                entry.pop("content", None)
+        return versions
+    finally:
+        set_active_workspace_tenant(None)
+        set_active_workspace_scope(None)
+
+
+def restore_workspace_file(
+    db: Session,
+    workspace: Any,
+    path: str,
+    version: int,
+    *,
+    workspace_seed: WorkspaceSeed,
+    tenant_id: str | None = None,
+) -> dict[str, Any]:
+    """Make an earlier version the content of a file again, as a new version."""
+    from iruka_vfs.file_history import file_versions
+    from iruka_vfs.service_ops.state import get_workspace_state_store
+
+    tenant_key = assert_workspace_tenant(workspace, tenant_id)
+    scope_key = workspace_scope_for_db(db)
+    try:
+        ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
+        assert_workspace_access_mode(
+            workspace,
+            tenant_key=tenant_key,
+            required_mode=VFS_ACCESS_MODE_HOST,
+            scope_key=scope_key,
+        )
+        set_active_workspace_tenant(tenant_key)
+        set_active_workspace_scope(scope_key)
+        normalized = normalize_workspace_path(path, require_file=True)
+
+        def apply_restore() -> dict[str, Any]:
+            mirror = get_workspace_state_store().get_workspace_mirror(
+                int(workspace.id), tenant_key=tenant_key, scope_key=scope_key
+            )
+            node_id = mirror.path_to_id.get(normalized) if mirror is not None else None
+            node = mirror.nodes.get(node_id) if node_id is not None else None
+            if node is None or node.node_type != "file":
+                raise FileNotFoundError(f"restore: workspace file not found: {normalized}")
+            versions = file_versions(mirror, node)
+            wanted = next((entry for entry in versions if entry["version"] == int(version)), None)
+            if wanted is None:
+                available = ", ".join(str(entry["version"]) for entry in versions)
+                raise LookupError(f"restore: {normalized} has no version {version}; available: {available}")
+            if wanted["current"]:
+                return {
+                    "operation": "restore",
+                    "path": normalized,
+                    "version": int(node.version_no or 1),
+                    "restored_from": int(version),
+                    "changed": False,
+                }
+            new_version = write_file(db, node, wanted["content"], op="restore")
+            return {
+                "operation": "restore",
+                "path": normalized,
+                "version": int(new_version),
+                "restored_from": int(version),
+                "changed": True,
+            }
+
+        return _run_locked(workspace, tenant_key, scope_key, apply_restore)
+    finally:
+        set_active_workspace_tenant(None)
+        set_active_workspace_scope(None)
+
+
 def _build_file_tree_from_mirror(mirror, node_id: int, current_path: str) -> dict[str, Any]:
     node = mirror.nodes[int(node_id)]
     payload: dict[str, Any] = {

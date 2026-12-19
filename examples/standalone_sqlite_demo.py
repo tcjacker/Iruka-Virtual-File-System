@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -172,7 +173,13 @@ def main() -> None:
 
     vfs_service._redis_client = InMemoryRedis()
 
-    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+    # A database file rather than ":memory:". An in-memory SQLite database exists per
+    # connection, and the background workers (checkpoints, command logs) use connections
+    # of their own, so they would each see an empty database.
+    database_dir = tempfile.TemporaryDirectory()
+    engine = create_engine(f"sqlite+pysqlite:///{database_dir.name}/demo.db", future=True)
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA journal_mode=WAL")  # readers do not block the writer
     Base.metadata.create_all(bind=engine)
     SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, class_=Session)
 
@@ -201,6 +208,10 @@ def main() -> None:
         )
 
         snapshot = workspace.ensure(db)
+        # Bootstrap wrote through this session. SQLite allows one writer per file, so end
+        # the transaction before the background workers need to write. (PostgreSQL does
+        # not need this, but a request-scoped session is committed at request end anyway.)
+        db.commit()
         print("tree:\n", snapshot.get("tree") or "")
 
         # Agent side: one agent turn, several shell-style commands.
@@ -230,6 +241,9 @@ def main() -> None:
         workspace.flush()
         print("final file after flush:\n", workspace.read_file(db, "/workspace/files/demo_file.md"))
         print("close:", workspace.close(db))
+
+    engine.dispose()
+    database_dir.cleanup()
 
 
 if __name__ == "__main__":

@@ -223,21 +223,41 @@ class RedisWorkspaceStateStore:
         return self._load_mirror_at(self._base_key(workspace_ref))
 
     def _load_mirror_at(self, base_key: str) -> WorkspaceMirror | None:
-        from iruka_vfs.mirror.keys import workspace_mirror_dirty_nodes_key, workspace_mirror_key, workspace_mirror_nodes_key
-
-        client = self._client()
-        raw_value = client.get(workspace_mirror_key(base_key))
-        if not raw_value:
-            return None
-        return deserialize_workspace_mirror(
-            raw_value,
-            raw_nodes_value=client.get(workspace_mirror_nodes_key(base_key)),
-            raw_dirty_nodes_value=client.get(workspace_mirror_dirty_nodes_key(base_key)),
+        from iruka_vfs.file_history import deserialize_file_history
+        from iruka_vfs.mirror.keys import (
+            workspace_mirror_dirty_nodes_key,
+            workspace_mirror_history_key,
+            workspace_mirror_key,
+            workspace_mirror_nodes_key,
         )
 
+        client = self._client()
+        keys = [
+            workspace_mirror_key(base_key),
+            workspace_mirror_nodes_key(base_key),
+            workspace_mirror_dirty_nodes_key(base_key),
+            workspace_mirror_history_key(base_key),
+        ]
+        # One round trip, and one consistent view of the keys a write replaces together.
+        values = client.mget(keys) if hasattr(client, "mget") else [client.get(key) for key in keys]
+        raw_value, raw_nodes_value, raw_dirty_nodes_value, raw_history_value = values
+        if not raw_value:
+            return None
+        mirror = deserialize_workspace_mirror(
+            raw_value,
+            raw_nodes_value=raw_nodes_value,
+            raw_dirty_nodes_value=raw_dirty_nodes_value,
+        )
+        mirror.file_history = deserialize_file_history(raw_history_value)
+        mirror.history_dirty = False
+        return mirror
+
     def set_workspace_mirror(self, mirror: WorkspaceMirror) -> WorkspaceStateRef:
+        from iruka_vfs import constants
+        from iruka_vfs.change_events import encode_pending_changes, workspace_changes_channel
+        from iruka_vfs.file_history import serialize_file_history
         from iruka_vfs.mirror.keys import workspace_mirror_dirty_nodes_key, workspace_mirror_key, workspace_mirror_nodes_key
-        from iruka_vfs.mirror.keys import workspace_latest_index_key
+        from iruka_vfs.mirror.keys import workspace_latest_index_key, workspace_mirror_history_key
 
         client = self._client()
         workspace_ref = self.workspace_ref(mirror=mirror)
@@ -263,6 +283,12 @@ class RedisWorkspaceStateStore:
                 workspace_mirror_dirty_nodes_key(base_key),
                 _serialize_nodes_payload(mirror, dirty_node_ids),
             )
+        if mirror.history_dirty:
+            raw_history = serialize_file_history(mirror)
+            if raw_history:
+                writer.set(workspace_mirror_history_key(base_key), raw_history)
+            else:
+                writer.delete(workspace_mirror_history_key(base_key))
         dirty = _mirror_has_dirty_state(mirror)
         self._apply_mirror_ttl(
             writer,
@@ -272,11 +298,17 @@ class RedisWorkspaceStateStore:
                 workspace_mirror_key(base_key),
                 workspace_mirror_nodes_key(base_key),
                 workspace_mirror_dirty_nodes_key(base_key),
+                workspace_mirror_history_key(base_key),
             ],
             dirty=dirty,
         )
+        if constants.VFS_REDIS_PUBLISH_CHANGES and mirror.pending_events and hasattr(client, "publish"):
+            channel = workspace_changes_channel()
+            for message in encode_pending_changes(mirror):
+                writer.publish(channel, message)
         if writer is not client:
             writer.execute()
+        mirror.history_dirty = False
         if dirty:
             self.mark_workspace_dirty(workspace_ref)
             self.enqueue_workspace_checkpoint(workspace_ref)
@@ -335,6 +367,7 @@ class RedisWorkspaceStateStore:
         writer.delete(workspace_mirror_key(base_key))
         writer.delete(workspace_mirror_nodes_key(base_key))
         writer.delete(workspace_mirror_dirty_nodes_key(base_key))
+        writer.delete(f"{base_key}:mirror-history")
         if writer is not client:
             writer.execute()
         self.clear_error_payload(workspace_ref)

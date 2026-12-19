@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import warnings
 
+from .change_events import add_change_listener, workspace_changes_channel
 from .dependencies import VFSDependencies, configure_vfs_dependencies
 from .profile_setup import build_profile_dependencies, build_profile_persistent_dependencies
 from .runtime_seed import WorkspaceSeed, RuntimeSeed, build_workspace_seed
@@ -12,6 +13,8 @@ __all__ = [
     "VFSDependencies",
     "VirtualWorkspace",
     "WorkspaceSeed",
+    "add_change_listener",
+    "workspace_changes_channel",
     "build_profile_dependencies",
     "build_profile_persistent_dependencies",
     "build_workspace_seed",

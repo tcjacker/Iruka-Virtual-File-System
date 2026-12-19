@@ -8,7 +8,6 @@ from collections import deque
 from types import SimpleNamespace
 from typing import Any
 
-import redis
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -40,7 +39,7 @@ _ephemeral_command_id = 1_000_000_000
 _ephemeral_patch_lock = threading.Lock()
 _ephemeral_patch_id = 2_000_000_000
 _redis_client_lock = threading.Lock()
-_redis_client: redis.Redis | None = None
+_redis_client: Any | None = None
 
 
 def get_cached_workspace_state(scope_key: str, workspace_id: int) -> dict[str, Any] | None:
@@ -147,7 +146,7 @@ def next_ephemeral_patch_id() -> int:
         return _ephemeral_patch_id
 
 
-def get_redis_client() -> redis.Redis:
+def get_redis_client():
     global _redis_client
     settings = get_vfs_dependencies().settings
     if _redis_client is not None:
@@ -166,6 +165,13 @@ def get_redis_client() -> redis.Redis:
         pass
     with _redis_client_lock:
         if _redis_client is None:
+            try:
+                import redis
+            except ImportError as exc:
+                raise RuntimeError(
+                    "the Redis workspace state store needs the 'redis' package: "
+                    'install it with pip install "iruka-vfs[redis]", or use runtime_profile="ephemeral-local"'
+                ) from exc
             _redis_client = redis.Redis.from_url(settings.redis_url, decode_responses=True)
             runtime_state.redis_client = _redis_client
         return _redis_client

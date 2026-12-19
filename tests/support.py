@@ -143,6 +143,13 @@ class InMemoryRedis:
     def llen(self, key: str) -> int:
         return len(self.queues.get(key, deque()))
 
+    def publish(self, channel: str, message: str) -> int:
+        self.__dict__.setdefault("published", []).append((channel, message))
+        return 0
+
+    def mget(self, keys: list[str]) -> list:
+        return [self.store.get(key) for key in keys]
+
     def smembers(self, key: str) -> set:
         return set(self.sets.get(key, set()))
 

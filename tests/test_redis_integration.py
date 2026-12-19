@@ -237,6 +237,45 @@ class RedisIntegrationTest(unittest.TestCase):
             self.assertEqual(iruka_vfs.list_dead_letter_workspaces(), [])
             workspace.close(db)
 
+    def test_history_and_published_changes(self) -> None:
+        import json
+
+        import iruka_vfs
+
+        workspace = self._workspace(9)
+        pubsub = self.client.pubsub(ignore_subscribe_messages=True)
+        pubsub.subscribe(iruka_vfs.workspace_changes_channel())
+        self.addCleanup(pubsub.close)
+        with self._without_background_checkpoints(), self.SessionLocal() as db:
+            workspace.ensure(db, include_tree=False)
+            pubsub.get_message(timeout=1.0)  # let the subscription settle
+            workspace.write(db, "/workspace/notes/new.md", "draft")
+            workspace.write(db, "/workspace/notes/new.md", "final")
+            self.assertTrue(workspace.flush())
+
+            received = []
+            while len(received) < 3:
+                message = pubsub.get_message(timeout=2.0)
+                if message is None:
+                    break
+                received.append(json.loads(message["data"]))
+            self.assertEqual(
+                [(event["kind"], event["path"]) for event in received],
+                [
+                    ("created", "/workspace/notes"),
+                    ("created", "/workspace/notes/new.md"),
+                    ("modified", "/workspace/notes/new.md"),
+                ],
+            )
+            self.assertEqual({event["workspace_id"] for event in received}, {9})
+
+            versions = workspace.history(db, "/workspace/notes/new.md", include_content=True)
+            self.assertEqual([entry["content"] for entry in versions], ["final", "draft"])
+            self.assertEqual(workspace.restore(db, "/workspace/notes/new.md", 1)["version"], 3)
+            self.assertEqual(workspace.read_file(db, "/workspace/notes/new.md"), "draft")
+            workspace.close(db)
+            self.assertEqual([key for key in self._workspace_keys(9) if not key.endswith(":lock")], [])
+
     def test_close_leaves_no_workspace_keys(self) -> None:
         workspace = self._workspace(3)
         with self.SessionLocal() as db:

@@ -5,7 +5,6 @@ import queue
 import threading
 from typing import Any
 
-import redis
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -36,7 +35,7 @@ workspace_checkpoint_session_maker: sessionmaker | None = None
 # One session maker per database scope, so a checkpoint writes to the database its workspace lives in.
 workspace_checkpoint_session_makers: dict[str, sessionmaker] = {}
 redis_client_lock = threading.Lock()
-redis_client: redis.Redis | None = None
+redis_client: Any | None = None
 workspace_state_store = None
 vfs_repositories = None
 active_workspace_context = threading.local()

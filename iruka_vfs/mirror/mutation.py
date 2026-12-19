@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from collections.abc import Callable
 from typing import TypeVar
 
+from iruka_vfs.change_events import dispatch_pending_changes
 from iruka_vfs.models import WorkspaceMirror
 from iruka_vfs.service_ops.state import get_workspace_state_store
 
@@ -36,7 +37,10 @@ def renew_workspace_lock(lock) -> bool:
     reacquire = getattr(lock, "reacquire", None)
     if lock is None or reacquire is None:
         return True
-    from redis.exceptions import LockError
+    try:
+        from redis.exceptions import LockError
+    except ImportError:  # no redis package, so this is not a Redis lock
+        return True
 
     try:
         reacquire()
@@ -108,12 +112,19 @@ def mutate_workspace_mirror(
         if current is None:
             return None
         with current.lock:
-            result, changed = mutate(current)
+            try:
+                result, changed = mutate(current)
+            except BaseException:
+                current.pending_events.clear()
+                raise
             if changed:
                 # Renewing also proves the lock is still ours. Without it, a write made
                 # after the lock expired could overwrite another caller's change.
                 _renew_before_write(lock if lock is not None else _HELD_WORKSPACE_LOCKS.get().get(ref_key), workspace_id)
                 store.set_workspace_mirror(current)
+                dispatch_pending_changes(current)
+            else:
+                current.pending_events.clear()
             return result
     finally:
         if lock is not None:

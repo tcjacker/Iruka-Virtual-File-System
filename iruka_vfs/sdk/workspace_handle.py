@@ -264,6 +264,51 @@ class VirtualWorkspace:
             ),
         )
 
+    def history(self, db: Session, path: str, *, include_content: bool = False) -> list[dict[str, Any]]:
+        """Versions of a file, newest first: ``{version, current, chars, replaced_at}``.
+
+        The first entry is the current content; the rest are what the last few writes
+        replaced. History lives with the live workspace only, see ``VFS_FILE_HISTORY_*``.
+        """
+        from iruka_vfs.service_ops.file_api import get_workspace_file_history
+
+        self._assert_bound_db(db)
+        return get_workspace_file_history(
+            db,
+            self.workspace,
+            path,
+            include_content=include_content,
+            workspace_seed=self.workspace_seed,
+            tenant_id=self.tenant_id,
+        )
+
+    def restore(self, db: Session, path: str, version: int) -> dict[str, Any]:
+        """Write an earlier version back as the newest one. The restore can itself be undone."""
+        from iruka_vfs.service_ops.file_api import restore_workspace_file
+
+        return self._run_with_mode(
+            db,
+            action_name="restore",
+            target_mode=VFS_ACCESS_MODE_HOST,
+            action=lambda: restore_workspace_file(
+                db,
+                self.workspace,
+                path,
+                version,
+                workspace_seed=self.workspace_seed,
+                tenant_id=self.tenant_id,
+            ),
+        )
+
+    def on_change(self, callback) -> Any:
+        """Call ``callback(event)`` for each change to this workspace made in this process.
+
+        Returns a function that stops the notifications. See ``iruka_vfs.add_change_listener``.
+        """
+        from iruka_vfs.change_events import add_change_listener
+
+        return add_change_listener(callback, workspace_id=self.workspace_id, tenant_id=self.tenant_id)
+
     def file_tree(self, db: Session, path: str = VFS_ROOT) -> dict[str, Any]:
         """Return the nested ``{path, name, type, children}`` tree under ``path``."""
         from iruka_vfs.service_ops.file_api import get_workspace_file_tree

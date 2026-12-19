@@ -29,6 +29,11 @@ VFS_SEARCH_TIME_BUDGET_SECONDS = float(os.getenv("VFS_SEARCH_TIME_BUDGET_SECONDS
 # Redis workspace lock: how long it is held without being renewed, and how long a caller waits for it.
 VFS_REDIS_LOCK_TIMEOUT_SECONDS = float(os.getenv("VFS_REDIS_LOCK_TIMEOUT_SECONDS", "30"))
 VFS_REDIS_LOCK_WAIT_SECONDS = float(os.getenv("VFS_REDIS_LOCK_WAIT_SECONDS", "5"))
+# File history kept in the live mirror: versions per file, and characters per workspace. 0 = off / no cap.
+VFS_FILE_HISTORY_MAX_VERSIONS = int(os.getenv("VFS_FILE_HISTORY_MAX_VERSIONS", "5"))
+VFS_FILE_HISTORY_MAX_CHARS = int(os.getenv("VFS_FILE_HISTORY_MAX_CHARS", str(2 * 1024 * 1024)))
+# Publish each change on a Redis pub/sub channel (Redis state store only).
+VFS_REDIS_PUBLISH_CHANGES = os.getenv("VFS_REDIS_PUBLISH_CHANGES", "1") != "0"
 # Whole-workspace limits. 0 switches a limit off.
 VFS_MAX_WORKSPACE_NODES = int(os.getenv("VFS_MAX_WORKSPACE_NODES", "10000"))
 VFS_MAX_WORKSPACE_BYTES = int(os.getenv("VFS_MAX_WORKSPACE_BYTES", str(64 * 1024 * 1024)))
