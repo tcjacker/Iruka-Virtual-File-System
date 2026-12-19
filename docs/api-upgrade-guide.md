@@ -152,6 +152,12 @@ With a Redis state store, a workspace's mirror keys expire after `VFS_REDIS_MIRR
 
 `workspace.close(db)` is still the right way to end a workspace. Expiry is the safety net for the ones that were abandoned.
 
+### Request transactions and checkpoints (0.2)
+
+- Commit the request session after `ensure()` / `bootstrap_snapshot()`. This was always needed for background checkpoints to see the workspace's rows; it is now documented, and on PostgreSQL an uncommitted bootstrap delays the checkpoint (`checkpoint postponed` in the log) instead of blocking the workspace for ever.
+- Switching the access mode no longer writes the workspace row through the request session. With a default `sessionmaker` (`autoflush=True`) that write became a row lock in the open request transaction, and the next checkpoint and the request then waited on each other. The mode is now persisted by the checkpoint like every other change. If you read `metadata_json["virtual_access_mode"]` straight from the database, it is current after `flush()`.
+- A write schedules its checkpoint 0.2 s ahead (`VFS_CHECKPOINT_DEBOUNCE_SECONDS`) instead of at once. Code that relied on a background save within milliseconds should call `flush()`.
+
 ### Installing
 
 `redis` is no longer installed with the package. An environment that uses the `persistent` or `ephemeral-redis` profile must now ask for it: `pip install "iruka-vfs[redis]"`. Without it those profiles raise a `RuntimeError` naming the extra; `ephemeral-local` needs nothing more. The `postgres` extra installs psycopg 3.

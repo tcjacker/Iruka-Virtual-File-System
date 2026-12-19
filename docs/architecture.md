@@ -1,6 +1,7 @@
 ## `iruka_vfs` Architecture
 
-This document describes the current module layout after the package refactor.
+This document describes the current module layout. For behaviour (limits, history, notifications,
+checkpoints, request transactions) see the README; this file is about where things live.
 
 ## Repository Tree
 
@@ -11,12 +12,18 @@ iruka_vfs/
   service.py
   sdk/
     workspace_factory.py
-    workspace_handle.py
+    workspace_handle.py      # VirtualWorkspace: converged API, explicit tier, deprecated aliases
+  integrations/agent/
+    shell.py                 # run_virtual_bash
+    access_mode.py           # host / agent mode
+    guidance.py              # outline and next-step fields attached to results
   service_ops/
     access_mode.py
     bootstrap.py
-    file_api.py
-    state.py
+    file_api.py              # host read / write / edit / append / history / restore / flush
+    lifecycle.py             # close
+    dead_letters.py
+    state.py                 # store, command-log worker, per-process state
   runtime/
     executor.py
     fs_commands.py
@@ -29,7 +36,8 @@ iruka_vfs/
     keys.py
     indexing.py
     serialization.py
-    checkpoint.py
+    mutation.py              # workspace lock, mirror transactions, lock renewal
+    checkpoint.py            # background worker, flush, retries, dead letters
   pathing/
     resolution.py
     utils.py
@@ -42,6 +50,14 @@ iruka_vfs/
     workspace.py
     node.py
     command_log.py
+  command_parser.py
+  parse_errors.py
+  limits.py                  # size, count, output and search limits
+  file_history.py            # previous versions kept in the mirror
+  change_events.py           # listeners and Redis pub/sub channel
+  constants.py               # VFS_* environment tunables
+  runtime_state.py
+  timeutil.py
   models.py
   repositories.py
   dependencies.py
@@ -144,13 +160,17 @@ Stable host-facing entry points are:
 
 - `iruka_vfs.configure_vfs_dependencies(...)`
 - `iruka_vfs.create_workspace(...)`
-- `workspace.ensure(db)`
-- `workspace.enter_agent_mode(db)` / `workspace.enter_host_mode(db)`
-- `workspace.bash(db, "...")`
-- `workspace.write_file(db, path, content)`
-- `workspace.read_file(db, path)`
-- `workspace.read_directory(db, path, recursive=True)`
-- `workspace.flush()`
+- `workspace.ensure(db)` / `workspace.bootstrap_snapshot(db)`
+- `workspace.run(db, "...")` / `workspace.agent_session(db)`
+- `workspace.write(db, path, content)` / `workspace.edit(...)` / `workspace.append(...)`
+- `workspace.read_file(db, path)` / `workspace.read_directory(db, path, recursive=True)` / `workspace.file_tree(db)`
+- `workspace.history(db, path)` / `workspace.restore(db, path, version)` / `workspace.on_change(callback)`
+- `workspace.refresh(db)` / `workspace.flush()` / `workspace.close(db)`
+- `iruka_vfs.add_change_listener(...)`, `iruka_vfs.list_dead_letter_workspaces()`, `iruka_vfs.retry_dead_letter_workspace(...)`
+- explicit tier, for an agent turn that spans requests: `workspace.enter_agent_mode(db)`, `workspace.bash(db, "...")`, `workspace.enter_host_mode(db)`
+
+`workspace.write_file`, `workspace.tree`, `workspace.access_mode`, `create_workspace_handle` and
+`VirtualWorkspaceHandle` are deprecated and will be removed in 0.3.
 
 ## Call Flow
 
@@ -165,6 +185,16 @@ iruka_vfs.create_workspace(...)
   -> iruka_vfs.sdk.workspace_factory.create_workspace_handle(...)
   -> returns iruka_vfs.sdk.workspace_handle.VirtualWorkspace
 ```
+
+### `workspace.run(db, "...")`
+
+```text
+VirtualWorkspace.run(...)
+  -> VirtualWorkspace._mode_scope: switch to agent mode (flush), run the body, switch back to host (flush)
+  -> VirtualWorkspace.bash(...)                                     # see below
+```
+
+`agent_session` is the same scope held open for several commands.
 
 ### `workspace.bash(db, "...")`
 

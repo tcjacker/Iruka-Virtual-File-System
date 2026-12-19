@@ -355,6 +355,33 @@ stop()
 - 监听函数在做出变更的线程里执行，此时 workspace 仍然持锁。请保持简短，把工作交给队列，不要在里面回调同一个 workspace。监听函数抛出的异常会记录到 `iruka_vfs.change_events`，不影响写入。
 - 监听函数只能看到本进程内的变更。使用 Redis 存储时，每次变更还会以 JSON 发布到 pub/sub 频道 `iruka_vfs.workspace_changes_channel()`（`{namespace}:vfs:changes`），其他进程可以用自己的 Redis 客户端订阅。pub/sub 不保证送达：订阅方没连上时会错过事件。设 `VFS_REDIS_PUBLISH_CHANGES=0` 可关闭发布。
 
+### 请求事务与落盘
+
+落盘（checkpoint）用自己的数据库连接写库，后台线程和 `flush()` 都是如此。所以请求会话和落盘不能同时占着同一批行。
+
+- **`ensure()` / `bootstrap_snapshot()` 之后、执行第一条命令之前，请提交请求会话**。初始化是通过你的会话插入 workspace 的行的；在你提交之前，落盘看不到这些行（它会记录 `checkpoint postponed` 并重试，连续失败 `VFS_CHECKPOINT_MAX_FAILURES` 次后进入死信），引用 shell 会话的命令日志也会被丢弃。
+- 在那之后，库不再通过你的会话写任何东西：文件变更、当前目录、访问模式都由落盘负责持久化。一个执行很多条命令的长请求不需要中途提交。
+- 在 PostgreSQL 上，落盘等待其他事务持有的行锁最多 `VFS_CHECKPOINT_DB_LOCK_TIMEOUT_MS`（默认 3000，`0` 表示不限）。超时后它会在 `iruka_vfs.mirror.checkpoint` 记录一条 `checkpoint postponed` 并稍后重试，而不是卡住整个 workspace。看到这条日志，说明有请求占着这个 workspace 的行还没提交。
+- 一次写入会把落盘排在 `VFS_CHECKPOINT_DEBOUNCE_SECONDS`（默认 0.2）之后，这个窗口内的后续写入并入同一次落盘。一阵连续写入只落盘一次，持续不断的写入也仍然每 0.2 秒落盘一次。`flush()` 立即落盘。
+
+### 每次操作的开销
+
+在一台机器上、201 个文件共 500 KB 的 workspace 上测得（中位数，毫秒）。只用来看比例，不是承诺。
+
+| 操作 | 本地内存 | Redis（同机） |
+|---|---|---|
+| `agent_session` 内 `cat` 一个小文件 | 0.09 | 9 |
+| `echo … >>` 一个小文件 | 0.16 | 14 |
+| 在 100 KB 文件里 `edit` | 0.15 | 17 |
+| 对 200 个文件 `grep -l` | 2.4 | 15 |
+| `workspace.append`（宿主） | 0.06 | 16 |
+| `workspace.write` 一个新文件 | 0.12 | 45 |
+| `workspace.run`（一条命令，两次模式切换） | 0.43 | 94 |
+
+- 使用 Redis 时整个镜像存成一份文档，所以每条命令大约读取并解码整个 workspace 两次，有变更时再写回一次。开销随 workspace 的总大小增长，而不是随被改动文件的大小增长。持有 workspace 锁期间会复用已经加载的那一份。
+- `workspace.run` 在两次模式切换时都会落盘。要执行多条命令时，`agent_session` 只付一次这个开销。
+- `VFS_REDIS_LOCK_RETRY_SECONDS`（默认 0.01）是锁被别的调用方（通常是落盘）占着时，两次尝试之间的等待时间。
+
 ### 死信的落盘
 
 后台落盘连续失败 `VFS_CHECKPOINT_MAX_FAILURES` 次（默认 5）的 workspace 会进入死信：后台线程不再重试，它的修改留在运行时镜像里，没有写进仓储。在这期间它的 Redis 键不会过期。
@@ -424,6 +451,8 @@ for entry in iruka_vfs.list_dead_letter_workspaces():
 - workspace 生命周期结束时调用 `workspace.close(db)`，释放它占用的运行时状态
 
 实践上，最安全的方式是让 workspace 对象只保存标识信息和 seed 配置，而每次命令执行都使用当前请求的 DB session。
+
+各版本的变化以及升级时需要检查的事项见 [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)。
 
 ## 本地安装
 

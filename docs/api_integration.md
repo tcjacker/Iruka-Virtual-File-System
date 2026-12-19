@@ -1,5 +1,7 @@
 # Iruka VFS API 接入文档
 
+> **本文档覆盖范围**：这里讲的是显式模式切换这一层（`enter_agent_mode` / `bash` / `enter_host_mode`）和三种运行模式的配置，这些仍然受支持。0.2 推荐的收敛接口（`run`、`agent_session`、`write`、`edit`、`append`、`close`、`history`、`restore`、`on_change`）、各项限制、死信处理和安装方式见 [README](../README.zh-CN.md) 与 [升级指南](api-upgrade-guide.zh-CN.md)。文中的 `write_file` 已弃用，将在 0.3 移除：请改用 `workspace.write(db, path, content, overwrite=False)`，注意 `write` 的 `overwrite` 默认是 `True`。使用数据库后端时，`ensure()` 之后请先提交请求会话再执行命令。
+
 本文档说明如何在业务系统里接入 `iruka_vfs`，并覆盖三种运行模式：
 
 - `persistent`

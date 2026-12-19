@@ -1,5 +1,7 @@
 ## Iruka VFS API Integration
 
+> **Scope of this document**: it covers the explicit mode tier (`enter_agent_mode` / `bash` / `enter_host_mode`) and the configuration of the three runtime profiles, all still supported. The converged API recommended since 0.2 (`run`, `agent_session`, `write`, `edit`, `append`, `close`, `history`, `restore`, `on_change`), the limits, dead letters and installation are described in the [README](../README.md) and the [upgrade guide](api-upgrade-guide.md). `write_file`, used below, is deprecated and will be removed in 0.3: use `workspace.write(db, path, content, overwrite=False)`, and note that `overwrite` defaults to `True` for `write`. With a database backend, commit the request session after `ensure()` before running commands.
+
 This document describes how to integrate `iruka_vfs` into a host system and how to choose between the three runtime profiles:
 
 - `persistent`

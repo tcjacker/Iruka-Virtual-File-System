@@ -152,6 +152,12 @@ with workspace.agent_session(db) as shell:
 
 结束一个 workspace 仍然应该调用 `workspace.close(db)`。过期只是给被遗弃的 workspace 兜底。
 
+### 请求事务与落盘（0.2）
+
+- `ensure()` / `bootstrap_snapshot()` 之后请提交请求会话。后台落盘要看到 workspace 的行，一直都需要这一步；现在写进了文档，而且在 PostgreSQL 上，未提交的初始化只会让落盘延后（日志里有 `checkpoint postponed`），不再永久卡住 workspace。
+- 切换访问模式不再通过请求会话写 workspace 行。在默认的 `sessionmaker`（`autoflush=True`）下，那次写入会变成请求事务里的一个行锁，随后落盘和请求互相等待。现在访问模式和其他变更一样由落盘持久化。如果你直接从数据库读 `metadata_json["virtual_access_mode"]`，它在 `flush()` 之后才是最新的。
+- 写入后的落盘排在 0.2 秒之后（`VFS_CHECKPOINT_DEBOUNCE_SECONDS`），不再立即执行。依赖"几毫秒内后台就存好"的代码应调用 `flush()`。
+
 ### 安装
 
 `redis` 不再随包一起安装。使用 `persistent` 或 `ephemeral-redis` 模式的环境现在需要显式安装：`pip install "iruka-vfs[redis]"`。没装时这两种模式会抛出指明该安装项的 `RuntimeError`；`ephemeral-local` 不需要额外安装。`postgres` 安装项会装上 psycopg 3。

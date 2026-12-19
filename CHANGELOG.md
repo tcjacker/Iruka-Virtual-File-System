@@ -1,0 +1,44 @@
+# Changelog
+
+## 0.2.0
+
+### Upgrading from 0.1.0
+
+- **Install the Redis client explicitly.** `redis` is now an optional dependency. Environments that use the `persistent` or `ephemeral-redis` profile need `pip install "iruka-vfs[redis]"`; without it those profiles raise a `RuntimeError` that names the extra. The `postgres` extra installs psycopg 3.
+- **Commit the request session after `ensure()` / `bootstrap_snapshot()`**, before the first command. See "Request transactions and checkpoints" in the README.
+- **Limits are on by default**: 8 MiB per file, 10,000 nodes and 64 MiB per workspace, capped command output and outline. A write over a limit raises `WorkspaceLimitError` from the host API and exits 1 from a shell command. All are `VFS_*` environment variables.
+- **Access mode is persisted by the checkpoint**, not through the request session. Read straight from the database, `metadata_json["virtual_access_mode"]` is current after `flush()`.
+- **A write is checkpointed 0.2 s later**, not at once (`VFS_CHECKPOINT_DEBOUNCE_SECONDS`). Call `flush()` where you need it saved now.
+- **Idle Redis mirrors expire** after 7 days when they have no unsaved changes (`VFS_REDIS_MIRROR_TTL_SECONDS`, `0` = never); they are rebuilt from the repository on next use.
+- `access_mode`, `write_file`, `tree`, `create_workspace_handle` and `VirtualWorkspaceHandle` are deprecated and will be removed in 0.3.
+
+### Added
+
+- Converged workspace API: `run`, `agent_session`, `write`, `edit`, `append`, `read_file`, `read_directory`, `file_tree`, `bootstrap_snapshot`, `refresh`, `flush`, `close`.
+- `workspace.append` for live feeds alongside a running agent, `workspace.close` for teardown, and the `tail` command.
+- File history and restore: `workspace.history`, `workspace.restore`.
+- Change notifications: `workspace.on_change`, `iruka_vfs.add_change_listener`, and a Redis pub/sub channel (`iruka_vfs.workspace_changes_channel()`).
+- Dead-letter API: `iruka_vfs.list_dead_letter_workspaces`, `iruka_vfs.retry_dead_letter_workspace`.
+- `guidance="compact"` for smaller command results; failed commands are logged at ERROR.
+- Several databases in one process: checkpoints and command logs go to the database each workspace belongs to.
+- CI on Python 3.11 to 3.13, with PostgreSQL and Redis integration jobs.
+
+### Fixed
+
+- On PostgreSQL, a request and a checkpoint could wait on each other for ever: the request held a row lock on the workspace row (written on every mode switch, flushed by `autoflush`) and waited for the workspace lock, while the checkpoint held that lock and waited for the row. Mode switches no longer write through the request session, and a checkpoint gives up a row-lock wait after `VFS_CHECKPOINT_DB_LOCK_TIMEOUT_MS` and is retried.
+- With a Redis store, `flush()` could return `True` without saving anything.
+- A mirror is written to Redis atomically, and the workspace lock is renewed before each write; a write after the lock expired is refused (`WorkspaceLockLostError`) instead of overwriting another caller.
+- Nodes created and then checkpointed kept their temporary ids in the dirty sets.
+- A checkpoint between the steps of a host write could fail with `invalid virtual parent`.
+- After `configure_vfs_dependencies` was called again, the previous background workers kept running, and the command-log worker kept writing through the previous repositories.
+- A node that is its own ancestor made path lookups spin for ever while holding the workspace lock; it now raises `WorkspaceTreeCorruptError`.
+- Command logs that could not be written were dropped silently; they are now reported at WARNING.
+
+### Performance
+
+- With a Redis store, reads made while the workspace lock is held reuse the mirror already loaded. On a 201-file, 500 KB workspace: `grep -l` over 200 files 785 ms to 15 ms, `cat` 24 ms to 9 ms, `workspace.append` 162 ms to 16 ms, `workspace.run` 385 ms to 94 ms.
+- A burst of writes is checkpointed once instead of once per write, and a caller waiting for the Redis lock retries every 10 ms instead of every 100 ms.
+
+### Housekeeping
+
+- `datetime.utcnow()` is no longer used (about 1,900 deprecation warnings per test run).

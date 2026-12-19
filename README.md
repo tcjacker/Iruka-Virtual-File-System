@@ -354,6 +354,33 @@ stop()
 - A listener runs in the thread that made the change, while the workspace is still locked. Keep it short, hand the work to a queue, and do not call back into the same workspace from it. An exception in a listener is logged on `iruka_vfs.change_events` and does not affect the write.
 - Listeners see changes made in their own process. With a Redis store every change is also published as JSON on the pub/sub channel `iruka_vfs.workspace_changes_channel()` (`{namespace}:vfs:changes`), so another process can subscribe with its own Redis client. Pub/sub is fire-and-forget: a subscriber that is not connected misses the event. Set `VFS_REDIS_PUBLISH_CHANGES=0` to switch publishing off.
 
+### Request transactions and checkpoints
+
+Checkpoints write to the database on a connection of their own, in the background and inside `flush()`. The request's session and the checkpoint therefore must not hold the same rows.
+
+- **Commit the request session after `ensure()` / `bootstrap_snapshot()`** and before the first command. Bootstrap inserts the workspace's rows through your session; until you commit, a checkpoint cannot see them (it logs `checkpoint postponed` and is retried, and is dead-lettered after `VFS_CHECKPOINT_MAX_FAILURES` attempts) and command logs that reference the shell session are dropped.
+- After that the library writes nothing through your session: file changes, the working directory and the access mode are all persisted by the checkpoint. A long request with many commands does not have to commit in between.
+- On PostgreSQL a checkpoint waits at most `VFS_CHECKPOINT_DB_LOCK_TIMEOUT_MS` (default 3000, `0` = no limit) for a row another transaction holds. It then logs `checkpoint postponed` on `iruka_vfs.mirror.checkpoint` and is retried, instead of blocking the workspace. If you see that message, a request is holding rows of the workspace it has not committed.
+- A write schedules its checkpoint `VFS_CHECKPOINT_DEBOUNCE_SECONDS` (default 0.2) ahead, and further writes in that window join it. A burst is saved once, and a steady stream is still saved every 0.2 s. `flush()` saves immediately.
+
+### Cost per operation
+
+Measured on one machine with a 201-file, 500 KB workspace (median, milliseconds); use it for proportions, not as a promise.
+
+| operation | local memory | Redis (same host) |
+|---|---|---|
+| `cat` of a small file, inside `agent_session` | 0.09 | 9 |
+| `echo … >>` a small file | 0.16 | 14 |
+| `edit` in a 100 KB file | 0.15 | 17 |
+| `grep -l` over 200 files | 2.4 | 15 |
+| `workspace.append` (host) | 0.06 | 16 |
+| `workspace.write` of a new file | 0.12 | 45 |
+| `workspace.run` (one command, two mode switches) | 0.43 | 94 |
+
+- With Redis the whole mirror is stored as one document, so each command reads and decodes the workspace about twice and writes it back once if it changed. The cost grows with the size of the workspace, not of the file touched. While the workspace lock is held the copy already loaded is reused.
+- `workspace.run` flushes on both mode switches. For more than one command, `agent_session` pays that once.
+- `VFS_REDIS_LOCK_RETRY_SECONDS` (default 0.01) is how long a caller sleeps between attempts while another caller, usually a checkpoint, holds the lock.
+
 ### Dead-lettered checkpoints
 
 A workspace whose background checkpoint fails `VFS_CHECKPOINT_MAX_FAILURES` times (default 5) is dead-lettered: the worker stops retrying, and its changes stay in the live mirror without reaching the repository. Its Redis keys do not expire while that is so.
@@ -423,6 +450,8 @@ Recommended rules:
 - call `workspace.close(db)` when the workspace's life ends, so its live state is released
 
 In practice, the safest facade is a lightweight workspace object that stores identifiers and seed config, while each command call receives the current request's DB session.
+
+What changed between versions, and what to check when upgrading, is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Local Install
 
