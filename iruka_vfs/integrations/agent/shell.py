@@ -93,8 +93,8 @@ def run_virtual_bash(
         set_active_workspace_scope(scope_key)
         bind = db.get_bind()
         repositories = _repositories()
-        ensure_async_log_worker(bind, repositories)
-        ensure_workspace_checkpoint_worker(bind)
+        ensure_async_log_worker(bind, repositories, scope_key)
+        ensure_workspace_checkpoint_worker(bind, scope_key)
         ensure_mem_cache_worker(bind)
         ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
         assert_workspace_access_mode(
@@ -176,7 +176,7 @@ def run_virtual_bash(
             "ended_at": ended_at,
         }
         if ASYNC_COMMAND_LOGGING:
-            enqueue_virtual_command_log(log_payload)
+            enqueue_virtual_command_log(log_payload, scope_key)
             command_id = next_ephemeral_command_id()
         else:
             command_id = repositories.command_log.create_command_log(db, log_payload)

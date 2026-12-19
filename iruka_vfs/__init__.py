@@ -5,6 +5,7 @@ import warnings
 from .dependencies import VFSDependencies, configure_vfs_dependencies
 from .profile_setup import build_profile_dependencies, build_profile_persistent_dependencies
 from .runtime_seed import WorkspaceSeed, RuntimeSeed, build_workspace_seed
+from .service_ops.dead_letters import list_dead_letter_workspaces, retry_dead_letter_workspace
 from .workspace import VirtualWorkspace, create_workspace, create_workspace_handle
 
 __all__ = [
@@ -16,6 +17,8 @@ __all__ = [
     "build_workspace_seed",
     "configure_vfs_dependencies",
     "create_workspace",
+    "list_dead_letter_workspaces",
+    "retry_dead_letter_workspace",
     "RuntimeSeed",
 ]
 

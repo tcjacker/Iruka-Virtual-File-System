@@ -85,6 +85,7 @@ def configure_vfs_dependencies(dependencies: VFSDependencies) -> None:
         runtime_state.worker_generation += 1
         runtime_state.workspace_checkpoint_worker_started = False
         runtime_state.workspace_checkpoint_session_maker = None
+        runtime_state.workspace_checkpoint_session_makers = {}
 
         runtime_state.log_queue = queue.Queue(maxsize=5000)
         runtime_state.log_worker_started = False

@@ -110,6 +110,8 @@ class WorkspaceStateStore(Protocol):
 
     def get_dead_letter_count(self) -> int: ...
 
+    def list_dead_letter_refs(self) -> list[WorkspaceStateRef]: ...
+
     def increment_retry_count(self, workspace_ref: WorkspaceStateRef) -> int: ...
 
     def clear_retry_count(self, workspace_ref: WorkspaceStateRef) -> None: ...
@@ -240,8 +242,6 @@ class RedisWorkspaceStateStore:
         client = self._client()
         workspace_ref = self.workspace_ref(mirror=mirror)
         base_key = self._base_key(workspace_ref)
-        client.set(_workspace_index_key(workspace_ref.tenant_key, workspace_ref.workspace_id, workspace_ref.scope_key), base_key)
-        client.set(workspace_latest_index_key(workspace_ref.tenant_key, workspace_ref.workspace_id), base_key)
         dirty_node_ids = mirror.dirty_content_node_ids | mirror.dirty_structure_node_ids
         use_full_snapshot = (
             not dirty_node_ids
@@ -249,18 +249,23 @@ class RedisWorkspaceStateStore:
             or any(int(node_id) <= 0 for node_id in dirty_node_ids)
             or not client.get(workspace_mirror_nodes_key(base_key))
         )
-        client.set(workspace_mirror_key(base_key), serialize_workspace_mirror_meta(mirror))
+        # Everything below goes to Redis as one MULTI/EXEC, so a crash or a dropped
+        # connection cannot leave the meta key and the node keys describing different states.
+        writer = client.pipeline(transaction=True) if hasattr(client, "pipeline") else client
+        writer.set(_workspace_index_key(workspace_ref.tenant_key, workspace_ref.workspace_id, workspace_ref.scope_key), base_key)
+        writer.set(workspace_latest_index_key(workspace_ref.tenant_key, workspace_ref.workspace_id), base_key)
+        writer.set(workspace_mirror_key(base_key), serialize_workspace_mirror_meta(mirror))
         if use_full_snapshot:
-            client.set(workspace_mirror_nodes_key(base_key), serialize_workspace_nodes(mirror.nodes))
-            client.delete(workspace_mirror_dirty_nodes_key(base_key))
+            writer.set(workspace_mirror_nodes_key(base_key), serialize_workspace_nodes(mirror.nodes))
+            writer.delete(workspace_mirror_dirty_nodes_key(base_key))
         elif dirty_node_ids:
-            client.set(
+            writer.set(
                 workspace_mirror_dirty_nodes_key(base_key),
                 _serialize_nodes_payload(mirror, dirty_node_ids),
             )
         dirty = _mirror_has_dirty_state(mirror)
         self._apply_mirror_ttl(
-            client,
+            writer,
             [
                 _workspace_index_key(workspace_ref.tenant_key, workspace_ref.workspace_id, workspace_ref.scope_key),
                 workspace_latest_index_key(workspace_ref.tenant_key, workspace_ref.workspace_id),
@@ -270,6 +275,8 @@ class RedisWorkspaceStateStore:
             ],
             dirty=dirty,
         )
+        if writer is not client:
+            writer.execute()
         if dirty:
             self.mark_workspace_dirty(workspace_ref)
             self.enqueue_workspace_checkpoint(workspace_ref)
@@ -324,9 +331,12 @@ class RedisWorkspaceStateStore:
         if not base_key:
             return
         base_key = str(base_key)
-        client.delete(workspace_mirror_key(base_key))
-        client.delete(workspace_mirror_nodes_key(base_key))
-        client.delete(workspace_mirror_dirty_nodes_key(base_key))
+        writer = client.pipeline(transaction=True) if hasattr(client, "pipeline") else client
+        writer.delete(workspace_mirror_key(base_key))
+        writer.delete(workspace_mirror_nodes_key(base_key))
+        writer.delete(workspace_mirror_dirty_nodes_key(base_key))
+        if writer is not client:
+            writer.execute()
         self.clear_error_payload(workspace_ref)
         self.clear_dead_letter_payload(workspace_ref)
         self.remove_dead_letter(workspace_ref)
@@ -360,7 +370,13 @@ class RedisWorkspaceStateStore:
         base_key = str(client.get(_workspace_index_key(resolved_ref.tenant_key, resolved_ref.workspace_id, resolved_ref.scope_key)) or "")
         if not base_key:
             base_key = self._base_key(resolved_ref)
-        return client.lock(workspace_lock_key(base_key), timeout=30, blocking_timeout=5)
+        from iruka_vfs import constants
+
+        return client.lock(
+            workspace_lock_key(base_key),
+            timeout=max(float(constants.VFS_REDIS_LOCK_TIMEOUT_SECONDS), 1.0),
+            blocking_timeout=max(float(constants.VFS_REDIS_LOCK_WAIT_SECONDS), 0.1),
+        )
 
     def enqueue_workspace_checkpoint(
         self,
@@ -530,6 +546,33 @@ class RedisWorkspaceStateStore:
             return int(self._client().scard(workspace_dead_letter_set_key()) or 0)
         except Exception:
             return 0
+
+    def list_dead_letter_refs(self) -> list[WorkspaceStateRef]:
+        from iruka_vfs.mirror.keys import workspace_dead_letter_payload_key, workspace_dead_letter_set_key
+
+        client = self._client()
+        set_key = workspace_dead_letter_set_key()
+        if hasattr(client, "smembers"):
+            base_keys = client.smembers(set_key)
+        else:
+            base_keys = getattr(client, "sets", {}).get(set_key, set())
+        refs: list[WorkspaceStateRef] = []
+        for base_key in sorted(str(item) for item in base_keys):
+            raw_value = client.get(workspace_dead_letter_payload_key(base_key))
+            if not raw_value:
+                continue
+            try:
+                payload = dict(json.loads(raw_value))
+                refs.append(
+                    WorkspaceStateRef(
+                        tenant_key=str(payload["tenant_key"]),
+                        workspace_id=int(payload["workspace_id"]),
+                        scope_key=str(payload["scope_key"]),
+                    )
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+        return refs
 
     def increment_retry_count(self, workspace_ref: WorkspaceStateRef) -> int:
         from iruka_vfs.mirror.keys import workspace_retry_count_key
@@ -775,6 +818,10 @@ class LocalMemoryStateStore:
 
     def get_dead_letter_count(self) -> int:
         return len(self._state.local_checkpoint_state.dead_letters)
+
+    def list_dead_letter_refs(self) -> list[WorkspaceStateRef]:
+        tokens = sorted(self._state.local_checkpoint_state.dead_letters)
+        return [ref for ref in (_workspace_ref_from_token(token) for token in tokens) if ref is not None]
 
     def increment_retry_count(self, workspace_ref: WorkspaceStateRef) -> int:
         checkpoint = self._state.local_checkpoint_state

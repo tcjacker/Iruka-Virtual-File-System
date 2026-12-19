@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from iruka_vfs.memory_cache import cache_metric_inc as _cache_metric_inc
 from iruka_vfs.memory_cache import update_cache_after_write as _update_cache_after_write
-from iruka_vfs.limits import check_file_size
+from iruka_vfs.limits import check_file_size, check_workspace_totals
 
 
 def get_or_create_session(db: Session, workspace_id: int):
@@ -101,6 +101,7 @@ def _mutate_get_or_create_child_dir(service, mirror, tenant_key: str, workspace_
     existing_id = mirror.path_to_id.get(target_path)
     if existing_id is not None:
         return mirror.nodes[existing_id], False
+    check_workspace_totals(mirror, added_nodes=1)
     node = service.VirtualFileNode(
         id=mirror.next_temp_id,
         tenant_id=tenant_key,
@@ -211,6 +212,7 @@ def _mutate_get_or_create_child_file(
     existing_id = mirror.path_to_id.get(target_path)
     if existing_id is not None:
         return mirror.nodes[existing_id], False
+    check_workspace_totals(mirror, added_nodes=1, added_chars=len(content or ""))
     node = service.VirtualFileNode(
         id=mirror.next_temp_id,
         tenant_id=tenant_key,
@@ -264,6 +266,7 @@ def _mutate_write_file(service, mirror, node, content: str):
         mirror.nodes[int(node.id)] = node
         mirror_node = node
         service._rebuild_workspace_mirror_indexes_locked(mirror)
+    check_workspace_totals(mirror, added_chars=len(content or "") - len(mirror_node.content_text or ""))
     base_version = int(mirror_node.version_no or 1)
     next_version = base_version + 1
     mirror_node.content_text = content

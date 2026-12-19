@@ -296,7 +296,7 @@ class EphemeralRedisFlowTest(unittest.TestCase):
         stack = ExitStack()
         for module_name in ("iruka_vfs.mirror.checkpoint", "iruka_vfs.integrations.agent.shell"):
             module = importlib.import_module(module_name)
-            stack.enter_context(patch.object(module, "ensure_workspace_checkpoint_worker", lambda engine: None))
+            stack.enter_context(patch.object(module, "ensure_workspace_checkpoint_worker", lambda *args, **kwargs: None))
         runtime_state.workspace_checkpoint_session_maker = self.SessionLocal
         return stack
 

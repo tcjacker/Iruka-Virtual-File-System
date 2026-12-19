@@ -56,6 +56,25 @@ class InMemoryLock:
             self._lock.release()
 
 
+class _InMemoryPipeline:
+    """Buffers calls and applies them together on execute(), like MULTI/EXEC."""
+
+    def __init__(self, client) -> None:
+        self._client = client
+        self._calls: list[tuple[str, tuple, dict]] = []
+
+    def __getattr__(self, name: str):
+        def queue_call(*args, **kwargs):
+            self._calls.append((name, args, kwargs))
+            return self
+
+        return queue_call
+
+    def execute(self) -> list:
+        calls, self._calls = self._calls, []
+        return [getattr(self._client, name)(*args, **kwargs) for name, args, kwargs in calls]
+
+
 @dataclass
 class InMemoryRedis:
     store: dict[str, object] | None = None
@@ -124,6 +143,12 @@ class InMemoryRedis:
     def llen(self, key: str) -> int:
         return len(self.queues.get(key, deque()))
 
+    def smembers(self, key: str) -> set:
+        return set(self.sets.get(key, set()))
+
+    def pipeline(self, transaction: bool = True):
+        return _InMemoryPipeline(self)
+
     def incr(self, key: str) -> int:
         value = int(self.store.get(key) or 0) + 1
         self.store[key] = value
@@ -183,6 +208,6 @@ def without_background_checkpoints(session_maker):
     stack = ExitStack()
     for module_name in ("iruka_vfs.mirror.checkpoint", "iruka_vfs.integrations.agent.shell"):
         module = importlib.import_module(module_name)
-        stack.enter_context(patch.object(module, "ensure_workspace_checkpoint_worker", lambda engine: None))
+        stack.enter_context(patch.object(module, "ensure_workspace_checkpoint_worker", lambda *args, **kwargs: None))
     runtime_state.workspace_checkpoint_session_maker = session_maker
     return stack

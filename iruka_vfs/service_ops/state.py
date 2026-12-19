@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import queue
 import sys
 import threading
@@ -22,12 +23,16 @@ from iruka_vfs.workspace_state_store import (
     _LocalCheckpointState,
 )
 
+logger = logging.getLogger(__name__)
+
 _workspace_cache_lock = threading.Lock()
 _workspace_cache: dict[tuple[str, int], dict[str, Any]] = {}
 
 _log_lock = threading.Lock()
 _log_engine: Engine | None = None
 _log_session_maker: sessionmaker | None = None
+# One per database scope, so a command log goes to the database its workspace lives in.
+_log_session_makers: dict[str, sessionmaker] = {}
 _log_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=5000)
 _log_worker_started = False
 _ephemeral_command_lock = threading.Lock()
@@ -66,11 +71,17 @@ def get_registered_runtime_seed(workspace_id: int, tenant_key: str) -> Workspace
         return runtime_state.runtime_seeds.get((tenant_key, int(workspace_id)))
 
 
-def ensure_async_log_worker(engine: Engine, repositories) -> None:
+def ensure_async_log_worker(engine: Engine, repositories, scope_key: str | None = None) -> None:
     global _log_engine, _log_session_maker, _log_worker_started
     if not ASYNC_COMMAND_LOGGING:
         return
+    if _log_worker_started and (not scope_key or scope_key in _log_session_makers):
+        return
     with _log_lock:
+        if scope_key and scope_key not in _log_session_makers:
+            _log_session_makers[str(scope_key)] = sessionmaker(
+                bind=engine, autoflush=False, autocommit=False, class_=Session
+            )
         if _log_worker_started:
             return
         _log_engine = engine
@@ -85,11 +96,11 @@ def ensure_async_log_worker(engine: Engine, repositories) -> None:
         _log_worker_started = True
 
 
-def enqueue_virtual_command_log(payload: dict[str, Any]) -> None:
+def enqueue_virtual_command_log(payload: dict[str, Any], scope_key: str | None = None) -> None:
     if not ASYNC_COMMAND_LOGGING or not _log_worker_started:
         return
     try:
-        _log_queue.put_nowait(payload)
+        _log_queue.put_nowait((str(scope_key or ""), payload))
     except queue.Full:
         return
 
@@ -103,16 +114,23 @@ def _virtual_command_log_worker(repositories) -> None:
                 batch.append(_log_queue.get_nowait())
             except queue.Empty:
                 break
-        session_maker = _log_session_maker
-        if session_maker is None:
+        if _log_session_maker is None:
             return
-        db = session_maker()
-        try:
-            repositories.command_log.bulk_insert_command_logs(db, batch)
-        except Exception:
-            db.rollback()
-        finally:
-            db.close()
+        by_scope: dict[str, list[dict[str, Any]]] = {}
+        for scope_key, payload in batch:
+            by_scope.setdefault(scope_key, []).append(payload)
+        for scope_key, payloads in by_scope.items():
+            session_maker = _log_session_makers.get(scope_key) or _log_session_maker
+            db = session_maker()
+            try:
+                repositories.command_log.bulk_insert_command_logs(db, payloads)
+            except Exception as exc:
+                db.rollback()
+                logger.warning(
+                    "dropped %s command log(s): %s: %s", len(payloads), type(exc).__name__, str(exc)[:300]
+                )
+            finally:
+                db.close()
 
 
 def next_ephemeral_command_id() -> int:

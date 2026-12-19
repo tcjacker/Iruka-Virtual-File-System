@@ -80,7 +80,7 @@ def _ensure_checkpoint_worker_for_db(db: Session | None) -> None:
         return
     bind = db.get_bind()
     if bind is not None:
-        ensure_workspace_checkpoint_worker(bind)
+        ensure_workspace_checkpoint_worker(bind, workspace_scope_for_db(db))
 
 
 def ensure_virtual_workspace(

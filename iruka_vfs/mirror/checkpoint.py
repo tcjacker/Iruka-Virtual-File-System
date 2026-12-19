@@ -244,10 +244,30 @@ def _confirm_flushed_snapshot_locked(
     current.checkpoint_revision = max(int(current.checkpoint_revision), snapshot_revision)
 
 
-def ensure_workspace_checkpoint_worker(engine: Engine) -> None:
-    if runtime_state.workspace_checkpoint_worker_started:
+def _checkpoint_session_maker_for(scope_key: str | None):
+    """The session maker of the database a scope lives in, or None if this process has none.
+
+    A scope registered through ensure_workspace_checkpoint_worker wins. When nothing has
+    been registered at all, the process-wide default is used. When other scopes are
+    registered but not this one, the workspace belongs to a database this process has
+    never been given, and writing it to another database would be wrong.
+    """
+    makers = runtime_state.workspace_checkpoint_session_makers
+    maker = makers.get(str(scope_key or ""))
+    if maker is not None:
+        return maker
+    if makers:
+        return None
+    return runtime_state.workspace_checkpoint_session_maker
+
+
+def ensure_workspace_checkpoint_worker(engine: Engine, scope_key: str | None = None) -> None:
+    makers = runtime_state.workspace_checkpoint_session_makers
+    if runtime_state.workspace_checkpoint_worker_started and (not scope_key or scope_key in makers):
         return
     with runtime_state.redis_client_lock:
+        if scope_key and scope_key not in makers:
+            makers[str(scope_key)] = sessionmaker(bind=engine, autoflush=False, autocommit=False, class_=Session)
         if runtime_state.workspace_checkpoint_worker_started:
             return
         runtime_state.workspace_checkpoint_session_maker = sessionmaker(
@@ -299,6 +319,12 @@ def workspace_checkpoint_worker(generation: int | None = None) -> None:
         try:
             if store.get_dead_letter_payload(workspace_ref):
                 store.clear_checkpoint_schedule(workspace_ref)
+                continue
+            if _checkpoint_session_maker_for(workspace_ref.scope_key) is None:
+                # Another process, connected to that workspace's database, has to take it.
+                time.sleep(max(VFS_CHECKPOINT_DEBOUNCE_SECONDS, 0.2))
+                store.requeue_checkpoint(workspace_ref)
+                service._cache_metric_inc("checkpoint_requeue")
                 continue
             due_at = store.get_checkpoint_due_at(workspace_ref)
             if due_at is not None:
@@ -372,11 +398,13 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
     from iruka_vfs import service
     from iruka_vfs import workspace_mirror as mirror_api
 
-    if runtime_state.workspace_checkpoint_session_maker is None:
-        return False
+    from iruka_vfs.mirror.mutation import release_workspace_lock, renew_workspace_lock
 
     store = get_workspace_state_store()
     resolved_ref = workspace_ref or store.workspace_ref(mirror=mirror)
+    session_maker = _checkpoint_session_maker_for(resolved_ref.scope_key)
+    if session_maker is None:
+        return False
     transaction = _load_checkpoint_transaction_context(store, mirror=mirror, workspace_ref=resolved_ref)
     if transaction is None:
         return True
@@ -390,7 +418,7 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
                 store.clear_workspace_dirty(resolved_ref)
                 return True
 
-        db = runtime_state.workspace_checkpoint_session_maker()
+        db = session_maker()
         try:
             repositories = resolve_vfs_repositories()
             remapped_ids: list[tuple[int, int]] = []
@@ -473,6 +501,17 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
             )
             return False
         try:
+            # The database work above may have outlasted the lock. Take it again before
+            # touching the mirror; whatever changed meanwhile is picked up by the reload
+            # below, and only nodes that still match what was written lose their dirty mark.
+            if not renew_workspace_lock(lock):
+                logger.warning(
+                    "workspace lock expired during checkpoint, re-acquiring: workspace_id=%s tenant_id=%s",
+                    resolved_ref.workspace_id,
+                    resolved_ref.tenant_key,
+                )
+                if not lock.acquire(blocking=True):
+                    raise TimeoutError(f"failed to re-acquire workspace lock: {resolved_ref.workspace_id}")
             current = store.load_workspace_mirror(resolved_ref)
             if not current:
                 store.clear_workspace_dirty(resolved_ref)
@@ -486,10 +525,7 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
         finally:
             db.close()
     finally:
-        try:
-            lock.release()
-        except Exception:
-            pass
+        release_workspace_lock(lock, resolved_ref.workspace_id)
     return True
 
 

@@ -110,7 +110,7 @@ class RedisIntegrationTest(unittest.TestCase):
         stack = ExitStack()
         for module_name in ("iruka_vfs.mirror.checkpoint", "iruka_vfs.integrations.agent.shell"):
             module = importlib.import_module(module_name)
-            stack.enter_context(patch.object(module, "ensure_workspace_checkpoint_worker", lambda engine: None))
+            stack.enter_context(patch.object(module, "ensure_workspace_checkpoint_worker", lambda *args, **kwargs: None))
         runtime_state.workspace_checkpoint_session_maker = self.SessionLocal
         return stack
 
@@ -175,6 +175,66 @@ class RedisIntegrationTest(unittest.TestCase):
                 self.client.delete(key)
             self.assertEqual(workspace.read_file(db, "/workspace/notes/kept.md"), "kept")
             self.assertEqual(workspace.run(db, "cat /workspace/files/demo.txt")["stdout"], "line1\nline2")
+            workspace.close(db)
+
+    def test_write_after_the_lock_expired_is_refused(self) -> None:
+        import time
+        from unittest.mock import patch
+
+        from iruka_vfs import constants
+        from iruka_vfs.mirror.mutation import WorkspaceLockLostError, execute_workspace_mirror_transaction
+
+        workspace = self._workspace(6)
+        with self._without_background_checkpoints(), self.SessionLocal() as db:
+            workspace.write(db, "/workspace/files/demo.txt", "before")
+
+            def slow_then_write(_mirror, _ref):
+                time.sleep(1.4)
+                workspace.append(db, "/workspace/files/demo.txt", " after")
+
+            with patch.object(constants, "VFS_REDIS_LOCK_TIMEOUT_SECONDS", 1.0):
+                with self.assertRaises(WorkspaceLockLostError):
+                    execute_workspace_mirror_transaction(6, tenant_key="test-tenant", execute=slow_then_write)
+            self.assertEqual(workspace.read_file(db, "/workspace/files/demo.txt"), "before")
+            workspace.close(db)
+
+    def test_each_write_renews_the_lock(self) -> None:
+        import time
+        from unittest.mock import patch
+
+        from iruka_vfs import constants
+        from iruka_vfs.mirror.mutation import execute_workspace_mirror_transaction
+
+        workspace = self._workspace(7)
+        with self._without_background_checkpoints(), self.SessionLocal() as db:
+            workspace.write(db, "/workspace/files/demo.txt", "")
+
+            def several_writes(_mirror, _ref):
+                # 1.8 s in total under a 1 s lock: it only survives because writes renew it.
+                for part in ("a", "b", "c"):
+                    time.sleep(0.6)
+                    workspace.append(db, "/workspace/files/demo.txt", part)
+
+            with patch.object(constants, "VFS_REDIS_LOCK_TIMEOUT_SECONDS", 1.0):
+                execute_workspace_mirror_transaction(7, tenant_key="test-tenant", execute=several_writes)
+            self.assertEqual(workspace.read_file(db, "/workspace/files/demo.txt"), "abc")
+            workspace.close(db)
+
+    def test_dead_letters_round_trip(self) -> None:
+        import iruka_vfs
+        from iruka_vfs.mirror import checkpoint
+
+        workspace = self._workspace(8)
+        with self._without_background_checkpoints(), self.SessionLocal() as db:
+            workspace.write(db, "/workspace/files/demo.txt", "unsaved")
+            workspace_ref = checkpoint.resolve_workspace_ref_for_flush(8, tenant_key="test-tenant")
+            for _ in range(int(checkpoint.VFS_CHECKPOINT_MAX_FAILURES)):
+                checkpoint._record_checkpoint_failure(
+                    workspace_ref, reason="worker-exception", error_payload={"error_message": "boom"}
+                )
+            self.assertEqual([entry["workspace_id"] for entry in iruka_vfs.list_dead_letter_workspaces()], [8])
+            self.assertTrue(iruka_vfs.retry_dead_letter_workspace(8)["flushed"])
+            self.assertEqual(iruka_vfs.list_dead_letter_workspaces(), [])
             workspace.close(db)
 
     def test_close_leaves_no_workspace_keys(self) -> None:
