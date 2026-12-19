@@ -22,6 +22,16 @@ Start with these two documents:
 
 If you only need integration guidance, read `docs/api_integration.en.md` first.
 
+`redis` is an optional dependency. Install the extras your profile needs:
+
+```bash
+pip install iruka-vfs                      # ephemeral-local: no Redis, no database server
+pip install "iruka-vfs[redis]"             # ephemeral-redis
+pip install "iruka-vfs[redis,postgres]"    # persistent (the postgres extra installs psycopg 3; any SQLAlchemy driver works)
+```
+
+From a checkout the same extras work with `pip install -e ".[redis]"`. Using a Redis profile without the package raises a `RuntimeError` that names the extra. SQLAlchemy stays a required dependency: the ORM models and session types are used by every profile.
+
 Development setup:
 
 ```bash
@@ -94,6 +104,8 @@ Stable entry points:
 - `workspace.file_tree(db, path="/workspace")`
 - `workspace.flush()`
 - `workspace.close(db)`
+- `workspace.history(db, path)` / `workspace.restore(db, path, version)`
+- `workspace.on_change(callback)` / `iruka_vfs.add_change_listener(callback)`
 - `iruka_vfs.list_dead_letter_workspaces()` / `iruka_vfs.retry_dead_letter_workspace(workspace_id)`
 - `iruka_vfs.service.snapshot_virtual_fs_cache_metrics()`
 
@@ -299,6 +311,48 @@ With a Redis state store, a workspace's mirror keys expire after `VFS_REDIS_MIRR
 - Set the variable to `0` to keep mirrors until `close`.
 
 `workspace.close(db)` is still the right way to end a workspace. Expiry is the safety net for the ones that were abandoned.
+
+### File history and restore
+
+The last few versions of each file are kept, so a bad edit by the host or the agent can be undone.
+
+```python
+workspace.history(db, "/workspace/notes/plan.md")
+# [{"version": 3, "current": True, "chars": 120},
+#  {"version": 2, "current": False, "chars": 96, "replaced_at": "2026-12-19T08:15:02+00:00"},
+#  {"version": 1, "current": False, "chars": 40, "replaced_at": "..."}]
+
+workspace.history(db, path, include_content=True)   # adds "content" to every entry
+workspace.restore(db, "/workspace/notes/plan.md", 1)
+# {"operation": "restore", "path": ..., "version": 4, "restored_from": 1, "changed": True}
+```
+
+- Every write that changes a file's content is remembered, whichever way it was made (`write`, `edit`, `append`, or a shell command).
+- `restore` writes the old content as a new version, so a restore can itself be undone. It is a host write and follows the same mode rules as `edit`. Restoring the current version changes nothing; an unknown version raises `LookupError`.
+- History is working memory, not an archive. It lives with the live workspace in the state store and is not written to the repository. It is gone after `close`, after the mirror expires or is rebuilt (`refresh`), and for a file that was deleted.
+- `VFS_FILE_HISTORY_MAX_VERSIONS` (default 5) is the number of earlier versions kept per file. `VFS_FILE_HISTORY_MAX_CHARS` (default 2097152) caps the history of a whole workspace; the oldest entries go first, and a single version larger than the cap is not kept. Set the first to `0` to switch history off.
+- With a Redis store the history is one more key per workspace, rewritten on each content change. The cap is what bounds that cost.
+
+### Change notifications
+
+```python
+import iruka_vfs
+
+def on_change(event):
+    # {"workspace_id": 7, "tenant_id": "acme", "kind": "modified",
+    #  "path": "/workspace/notes/plan.md", "node_type": "file", "version": 4}
+    queue.put_nowait(event)
+
+stop = workspace.on_change(on_change)             # this workspace
+stop_all = iruka_vfs.add_change_listener(on_change)   # every workspace; workspace_id= / tenant_id= narrow it
+...
+stop()
+```
+
+- `kind` is `created`, `modified`, `deleted` or `moved`; a move also carries `old_path`. Moving or deleting a directory reports the directory, not each file below it. `version` is `None` for a deletion.
+- An event is delivered after the change has been stored, for host calls and agent commands alike. Bootstrap, reads, and writes that were refused report nothing.
+- A listener runs in the thread that made the change, while the workspace is still locked. Keep it short, hand the work to a queue, and do not call back into the same workspace from it. An exception in a listener is logged on `iruka_vfs.change_events` and does not affect the write.
+- Listeners see changes made in their own process. With a Redis store every change is also published as JSON on the pub/sub channel `iruka_vfs.workspace_changes_channel()` (`{namespace}:vfs:changes`), so another process can subscribe with its own Redis client. Pub/sub is fire-and-forget: a subscriber that is not connected misses the event. Set `VFS_REDIS_PUBLISH_CHANGES=0` to switch publishing off.
 
 ### Dead-lettered checkpoints
 

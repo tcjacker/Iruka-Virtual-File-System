@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[dev]"            # dev includes redis; add ",postgres" for the PostgreSQL integration test
 
 python -m pytest -q                                              # whole suite, ~2s, no Redis or DB needed
 python -m pytest tests/test_workspace_converged_api.py -q        # one file
@@ -96,6 +96,9 @@ Workspace metadata carries `virtual_access_mode`: `host` or `agent`. `run_virtua
 - Three daemon workers start lazily: async command-log writer (`service_ops/state.py`), checkpoint worker (`mirror/checkpoint.py`, started from `ensure`), memory-cache flusher (`cache/worker.py`). Each uses a sessionmaker bound to the engine of the first `db` it saw. `configure_vfs_dependencies` bumps `runtime_state.worker_generation`; the checkpoint worker and cache flusher exit when they see it change (within one poll interval), and the next `ensure` starts new ones.
 - Checkpoint and command-log session makers are kept per scope (`runtime_state.workspace_checkpoint_session_makers`, `service_ops/state._log_session_makers`), registered by `ensure_workspace_checkpoint_worker(engine, scope_key)` / `ensure_async_log_worker(engine, repositories, scope_key)`. A scope nobody registered falls back to the first engine only while no scope is registered at all; otherwise the checkpoint is requeued for another process. Scope comes from the DB URL, so two `sqlite://` engines share one (use `sqlite:///:memory:` in tests that need two).
 - `mutate_workspace_mirror` renews the Redis lock before each store write and raises `WorkspaceLockLostError` if it had expired; `flush_workspace_mirror` re-acquires instead. `set_workspace_mirror` writes through one `pipeline(transaction=True)`.
+- `file_history.py`: `_mutate_write_file` records the replaced content on `mirror.file_history` (node id → versions), capped by `VFS_FILE_HISTORY_MAX_VERSIONS` / `_MAX_CHARS`; a checkpoint remaps its temp ids. It is never written to the repository. The Redis store keeps it under `…:mirror-history`, written only when `mirror.history_dirty`. `workspace.history` / `restore` read it.
+- `change_events.py`: the `_mutate_*` functions in `runtime/filesystem.py` queue events on `mirror.pending_events`; `mutate_workspace_mirror` delivers them to listeners after the store write (and drops them if the mutation raised). The Redis store also publishes them inside the same pipeline. Both modules are flat on purpose: `iruka_vfs/__init__` imports them, and importing anything under `mirror/` would pull in the checkpoint machinery.
+- `redis` is an optional dependency (`[redis]` extra, also in `[dev]`): import it only inside functions. `tests/test_optional_dependencies.py` runs the local profile in a subprocess with `redis` blocked.
 - `service_ops/dead_letters.py` backs `iruka_vfs.list_dead_letter_workspaces` / `retry_dead_letter_workspace`.
 - `RedisWorkspaceStateStore.set_workspace_mirror` gives the mirror keys a sliding TTL (`VFS_REDIS_MIRROR_TTL_SECONDS`, 7 days, `0` = never) only while the mirror is clean, and removes it while anything is dirty. Fake Redis clients without `expire`/`persist` are tolerated.
 - Tunables are `VFS_*` environment variables read once at import in `constants.py`. The limits in `limits.py` (file size, workspace node count and total bytes, output cap, outline cap, search-pattern checks, search time budget) read them as `constants.X` at call time, so tests change them with `patch.object(constants, ...)`. A `WorkspaceLimitError` raised inside a shell command is turned into exit code 1 by `run_single_command`; from the host file API it propagates.

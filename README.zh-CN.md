@@ -22,6 +22,16 @@
 
 如果你只关心怎么接，优先看 `docs/api_integration.md`。
 
+`redis` 是可选依赖，按运行模式安装需要的部分：
+
+```bash
+pip install iruka-vfs                      # ephemeral-local：不需要 Redis 和数据库服务
+pip install "iruka-vfs[redis]"             # ephemeral-redis
+pip install "iruka-vfs[redis,postgres]"    # persistent（postgres 会安装 psycopg 3；任何 SQLAlchemy 支持的驱动都可以）
+```
+
+从源码目录安装时同样可以写 `pip install -e ".[redis]"`。没装这个包却使用 Redis 模式时，会抛出指明该安装项的 `RuntimeError`。SQLAlchemy 仍是必需依赖：所有模式都要用到 ORM 模型和会话类型。
+
 开发环境建议：
 
 ```bash
@@ -97,6 +107,8 @@ iruka_vfs_repo/
 - `workspace.file_tree(db, path="/workspace")`
 - `workspace.flush()`
 - `workspace.close(db)`
+- `workspace.history(db, path)` / `workspace.restore(db, path, version)`
+- `workspace.on_change(callback)` / `iruka_vfs.add_change_listener(callback)`
 - `iruka_vfs.list_dead_letter_workspaces()` / `iruka_vfs.retry_dead_letter_workspace(workspace_id)`
 - `iruka_vfs.service.snapshot_virtual_fs_cache_metrics()`
 
@@ -300,6 +312,48 @@ with workspace.agent_session(db) as shell:
 - 把该变量设为 `0`，镜像会一直保留到 `close`。
 
 结束一个 workspace 仍然应该调用 `workspace.close(db)`。过期只是给被遗弃的 workspace 兜底。
+
+### 文件历史与恢复
+
+每个文件会保留最近几个版本，宿主或 agent 改坏了可以撤回。
+
+```python
+workspace.history(db, "/workspace/notes/plan.md")
+# [{"version": 3, "current": True, "chars": 120},
+#  {"version": 2, "current": False, "chars": 96, "replaced_at": "2026-12-19T08:15:02+00:00"},
+#  {"version": 1, "current": False, "chars": 40, "replaced_at": "..."}]
+
+workspace.history(db, path, include_content=True)   # 每条记录多一个 "content"
+workspace.restore(db, "/workspace/notes/plan.md", 1)
+# {"operation": "restore", "path": ..., "version": 4, "restored_from": 1, "changed": True}
+```
+
+- 任何改变文件内容的写入都会被记录，不论来自 `write`、`edit`、`append` 还是 shell 命令。
+- `restore` 把旧内容作为一个新版本写回去，所以恢复操作本身也能撤回。它是宿主写入，模式规则和 `edit` 相同。恢复当前版本不产生变化；版本不存在时抛 `LookupError`。
+- 历史是工作记忆，不是归档。它和运行中的 workspace 一起存在状态存储里，不写入仓储。`close` 之后、镜像过期或被重建（`refresh`）之后、以及文件被删除之后，历史就没有了。
+- `VFS_FILE_HISTORY_MAX_VERSIONS`（默认 5）是每个文件保留的旧版本数。`VFS_FILE_HISTORY_MAX_CHARS`（默认 2097152）是整个 workspace 的历史上限；超出时先丢最旧的记录，单个版本超过上限则不保留。把前者设为 `0` 可关闭历史。
+- 使用 Redis 存储时，历史是每个 workspace 多出来的一个键，每次内容变化都会重写。上限就是用来约束这个开销的。
+
+### 变更通知
+
+```python
+import iruka_vfs
+
+def on_change(event):
+    # {"workspace_id": 7, "tenant_id": "acme", "kind": "modified",
+    #  "path": "/workspace/notes/plan.md", "node_type": "file", "version": 4}
+    queue.put_nowait(event)
+
+stop = workspace.on_change(on_change)             # 只听这个 workspace
+stop_all = iruka_vfs.add_change_listener(on_change)   # 听所有 workspace；可用 workspace_id= / tenant_id= 过滤
+...
+stop()
+```
+
+- `kind` 是 `created`、`modified`、`deleted` 或 `moved`；移动时还带 `old_path`。移动或删除目录只报告目录本身，不逐个报告其下的文件。删除时 `version` 为 `None`。
+- 事件在变更存好之后才发出，宿主调用和 agent 命令都一样。初始化、读取、以及被拒绝的写入不产生事件。
+- 监听函数在做出变更的线程里执行，此时 workspace 仍然持锁。请保持简短，把工作交给队列，不要在里面回调同一个 workspace。监听函数抛出的异常会记录到 `iruka_vfs.change_events`，不影响写入。
+- 监听函数只能看到本进程内的变更。使用 Redis 存储时，每次变更还会以 JSON 发布到 pub/sub 频道 `iruka_vfs.workspace_changes_channel()`（`{namespace}:vfs:changes`），其他进程可以用自己的 Redis 客户端订阅。pub/sub 不保证送达：订阅方没连上时会错过事件。设 `VFS_REDIS_PUBLISH_CHANGES=0` 可关闭发布。
 
 ### 死信的落盘
 
