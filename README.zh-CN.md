@@ -391,6 +391,8 @@ stop()
 
 在 PostgreSQL 上，如果落盘失败只是因为被另一个未结束的事务挡住（请求还没提交的行，或它持有的行锁），这次失败不计数：在 `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS`（默认 600 秒）内每隔几秒重试一次，超过这段时间后的失败才开始计入上限。设为 `0` 则从第一次起就计数。
 
+其他失败按递增的间隔重试（`VFS_CHECKPOINT_RETRY_BASE_SECONDS` 到 `VFS_CHECKPOINT_RETRY_MAX_SECONDS`）并计数。
+
 ```python
 import iruka_vfs
 
@@ -407,6 +409,16 @@ for entry in iruka_vfs.list_dead_letter_workspaces():
 - 镜像通过一次 `MULTI`/`EXEC` 写入 Redis，进程崩溃或连接中断不会留下写了一半的镜像。
 - Redis 里的 workspace 锁在 `VFS_REDIS_LOCK_TIMEOUT_SECONDS`（默认 30）后过期，崩溃的进程不会永久卡住一个 workspace。调用方最多等待 `VFS_REDIS_LOCK_WAIT_SECONDS`（默认 5）。
 - 每次写入都会给锁续期。如果准备写入时锁已经过期，这次写入会被拒绝并抛 `WorkspaceLockLostError`（`RuntimeError` 的子类，位于 `iruka_vfs.mirror.mutation`），而不是覆盖别的调用方可能已经写入的内容。如果你的业务里单步操作可能超过这个时长，请调大超时。
+
+### 多个进程
+
+多个进程可以共用一个 Redis 和一个数据库（`persistent` 模式）。每个进程有自己的后台落盘线程，它们从同一个队列里取 workspace。
+
+- 进程第一次遇到某个 workspace 时，直接使用 Redis 里正在用的镜像，不会用数据库内容重建它。
+- 进程崩溃后，它还没保存的修改由别的进程保存。落盘逾期超过 `VFS_CHECKPOINT_ORPHAN_SECONDS`（默认 15 秒）的 workspace 会被任意一个后台线程放回队列；设为 `0` 关闭这项检查。
+- 解释器正常退出时，后台线程最多有 `VFS_CHECKPOINT_EXIT_WAIT_SECONDS`（默认 5 秒）写完手头的落盘，不会把 workspace 锁留到过期。被强杀的进程做不到这一点，它的锁要等 `VFS_REDIS_LOCK_TIMEOUT_SECONDS` 过期。
+- `flush()` 通过调用方所在进程自己的数据库连接写入，所以只在已经用该数据库的会话调用过 `ensure()`（或其他 workspace 接口）的进程里有效。
+- 同一个 workspace 上的调用仍需由宿主串行化。`append` 是唯一设计为与 agent 回合并行的调用，可以来自任意进程。
 
 ### 多个数据库
 

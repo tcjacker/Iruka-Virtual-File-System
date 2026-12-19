@@ -7,8 +7,18 @@
 - `enter_host_mode` (and the switch back to `host` at the end of `run` / `agent_session`) now switches first and saves afterwards, so one checkpoint covers the agent's changes and the mode, and the mirror is left with nothing unsaved. Entering agent mode still saves before it switches.
 - On PostgreSQL, a checkpoint blocked by another open transaction (an uncommitted bootstrap, a row lock held by the request) is retried without counting towards the dead-letter limit for `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS` (default 600; `0` restores the previous behaviour). Before, a host that committed more than about 8 seconds after `ensure()` found its workspace dead-lettered.
 
+### Fixed
+
+- **Redis store, more than 64 unsaved files at once**: a checkpoint saves at most 64 nodes per pass. After a pass that left some nodes unsaved, the mirror in Redis was rewritten from those nodes only: files saved in that pass went back to their previous content in Redis, and files created since the last save kept their temporary id while the directory index named the new one, so every path under their directory failed with `KeyError`. The mirror is now written whole after each pass.
+- **Several processes on one Redis**: the first call on a workspace from a process that had not seen it rebuilt the mirror from the database and stored it, dropping unsaved changes and resetting the access mode to `host`. The same happened in a process restarted while a mirror had unsaved changes. Such a process now uses the live mirror.
+- **Failed checkpoints were retried every 0.2 s without limit**: the background worker looked at "still unsaved" before "failed", so a failed write was never counted, never backed off and never dead-lettered, and each retry held the workspace lock. Failures are now counted and retried with a growing delay, as documented.
+- A worker that was waiting for the workspace lock while another one failed no longer tries again immediately, which could keep requests out of the workspace for longer than `VFS_REDIS_LOCK_WAIT_SECONDS`.
+- A workspace whose queue entry was lost (the process that took it exited before saving) stayed unsaved until someone called `flush()`. Workers now put such workspaces back after `VFS_CHECKPOINT_ORPHAN_SECONDS` (default 15).
+- At interpreter exit the checkpoint worker finishes the write in progress (up to `VFS_CHECKPOINT_EXIT_WAIT_SECONDS`, default 5) instead of leaving the workspace locked in Redis until the lock expires.
+
 ### Performance
 
+- With a Redis store, a change of access mode, working directory or guidance state writes only the metadata key, not every file; a command that changed nothing writes nothing, where it used to write the whole workspace back whenever unsaved changes were pending.
 - With a Redis store, checking the access mode, whether a mirror exists and whether it has unsaved changes reads a small metadata key instead of the whole workspace; a flush with nothing to save does no work; a change no longer loads the workspace once before taking the lock and again after.
 - With a Redis store and the default `guidance="full"`, the outline and path hints attached to each command result loaded the whole workspace once per listed file. They now load it once.
 - On a 201-file, 500 KB workspace (Redis, median): `cat` with full guidance 142 ms to 7 ms and with compact guidance 9 ms to 4.4 ms; `workspace.run` with full guidance 262 ms to 30 ms and with compact guidance 94 ms to 27 ms; `workspace.append` 16 ms to 7 ms. On 1,001 files (2 MB): `cat` 39 ms to 15 ms, `workspace.run` 279 ms to 65 ms.

@@ -390,6 +390,8 @@ A workspace whose background checkpoint fails `VFS_CHECKPOINT_MAX_FAILURES` time
 
 On PostgreSQL, a checkpoint that failed only because another open transaction was in its way (rows the request has not committed yet, or a row lock it holds) is not counted: it is retried every few seconds for `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS` (default 600), and only after that do its failures count towards the limit. `0` counts them from the first one.
 
+Other failures are retried with a growing delay (`VFS_CHECKPOINT_RETRY_BASE_SECONDS` to `VFS_CHECKPOINT_RETRY_MAX_SECONDS`) and counted.
+
 ```python
 import iruka_vfs
 
@@ -406,6 +408,16 @@ for entry in iruka_vfs.list_dead_letter_workspaces():
 - A mirror is written to Redis in one `MULTI`/`EXEC`, so a crash or a dropped connection cannot leave it half-written.
 - The workspace lock in Redis expires after `VFS_REDIS_LOCK_TIMEOUT_SECONDS` (default 30) so a crashed process cannot block a workspace for good. Callers wait up to `VFS_REDIS_LOCK_WAIT_SECONDS` (default 5) for it.
 - Every write renews the lock. If the lock has already expired when a write is about to be stored, the write is refused with `WorkspaceLockLostError` (a `RuntimeError`, in `iruka_vfs.mirror.mutation`) instead of overwriting what another caller may have written. Raise the timeout if one step of your workload can take longer than it.
+
+### More than one process
+
+Several processes may share one Redis and one database (the `persistent` profile). Each runs its own checkpoint worker; they take workspaces from one queue.
+
+- A process that meets a workspace for the first time uses the mirror that is live in Redis as it is. It does not rebuild it from the database.
+- If a process dies, another one saves the changes it had not saved yet. A workspace whose checkpoint is more than `VFS_CHECKPOINT_ORPHAN_SECONDS` (default 15) overdue is put back into the queue by any worker; `0` turns that off.
+- At a normal interpreter exit the worker gets up to `VFS_CHECKPOINT_EXIT_WAIT_SECONDS` (default 5) to finish the checkpoint it is writing, so it does not leave the workspace locked until the lock expires. A killed process cannot do that; its lock runs out after `VFS_REDIS_LOCK_TIMEOUT_SECONDS`.
+- `flush()` writes through the calling process's own database connection, so it only works in a process that has called `ensure()` (or any other workspace call) with a session on that database.
+- The host still serializes calls on one workspace. `append` is the one call meant to run alongside an agent turn, from any process.
 
 ### More than one database
 
