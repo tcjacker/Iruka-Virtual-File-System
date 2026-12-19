@@ -206,7 +206,7 @@ stop()
 
 ### Dead-lettered checkpoints
 
-A workspace whose background checkpoint fails `VFS_CHECKPOINT_MAX_FAILURES` times (default 5) is dead-lettered: the worker stops retrying, and its changes stay in the live mirror without reaching the repository. Its Redis keys do not expire while that is so.
+A workspace whose background checkpoint fails `VFS_CHECKPOINT_MAX_FAILURES` times (default 5, about 4 seconds with the default delays) is dead-lettered: its changes stay in the live mirror without reaching the repository, and its Redis keys do not expire while that is so. The worker then tries it again every `VFS_CHECKPOINT_DEAD_LETTER_RETRY_SECONDS` (default 60), and it leaves the list once a try succeeds, so an outage that ends needs no action. `0` switches the automatic retry off.
 
 On PostgreSQL, a checkpoint that failed only because another open transaction was in its way (rows the request has not committed yet, or a row lock it holds) is not counted: it is retried every few seconds for `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS` (default 600), and only after that do its failures count towards the limit. `0` counts them from the first one.
 

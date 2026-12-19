@@ -1,9 +1,17 @@
 # 变更日志
 
-## 未发布
+## 0.2.1
+
+### 从 0.2.0 升级
+
+- **重定向现在会以换行结束输出**，与 shell 一致。连续两次 `echo a >> f` 得到 `a\na\n`，此前得到 `aa`。由 `echo … > f`、`grep … > f` 等写出的文件末尾会多一个换行。`cat` 和 heredoc 原样复制内容，`echo -n` 不写换行。逐字节比较这类文件的代码需要把换行算进去。
+- **死信现在会真的出现，也会自己消失。** 失败的落盘此前会无限重试（见"修复"）；现在连续失败 `VFS_CHECKPOINT_MAX_FAILURES` 次（约 4 秒）后进入死信，之后每 `VFS_CHECKPOINT_DEAD_LETTER_RETRY_SECONDS`（默认 60 秒）重试一次，直到保存成功。基于 `list_dead_letter_workspaces()` 的告警在数据库短暂不可用时可能触发。
+- 多个进程共用一个 Redis 时，请全部升级：旧版本的进程在第一次调用时仍会覆盖正在用的镜像（见"修复"）。
 
 ### 变更
 
+- 重定向（`>`、`>|`、`>>`）写入命令输出时带上末尾的换行。支持 `echo -n`。
+- 后台线程每 `VFS_CHECKPOINT_DEAD_LETTER_RETRY_SECONDS`（默认 60 秒；设为 `0` 则只能靠 `retry_dead_letter_workspace`）重试一次死信里的 workspace，保存成功后它就离开死信列表。`list_dead_letter_workspaces()` 的条目带有 `auto_retries`。
 - `enter_host_mode`（以及 `run` / `agent_session` 结束时切回 `host`）现在先切换、后落盘，一次落盘同时保存 agent 的修改和模式，之后镜像里没有未保存的内容。进入 agent 模式仍然是先落盘再切换。
 - 在 PostgreSQL 上，被另一个未结束的事务挡住的落盘（初始化还没提交、请求持有行锁）在 `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS`（默认 600，设为 `0` 恢复原来的行为）内重试而不计入死信次数。此前宿主在 `ensure()` 之后超过约 8 秒才提交，workspace 就会进入死信。
 

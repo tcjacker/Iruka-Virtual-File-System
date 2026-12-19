@@ -1,9 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
+
+### Upgrading from 0.2.0
+
+- **A redirect now ends the output with a newline**, as a shell does. `echo a >> f` twice gives `a\na\n`; before it gave `aa`. Files written by `echo … > f`, `grep … > f` and the like gain a final newline. `cat` and heredocs copy content unchanged, and `echo -n` writes none. Code that compares such files byte for byte needs the newline.
+- **Dead letters now occur and clear on their own.** A failed checkpoint used to be retried for ever (see Fixed); it is now dead-lettered after `VFS_CHECKPOINT_MAX_FAILURES` failures, about 4 seconds, and retried every `VFS_CHECKPOINT_DEAD_LETTER_RETRY_SECONDS` (default 60) until it is saved. Alerting on `list_dead_letter_workspaces()` may fire during a short database outage.
+- With several processes on one Redis, upgrade all of them: an older process still overwrites a live mirror on its first call (see Fixed).
 
 ### Changed
 
+- A redirect (`>`, `>|`, `>>`) writes the command's output with its final newline. `echo -n` is supported.
+- The background worker retries dead-lettered workspaces every `VFS_CHECKPOINT_DEAD_LETTER_RETRY_SECONDS` (default 60; `0` leaves it to `retry_dead_letter_workspace`). A workspace leaves the dead-letter list once it is saved. `list_dead_letter_workspaces()` entries carry `auto_retries`.
 - `enter_host_mode` (and the switch back to `host` at the end of `run` / `agent_session`) now switches first and saves afterwards, so one checkpoint covers the agent's changes and the mode, and the mirror is left with nothing unsaved. Entering agent mode still saves before it switches.
 - On PostgreSQL, a checkpoint blocked by another open transaction (an uncommitted bootstrap, a row lock held by the request) is retried without counting towards the dead-letter limit for `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS` (default 600; `0` restores the previous behaviour). Before, a host that committed more than about 8 seconds after `ensure()` found its workspace dead-lettered.
 
