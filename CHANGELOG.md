@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `enter_host_mode` (and the switch back to `host` at the end of `run` / `agent_session`) now switches first and saves afterwards, so one checkpoint covers the agent's changes and the mode, and the mirror is left with nothing unsaved. Entering agent mode still saves before it switches.
+- On PostgreSQL, a checkpoint blocked by another open transaction (an uncommitted bootstrap, a row lock held by the request) is retried without counting towards the dead-letter limit for `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS` (default 600; `0` restores the previous behaviour). Before, a host that committed more than about 8 seconds after `ensure()` found its workspace dead-lettered.
+
+### Performance
+
+- With a Redis store, checking the access mode, whether a mirror exists and whether it has unsaved changes reads a small metadata key instead of the whole workspace; a flush with nothing to save does no work; a change no longer loads the workspace once before taking the lock and again after.
+- With a Redis store and the default `guidance="full"`, the outline and path hints attached to each command result loaded the whole workspace once per listed file. They now load it once.
+- On a 201-file, 500 KB workspace (Redis, median): `cat` with full guidance 142 ms to 7 ms and with compact guidance 9 ms to 4.4 ms; `workspace.run` with full guidance 262 ms to 30 ms and with compact guidance 94 ms to 27 ms; `workspace.append` 16 ms to 7 ms. On 1,001 files (2 MB): `cat` 39 ms to 15 ms, `workspace.run` 279 ms to 65 ms.
+
+### Added
+
+- `scripts/bench_operations.py` times the common operations against the local or the Redis store; it needs no database.
+- State stores gain `peek_workspace` (`WorkspacePeek`: ref, metadata, dirty). A store supplied by the host that does not have it keeps working through `get_workspace_mirror`.
+
 ## 0.2.0
 
 ### Upgrading from 0.1.0

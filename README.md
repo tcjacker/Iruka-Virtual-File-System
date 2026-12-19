@@ -217,7 +217,7 @@ VirtualWorkspace.run(...)
 VirtualWorkspace.flush()
   -> service.flush_workspace(...)
   -> service_ops.file_api.flush_workspace(...)
-  -> mirror.checkpoint.resolve_workspace_ref_for_flush(...)
+  -> mirror.serialization.peek_workspace(...)        # nothing unsaved: return here
   -> mirror.checkpoint.run_checkpoint_cycle(...)
   -> mirror.checkpoint.flush_workspace_mirror(...)
 ```
@@ -358,7 +358,7 @@ stop()
 
 Checkpoints write to the database on a connection of their own, in the background and inside `flush()`. The request's session and the checkpoint therefore must not hold the same rows.
 
-- **Commit the request session after `ensure()` / `bootstrap_snapshot()`** and before the first command. Bootstrap inserts the workspace's rows through your session; until you commit, a checkpoint cannot see them (it logs `checkpoint postponed` and is retried, and is dead-lettered after `VFS_CHECKPOINT_MAX_FAILURES` attempts) and command logs that reference the shell session are dropped.
+- **Commit the request session after `ensure()` / `bootstrap_snapshot()`** and before the first command. Bootstrap inserts the workspace's rows through your session; until you commit, a checkpoint cannot see them (it logs `checkpoint postponed` and is retried; on PostgreSQL those retries only start counting towards the dead-letter limit after `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS`, 10 minutes by default) and command logs that reference the shell session are dropped.
 - After that the library writes nothing through your session: file changes, the working directory and the access mode are all persisted by the checkpoint. A long request with many commands does not have to commit in between.
 - On PostgreSQL a checkpoint waits at most `VFS_CHECKPOINT_DB_LOCK_TIMEOUT_MS` (default 3000, `0` = no limit) for a row another transaction holds. It then logs `checkpoint postponed` on `iruka_vfs.mirror.checkpoint` and is retried, instead of blocking the workspace. If you see that message, a request is holding rows of the workspace it has not committed.
 - A write schedules its checkpoint `VFS_CHECKPOINT_DEBOUNCE_SECONDS` (default 0.2) ahead, and further writes in that window join it. A burst is saved once, and a steady stream is still saved every 0.2 s. `flush()` saves immediately.
@@ -369,21 +369,26 @@ Measured on one machine with a 201-file, 500 KB workspace (median, milliseconds)
 
 | operation | local memory | Redis (same host) |
 |---|---|---|
-| `cat` of a small file, inside `agent_session` | 0.09 | 9 |
-| `echo … >>` a small file | 0.16 | 14 |
-| `edit` in a 100 KB file | 0.15 | 17 |
-| `grep -l` over 200 files | 2.4 | 15 |
-| `workspace.append` (host) | 0.06 | 16 |
-| `workspace.write` of a new file | 0.12 | 45 |
-| `workspace.run` (one command, two mode switches) | 0.43 | 94 |
+| `cat` of a small file, inside `agent_session` | 0.10 | 4.4 |
+| `echo … >>` a small file | 0.16 | 6.7 |
+| `edit` in a 100 KB file | 0.15 | 8.9 |
+| `grep -l` over 200 files | 2.4 | 8.1 |
+| `workspace.append` (host) | 0.06 | 6.7 |
+| `workspace.write` of a new file | 0.11 | 20 |
+| `workspace.run` (one command, two mode switches) | 0.44 | 27 |
 
-- With Redis the whole mirror is stored as one document, so each command reads and decodes the workspace about twice and writes it back once if it changed. The cost grows with the size of the workspace, not of the file touched. While the workspace lock is held the copy already loaded is reused.
-- `workspace.run` flushes on both mode switches. For more than one command, `agent_session` pays that once.
+These are with `guidance="compact"`; the default `"full"` adds about 2 ms per command on Redis for the outline. With 1,001 files (2 MB) the Redis column is roughly 15 ms per command and 65 ms for `workspace.run`.
+
+- With Redis the whole mirror is stored as one document, so each command reads and decodes the workspace once and writes it back if it changed. The cost grows with the size of the workspace, not of the file touched. Checking the access mode or whether anything is unsaved reads only a small metadata key.
+- `workspace.run` switches mode twice and saves once, on the way back to `host`; a flush with nothing to save does no work. For more than one command, `agent_session` pays the switches once.
+- `python scripts/bench_operations.py [--store redis --redis-url …] [--files N] [--guidance full]` reproduces the table on your machine. It needs no database.
 - `VFS_REDIS_LOCK_RETRY_SECONDS` (default 0.01) is how long a caller sleeps between attempts while another caller, usually a checkpoint, holds the lock.
 
 ### Dead-lettered checkpoints
 
 A workspace whose background checkpoint fails `VFS_CHECKPOINT_MAX_FAILURES` times (default 5) is dead-lettered: the worker stops retrying, and its changes stay in the live mirror without reaching the repository. Its Redis keys do not expire while that is so.
+
+On PostgreSQL, a checkpoint that failed only because another open transaction was in its way (rows the request has not committed yet, or a row lock it holds) is not counted: it is retried every few seconds for `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS` (default 600), and only after that do its failures count towards the limit. `0` counts them from the first one.
 
 ```python
 import iruka_vfs

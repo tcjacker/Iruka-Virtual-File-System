@@ -208,6 +208,8 @@ stop()
 
 后台落盘连续失败 `VFS_CHECKPOINT_MAX_FAILURES` 次（默认 5）的 workspace 会进入死信：后台线程不再重试，它的修改留在运行时镜像里，没有写进仓储。在这期间它的 Redis 键不会过期。
 
+在 PostgreSQL 上，如果落盘失败只是因为被另一个未结束的事务挡住（请求还没提交的行，或它持有的行锁），这次失败不计数：在 `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS`（默认 600 秒）内每隔几秒重试一次，超过这段时间后的失败才开始计入上限。设为 `0` 则从第一次起就计数。
+
 ```python
 import iruka_vfs
 

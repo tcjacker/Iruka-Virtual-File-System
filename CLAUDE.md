@@ -27,7 +27,7 @@ CI (`.github/workflows/ci.yml`) runs compileall, the suite and the standalone de
 
 A test that asserts on dirty state or key TTLs must keep the checkpoint worker from starting, or the worker may flush between two assertions: use `without_background_checkpoints` from `tests/support.py`.
 
-`scripts/` holds PostgreSQL benchmarks and profilers that need a real database and Redis. `sql/virtual_fs_pg_search_indexes.sql` is the optional Postgres search index DDL.
+`scripts/` holds PostgreSQL benchmarks and profilers that need a real database and Redis, plus `bench_operations.py`, which needs neither (`--store redis --redis-url …` for the Redis numbers); run it before and after a change to the mirror or store hot path. `sql/virtual_fs_pg_search_indexes.sql` is the optional Postgres search index DDL.
 
 ## Architecture
 
@@ -104,6 +104,10 @@ Workspace metadata carries `virtual_access_mode`: `host` or `agent`. `run_virtua
 - `set_workspace_mirror` (both stores) schedules the checkpoint with `_debounced_due_at`: one debounce interval ahead, not moved by later writes in that window.
 - The command-log worker is tied to `worker_generation` and its own queue, like the other two workers; a reconfigure starts a new one with the new repositories.
 - `mirror_node_path_locked` raises `WorkspaceTreeCorruptError` on a parent loop instead of spinning under the lock.
+- `peek_workspace` (both stores, `mirror/serialization.peek_workspace` with a fallback for host stores) returns `WorkspacePeek(ref, workspace_metadata, dirty)` from the small meta key. Use it, not `get_workspace_mirror`, for access mode, existence and "anything unsaved?"; `flush_workspace` and `run_checkpoint_cycle` return early on a clean peek. `mutate_workspace_mirror` / `execute_workspace_mirror_transaction` resolve the ref by peek and load the mirror only after the lock.
+- `workspace_read_snapshot` (`mirror/serialization.py`) pins a lazily loaded copy for read-only work outside the lock (the outline and path hints in `run_virtual_bash`). Taking the workspace lock invalidates any pin, so a mutation inside the block starts from the stored mirror.
+- `set_workspace_access_mode`: to `agent` it flushes then switches; to `host` it switches then flushes, which leaves the mirror clean.
+- A checkpoint failure that `_blocked_by_open_transaction` recognises (PostgreSQL 55P03 / 23503) stamps `blocked_since` on the error payload; `_after_failed_cycle` retries it without `increment_retry_count` until `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS` has passed.
 - `service_ops/dead_letters.py` backs `iruka_vfs.list_dead_letter_workspaces` / `retry_dead_letter_workspace`.
 - `RedisWorkspaceStateStore.set_workspace_mirror` gives the mirror keys a sliding TTL (`VFS_REDIS_MIRROR_TTL_SECONDS`, 7 days, `0` = never) only while the mirror is clean, and removes it while anything is dirty. Fake Redis clients without `expire`/`persist` are tolerated.
 - Tunables are `VFS_*` environment variables read once at import in `constants.py`. The limits in `limits.py` (file size, workspace node count and total bytes, output cap, outline cap, search-pattern checks, search time budget) read them as `constants.X` at call time, so tests change them with `patch.object(constants, ...)`. A `WorkspaceLimitError` raised inside a shell command is turned into exit code 1 by `run_single_command`; from the host file API it propagates.

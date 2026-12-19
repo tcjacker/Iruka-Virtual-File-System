@@ -220,7 +220,7 @@ VirtualWorkspace.run(...)
 VirtualWorkspace.flush()
   -> service.flush_workspace(...)
   -> service_ops.file_api.flush_workspace(...)
-  -> mirror.checkpoint.resolve_workspace_ref_for_flush(...)
+  -> mirror.serialization.peek_workspace(...)        # 没有未保存的修改：到此返回
   -> mirror.checkpoint.run_checkpoint_cycle(...)
   -> mirror.checkpoint.flush_workspace_mirror(...)
 ```
@@ -359,7 +359,7 @@ stop()
 
 落盘（checkpoint）用自己的数据库连接写库，后台线程和 `flush()` 都是如此。所以请求会话和落盘不能同时占着同一批行。
 
-- **`ensure()` / `bootstrap_snapshot()` 之后、执行第一条命令之前，请提交请求会话**。初始化是通过你的会话插入 workspace 的行的；在你提交之前，落盘看不到这些行（它会记录 `checkpoint postponed` 并重试，连续失败 `VFS_CHECKPOINT_MAX_FAILURES` 次后进入死信），引用 shell 会话的命令日志也会被丢弃。
+- **`ensure()` / `bootstrap_snapshot()` 之后、执行第一条命令之前，请提交请求会话**。初始化是通过你的会话插入 workspace 的行的；在你提交之前，落盘看不到这些行（它会记录 `checkpoint postponed` 并重试；在 PostgreSQL 上，这类重试要过了 `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS`（默认 10 分钟）才开始计入死信次数），引用 shell 会话的命令日志也会被丢弃。
 - 在那之后，库不再通过你的会话写任何东西：文件变更、当前目录、访问模式都由落盘负责持久化。一个执行很多条命令的长请求不需要中途提交。
 - 在 PostgreSQL 上，落盘等待其他事务持有的行锁最多 `VFS_CHECKPOINT_DB_LOCK_TIMEOUT_MS`（默认 3000，`0` 表示不限）。超时后它会在 `iruka_vfs.mirror.checkpoint` 记录一条 `checkpoint postponed` 并稍后重试，而不是卡住整个 workspace。看到这条日志，说明有请求占着这个 workspace 的行还没提交。
 - 一次写入会把落盘排在 `VFS_CHECKPOINT_DEBOUNCE_SECONDS`（默认 0.2）之后，这个窗口内的后续写入并入同一次落盘。一阵连续写入只落盘一次，持续不断的写入也仍然每 0.2 秒落盘一次。`flush()` 立即落盘。
@@ -370,21 +370,26 @@ stop()
 
 | 操作 | 本地内存 | Redis（同机） |
 |---|---|---|
-| `agent_session` 内 `cat` 一个小文件 | 0.09 | 9 |
-| `echo … >>` 一个小文件 | 0.16 | 14 |
-| 在 100 KB 文件里 `edit` | 0.15 | 17 |
-| 对 200 个文件 `grep -l` | 2.4 | 15 |
-| `workspace.append`（宿主） | 0.06 | 16 |
-| `workspace.write` 一个新文件 | 0.12 | 45 |
-| `workspace.run`（一条命令，两次模式切换） | 0.43 | 94 |
+| `agent_session` 内 `cat` 一个小文件 | 0.10 | 4.4 |
+| `echo … >>` 一个小文件 | 0.16 | 6.7 |
+| 在 100 KB 文件里 `edit` | 0.15 | 8.9 |
+| 对 200 个文件 `grep -l` | 2.4 | 8.1 |
+| `workspace.append`（宿主） | 0.06 | 6.7 |
+| `workspace.write` 一个新文件 | 0.11 | 20 |
+| `workspace.run`（一条命令，两次模式切换） | 0.44 | 27 |
 
-- 使用 Redis 时整个镜像存成一份文档，所以每条命令大约读取并解码整个 workspace 两次，有变更时再写回一次。开销随 workspace 的总大小增长，而不是随被改动文件的大小增长。持有 workspace 锁期间会复用已经加载的那一份。
-- `workspace.run` 在两次模式切换时都会落盘。要执行多条命令时，`agent_session` 只付一次这个开销。
+以上是 `guidance="compact"` 的数字；默认的 `"full"` 在 Redis 上每条命令多约 2 毫秒，用来生成目录概览。1001 个文件（2 MB）时，Redis 一列大约是每条命令 15 毫秒、`workspace.run` 65 毫秒。
+
+- 使用 Redis 时整个镜像存成一份文档，所以每条命令读取并解码整个 workspace 一次，有变更时再写回。开销随 workspace 的总大小增长，而不是随被改动文件的大小增长。查询访问模式、判断有没有未保存的修改，只读一个很小的元数据键。
+- `workspace.run` 切换两次模式、落盘一次（在切回 `host` 时）；没有东西要保存时，落盘什么都不做。要执行多条命令时，`agent_session` 只付一次切换的开销。
+- `python scripts/bench_operations.py [--store redis --redis-url …] [--files N] [--guidance full]` 可以在你的机器上重现这张表，不需要数据库。
 - `VFS_REDIS_LOCK_RETRY_SECONDS`（默认 0.01）是锁被别的调用方（通常是落盘）占着时，两次尝试之间的等待时间。
 
 ### 死信的落盘
 
 后台落盘连续失败 `VFS_CHECKPOINT_MAX_FAILURES` 次（默认 5）的 workspace 会进入死信：后台线程不再重试，它的修改留在运行时镜像里，没有写进仓储。在这期间它的 Redis 键不会过期。
+
+在 PostgreSQL 上，如果落盘失败只是因为被另一个未结束的事务挡住（请求还没提交的行，或它持有的行锁），这次失败不计数：在 `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS`（默认 600 秒）内每隔几秒重试一次，超过这段时间后的失败才开始计入上限。设为 `0` 则从第一次起就计数。
 
 ```python
 import iruka_vfs

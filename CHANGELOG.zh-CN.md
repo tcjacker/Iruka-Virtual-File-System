@@ -1,5 +1,23 @@
 # 变更日志
 
+## 未发布
+
+### 变更
+
+- `enter_host_mode`（以及 `run` / `agent_session` 结束时切回 `host`）现在先切换、后落盘，一次落盘同时保存 agent 的修改和模式，之后镜像里没有未保存的内容。进入 agent 模式仍然是先落盘再切换。
+- 在 PostgreSQL 上，被另一个未结束的事务挡住的落盘（初始化还没提交、请求持有行锁）在 `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS`（默认 600，设为 `0` 恢复原来的行为）内重试而不计入死信次数。此前宿主在 `ensure()` 之后超过约 8 秒才提交，workspace 就会进入死信。
+
+### 性能
+
+- 使用 Redis 存储时，查询访问模式、镜像是否存在、是否有未保存的修改，只读一个很小的元数据键，不再读取整个 workspace；没有东西要保存的落盘什么都不做；一次修改不再在取锁前后各加载一遍 workspace。
+- 使用 Redis 存储且为默认的 `guidance="full"` 时，每条命令结果附带的目录概览和路径提示原先每列出一个文件就加载一遍整个 workspace，现在只加载一次。
+- 在 201 个文件、500 KB 的 workspace 上（Redis，中位数）：完整引导下 `cat` 从 142 毫秒降到 7 毫秒，精简引导下从 9 降到 4.4；`workspace.run` 完整引导下从 262 降到 30，精简引导下从 94 降到 27；`workspace.append` 从 16 降到 7。1001 个文件（2 MB）时：`cat` 从 39 降到 15，`workspace.run` 从 279 降到 65。
+
+### 新增
+
+- `scripts/bench_operations.py` 对本地或 Redis 存储测量常用操作的耗时，不需要数据库。
+- 状态存储新增 `peek_workspace`（`WorkspacePeek`：ref、元数据、是否有未保存修改）。宿主自己提供的存储如果没有这个方法，会退回到 `get_workspace_mirror`，照常工作。
+
 ## 0.2.0
 
 ### 从 0.1.0 升级

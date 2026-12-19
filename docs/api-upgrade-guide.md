@@ -208,6 +208,8 @@ stop()
 
 A workspace whose background checkpoint fails `VFS_CHECKPOINT_MAX_FAILURES` times (default 5) is dead-lettered: the worker stops retrying, and its changes stay in the live mirror without reaching the repository. Its Redis keys do not expire while that is so.
 
+On PostgreSQL, a checkpoint that failed only because another open transaction was in its way (rows the request has not committed yet, or a row lock it holds) is not counted: it is retried every few seconds for `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS` (default 600), and only after that do its failures count towards the limit. `0` counts them from the first one.
+
 ```python
 import iruka_vfs
 

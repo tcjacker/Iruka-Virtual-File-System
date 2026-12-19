@@ -312,7 +312,7 @@ Current flush call path:
 workspace.flush()
   -> service.flush_workspace(...)
   -> service_ops.file_api.flush_workspace(...)
-  -> mirror.checkpoint.resolve_workspace_ref_for_flush(...)
+  -> mirror.serialization.peek_workspace(...)        # nothing unsaved: return here
   -> mirror.checkpoint.run_checkpoint_cycle(...)
   -> mirror.checkpoint.flush_workspace_mirror(...)
 ```

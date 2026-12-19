@@ -217,7 +217,7 @@ VirtualWorkspace.bash(...)
 VirtualWorkspace.flush()
   -> iruka_vfs.service.flush_workspace(...)
   -> iruka_vfs.service_ops.file_api.flush_workspace(...)
-  -> iruka_vfs.mirror.checkpoint.resolve_workspace_ref_for_flush(...)
+  -> iruka_vfs.mirror.serialization.peek_workspace(...)        # nothing unsaved: return here
   -> iruka_vfs.mirror.checkpoint.run_checkpoint_cycle(...)
   -> iruka_vfs.mirror.checkpoint.flush_workspace_mirror(...)
   -> iruka_vfs.mirror.serialization / indexing / context helpers
