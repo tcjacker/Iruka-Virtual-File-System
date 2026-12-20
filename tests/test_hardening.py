@@ -610,12 +610,67 @@ class SetupLostBeforeCommitTest(unittest.TestCase):
             repositories = checkpoint.resolve_vfs_repositories()
             db.rollback()
             # Built by this process: it may still commit, so nothing is inserted behind its back.
-            self.assertEqual(checkpoint._restore_missing_rows(db, repositories, store, mirror), "")
+            with self.assertRaises(checkpoint.SetupNotCommitted):
+                checkpoint._restore_missing_rows(db, repositories, store, mirror)
             # Built by another process that still reports in: the same.
             mirror.bootstrap_owner = "another-process"
-            self.assertEqual(checkpoint._restore_missing_rows(db, repositories, store, mirror), "")
+            with self.assertRaises(checkpoint.SetupNotCommitted):
+                checkpoint._restore_missing_rows(db, repositories, store, mirror)
             self.assertEqual(self._rows(db, 32), ({}, []))
             handle.close(db)
+
+    def test_a_save_is_not_reported_while_the_setup_rows_are_missing(self) -> None:
+        """The creator is alive but its transaction was rolled back.
+
+        Updating rows that are not there changes nothing and raises nothing, so the flush
+        used to return True and mark the mirror clean with an empty database behind it.
+        """
+        from iruka_vfs import constants
+
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+        with self.SessionLocal() as db:
+            handle, store = self._uncommitted_workspace(db, 36)
+            handle.write(db, "/workspace/files/demo.txt", "changed")  # an existing file: UPDATE only
+            db.rollback()  # the request failed; this process lives on
+
+            with self.assertLogs("iruka_vfs", level="WARNING") as logs:
+                self.assertFalse(handle.flush())
+            self.assertIn("has not been committed", "\n".join(logs.output))
+            self.assertTrue(store.peek_workspace(36, tenant_key="test-tenant").dirty)
+            self.assertEqual(self._rows(db, 36), ({}, []))
+            self.assertFalse(handle.flush())  # still within the grace period
+            self.assertEqual(iruka_vfs.list_dead_letter_workspaces(), [])
+
+            # Once the rows have been missing for longer than a request can take, they are
+            # written again, whether or not the process that made them is still running.
+            with patch.object(constants, "VFS_SETUP_COMMIT_GRACE_SECONDS", 0.0):
+                with self.assertLogs("iruka_vfs.mirror.checkpoint", level="WARNING") as logs:
+                    self.assertTrue(handle.flush())
+            self.assertIn("rolled back", logs.output[0])
+            files, roots = self._rows(db, 36)
+            self.assertEqual(files, {"demo.txt": "changed", "a.md": "a"})
+            self.assertEqual(len(roots), 1)
+            after = store.peek_workspace(36, tenant_key="test-tenant")
+            self.assertEqual((after.bootstrap_owner, after.dirty), ("", False))
+            handle.write(db, "/workspace/files/demo.txt", "later")
+            self.assertTrue(handle.flush())
+            self.assertEqual(self._rows(db, 36)[0]["demo.txt"], "later")
+
+    def test_repositories_that_cannot_restore_do_not_report_a_save_either(self) -> None:
+        from iruka_vfs.mirror import checkpoint
+
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+        with self.SessionLocal() as db:
+            handle, store = self._uncommitted_workspace(db, 37)
+            handle.write(db, "/workspace/files/demo.txt", "changed")
+            db.rollback()
+            repositories = checkpoint.resolve_vfs_repositories()
+            with patch.object(type(repositories.node), "restore_nodes", None):
+                with self.assertLogs("iruka_vfs", level="WARNING"):
+                    self.assertFalse(handle.flush())
+            self.assertTrue(store.peek_workspace(37, tenant_key="test-tenant").dirty)
 
     def test_setup_that_was_committed_is_confirmed_by_the_first_checkpoint(self) -> None:
         stack = without_background_checkpoints(self.SessionLocal)

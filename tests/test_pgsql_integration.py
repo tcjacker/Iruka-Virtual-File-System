@@ -415,6 +415,47 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
 
         self._run_bounded(body)
 
+    def test_a_change_to_an_existing_file_before_the_commit_is_not_reported_saved(self) -> None:
+        # No new node, so no foreign key fails: the checkpoint only updates rows that other
+        # connections cannot see yet. That changes nothing and raises nothing, and used to
+        # pass for a save, leaving the database with the seed content for good.
+        def body() -> None:
+            with self.SessionLocal() as db:
+                workspace = self._converged_workspace(db, "runtime:uncommitted-update")
+                workspace.ensure(db, include_tree=False)
+                workspace.write(db, "/workspace/files/demo.txt", "changed")
+                with self.assertLogs("iruka_vfs", level="WARNING") as logs:
+                    self.assertFalse(workspace.flush())
+                self.assertTrue(any("has not been committed" in line for line in logs.output))
+                db.commit()
+                self.assertTrue(workspace.flush())
+                self.assertEqual(self._stored_files(int(workspace.workspace.id)), {"demo.txt": "changed"})
+
+        self._run_bounded(body)
+
+    def test_setup_rolled_back_by_a_live_process_is_written_again_after_the_grace_period(self) -> None:
+        from unittest.mock import patch
+
+        from iruka_vfs import constants
+
+        def body() -> None:
+            with self.SessionLocal() as db:
+                workspace = self._converged_workspace(db, "runtime:rolled-back")
+                workspace_id = int(workspace.workspace.id)
+                workspace.ensure(db, include_tree=False)
+                workspace.write(db, "/workspace/files/demo.txt", "changed")
+                db.rollback()  # the request failed; the process and its mirror live on
+                with self.assertLogs("iruka_vfs", level="WARNING"):
+                    self.assertFalse(workspace.flush())
+                self.assertEqual(self._stored_files(workspace_id), {})
+                with patch.object(constants, "VFS_SETUP_COMMIT_GRACE_SECONDS", 0.0):
+                    with self.assertLogs("iruka_vfs.mirror.checkpoint", level="WARNING") as logs:
+                        self.assertTrue(workspace.flush())
+                self.assertTrue(any("rolled back" in line for line in logs.output))
+                self.assertEqual(self._stored_files(workspace_id), {"demo.txt": "changed"})
+
+        self._run_bounded(body)
+
     def test_a_row_lock_held_by_the_request_times_out_instead_of_hanging(self) -> None:
         from unittest.mock import patch
 
