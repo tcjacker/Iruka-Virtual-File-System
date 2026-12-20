@@ -62,6 +62,14 @@ class EphemeralRedisFlowTest(unittest.TestCase):
         self.checkpoint = _reload("iruka_vfs.mirror.checkpoint")
         self.service = _reload("iruka_vfs.service")
         self.service._redis_client = self.redis_client
+        # A background worker left over from an earlier test may have asked for the client
+        # while the modules above were being reloaded, and been handed that test's fake,
+        # which the state module then keeps. Name this test's client in every place it is
+        # looked up, so its keys cannot end up in another test's store.
+        from iruka_vfs import runtime_state
+
+        runtime_state.redis_client = self.redis_client
+        self.service_state._redis_client = self.redis_client
 
         self.engine = create_engine(
             "sqlite+pysqlite://",
