@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Command logs of commands run before the setup commit were dropped.** A log row points at the shell session, which other connections cannot see until the request that called `ensure()` commits; the log writer's insert failed on the foreign key and the batch was thrown away, including the logs of other workspaces in it. Such logs now wait in memory and are tried again every second for up to `VFS_COMMAND_LOG_RETRY_SECONDS` (default 120, at most 2000 logs), and a batch that fails this way is written session by session, so only the logs of the missing session wait. PostgreSQL only: SQLite does not check foreign keys unless asked to.
+
+### Tests
+
+- The exit hook that lets a running checkpoint finish, and the worker handing its entry back at exit, are now covered.
+- The SQLite engines of the test suite and of `examples/standalone_sqlite_demo.py` check foreign keys.
+- No test calls the deprecated `write_file()` any more, apart from the one that checks its warning.
+
 ## 0.2.3
 
 ### Fixed

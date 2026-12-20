@@ -359,7 +359,7 @@ stop()
 
 落盘（checkpoint）用自己的数据库连接写库，后台线程和 `flush()` 都是如此。所以请求会话和落盘不能同时占着同一批行。
 
-- **`ensure()` / `bootstrap_snapshot()` 之后、执行第一条命令之前，请提交请求会话**。初始化是通过你的会话插入 workspace 的行的；在你提交之前，落盘看不到这些行（它会记录 `checkpoint postponed` 并重试；在 PostgreSQL 上，这类重试要过了 `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS`（默认 10 分钟）才开始计入死信次数），引用 shell 会话的命令日志也会被丢弃。
+- **`ensure()` / `bootstrap_snapshot()` 之后、执行第一条命令之前，请提交请求会话**。初始化是通过你的会话插入 workspace 的行的；在你提交之前，落盘看不到这些行（它会记录 `checkpoint postponed` 并重试；在 PostgreSQL 上，这类重试要过了 `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS`（默认 10 分钟）才开始计入死信次数）。引用 shell 会话的命令日志会留在内存里等提交，最长 `VFS_COMMAND_LOG_RETRY_SECONDS`（默认 120 秒），超过后丢弃并记一条 WARNING。
 - 在那之后，库不再通过你的会话写任何东西：文件变更、当前目录、访问模式都由落盘负责持久化。一个执行很多条命令的长请求不需要中途提交。
 - 在 PostgreSQL 上，落盘等待其他事务持有的行锁最多 `VFS_CHECKPOINT_DB_LOCK_TIMEOUT_MS`（默认 3000，`0` 表示不限）。超时后它会在 `iruka_vfs.mirror.checkpoint` 记录一条 `checkpoint postponed` 并稍后重试，而不是卡住整个 workspace。看到这条日志，说明有请求占着这个 workspace 的行还没提交。
 - 一次写入会把落盘排在 `VFS_CHECKPOINT_DEBOUNCE_SECONDS`（默认 0.2）之后，这个窗口内的后续写入并入同一次落盘。一阵连续写入只落盘一次，持续不断的写入也仍然每 0.2 秒落盘一次。`flush()` 立即落盘。
