@@ -15,7 +15,7 @@ from iruka_vfs.sqlalchemy_models import Base, VFSFileNode, VFSShellCommand, VFSW
 from tests import test_ephemeral_redis_flow as _redis_harness
 from tests import test_workspace_converged_api as _converged
 from tests import test_workspace_refresh as _persistent_harness
-from tests.support import without_background_checkpoints
+from tests.support import enforce_foreign_keys, without_background_checkpoints
 
 
 def _handle(workspace_id: int, files: dict[str, str] | None = None, *, row=None):
@@ -463,6 +463,7 @@ class TwoDatabasesTest(unittest.TestCase):
             future=True,
             connect_args={"check_same_thread": False},
         )
+        enforce_foreign_keys(engine)
         with engine.connect() as connection:
             connection.exec_driver_sql("PRAGMA journal_mode=WAL")
         Base.metadata.create_all(bind=engine)
@@ -799,6 +800,232 @@ class CommandLogWorkerTest(_converged.ConvergedApiTestBase):
             "the worker of the previous configuration kept running",
         )
         self.assertEqual(len(log_workers()), 1)
+
+
+class _FailingOnMissingSession:
+    """A command-log repository that fails like PostgreSQL on a session nobody committed."""
+
+    def __init__(self, missing: set[int]) -> None:
+        self.missing = missing
+        self.written: list[dict] = []
+        self.command_log = self
+
+    def bulk_insert_command_logs(self, db, payloads) -> None:
+        if any(payload["session_id"] in self.missing for payload in payloads):
+            error = RuntimeError("violates foreign key constraint")
+            error.orig = type("Orig", (), {"sqlstate": "23503"})()
+            raise error
+        self.written.extend(payloads)
+
+
+class _NoSession:
+    def rollback(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+class CommandLogBeforeCommitTest(unittest.TestCase):
+    """Logs of commands run before the setup commit wait for the session row."""
+
+    def _start_worker(self, repositories):
+        import queue
+        import threading
+
+        from iruka_vfs import runtime_state
+        from iruka_vfs.service_ops import state
+
+        log_queue: queue.Queue = queue.Queue()
+        poll = patch.object(state, "_LOG_WORKER_POLL_SECONDS", 0.02)
+        poll.start()
+        self.addCleanup(poll.stop)
+        # A queue that is not the module's own marks the worker as retired, which makes it
+        # stop; stand in as the current queue for the length of the test.
+        current = patch.object(state, "_log_queue", log_queue)
+        current.start()
+        worker = threading.Thread(
+            target=state._virtual_command_log_worker,
+            args=(repositories, runtime_state.worker_generation, log_queue, _NoSession),
+            daemon=True,
+        )
+        worker.start()
+
+        def stop() -> None:
+            current.stop()
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+
+        self.addCleanup(stop)
+        return log_queue
+
+    def _wait_for(self, condition, seconds: float = 5.0) -> bool:
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            if condition():
+                return True
+            time.sleep(0.01)
+        return condition()
+
+    def test_a_log_waits_for_its_session_and_the_others_are_written(self) -> None:
+        repositories = _FailingOnMissingSession({7})
+        log_queue = self._start_worker(repositories)
+        log_queue.put(("", {"session_id": 7, "raw_cmd": "early"}))
+        log_queue.put(("", {"session_id": 8, "raw_cmd": "other"}))
+        self.assertTrue(self._wait_for(lambda: len(repositories.written) == 1))
+        self.assertEqual(repositories.written[0]["raw_cmd"], "other")
+        time.sleep(0.1)  # several more tries, all failing
+        self.assertEqual(len(repositories.written), 1)
+
+        repositories.missing.clear()  # the request committed
+        self.assertTrue(self._wait_for(lambda: len(repositories.written) == 2))
+        self.assertEqual(repositories.written[1]["raw_cmd"], "early")
+
+    def test_a_log_whose_session_never_arrives_is_dropped_with_a_warning(self) -> None:
+        repositories = _FailingOnMissingSession({7})
+        with patch.object(constants, "VFS_COMMAND_LOG_RETRY_SECONDS", 0.1):
+            with self.assertLogs("iruka_vfs.service_ops.state", level="WARNING") as logs:
+                log_queue = self._start_worker(repositories)
+                log_queue.put(("", {"session_id": 7, "raw_cmd": "early"}))
+                self.assertTrue(self._wait_for(lambda: bool(logs.output)))
+        self.assertIn("shell session is not in the database", logs.output[0])
+        repositories.missing.clear()
+        time.sleep(0.1)
+        self.assertEqual(repositories.written, [])
+
+    def test_another_failure_is_not_retried(self) -> None:
+        class Broken(_FailingOnMissingSession):
+            def bulk_insert_command_logs(self, db, payloads) -> None:
+                self.written.append("tried")
+                raise RuntimeError("disk full")
+
+        repositories = Broken(set())
+        with self.assertLogs("iruka_vfs.service_ops.state", level="WARNING") as logs:
+            log_queue = self._start_worker(repositories)
+            log_queue.put(("", {"session_id": 7, "raw_cmd": "x"}))
+            self.assertTrue(self._wait_for(lambda: bool(logs.output)))
+            time.sleep(0.1)
+        self.assertEqual(repositories.written, ["tried"])
+        self.assertIn("disk full", logs.output[0])
+
+
+class CheckpointExitHookTest(unittest.TestCase):
+    """At interpreter exit a checkpoint that is being written is allowed to finish."""
+
+    def setUp(self) -> None:
+        from iruka_vfs import runtime_state
+
+        self.runtime_state = runtime_state
+        # Left set, the flag would stop every checkpoint worker started by later tests.
+        self.addCleanup(runtime_state.checkpoint_exiting.clear)
+
+    def _hook_in_thread(self):
+        import threading
+
+        from iruka_vfs.mirror import checkpoint
+
+        finished = threading.Event()
+
+        def run() -> None:
+            checkpoint._finish_checkpoint_work_at_exit()
+            finished.set()
+
+        threading.Thread(target=run, daemon=True).start()
+        return finished
+
+    def test_the_hook_waits_for_a_checkpoint_in_progress(self) -> None:
+        import threading
+
+        from iruka_vfs.mirror import checkpoint
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def worker() -> None:
+            with checkpoint._announced_work():
+                entered.set()
+                release.wait(5)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.assertTrue(entered.wait(5))
+        with patch.object(constants, "VFS_CHECKPOINT_EXIT_WAIT_SECONDS", 5.0):
+            finished = self._hook_in_thread()
+            self.assertFalse(finished.wait(0.2), "the hook returned while a checkpoint was being written")
+            self.assertTrue(self.runtime_state.checkpoint_exiting.is_set())
+            release.set()
+            self.assertTrue(finished.wait(5))
+
+    def test_the_hook_gives_up_after_the_configured_wait(self) -> None:
+        import threading
+
+        from iruka_vfs.mirror import checkpoint
+
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def worker() -> None:
+            with checkpoint._announced_work():
+                entered.set()
+                release.wait(5)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.assertTrue(entered.wait(5))
+        with patch.object(constants, "VFS_CHECKPOINT_EXIT_WAIT_SECONDS", 0.1):
+            started = time.time()
+            self.assertTrue(self._hook_in_thread().wait(5))
+        self.assertLess(time.time() - started, 2.0)
+
+    def test_the_hook_returns_at_once_when_nothing_is_being_written(self) -> None:
+        with patch.object(constants, "VFS_CHECKPOINT_EXIT_WAIT_SECONDS", 5.0):
+            started = time.time()
+            self.assertTrue(self._hook_in_thread().wait(5))
+        self.assertLess(time.time() - started, 1.0)
+
+    def test_the_hook_is_registered_once(self) -> None:
+        from iruka_vfs.mirror import checkpoint
+
+        with patch.object(self.runtime_state, "checkpoint_exit_hook_registered", False):
+            with patch("atexit.register") as register:
+                checkpoint._register_exit_hook()
+                checkpoint._register_exit_hook()
+        register.assert_called_once_with(checkpoint._finish_checkpoint_work_at_exit)
+
+
+class ExitingWorkerTest(_converged.ConvergedApiTestBase):
+    def test_a_worker_told_to_exit_hands_its_entry_back(self) -> None:
+        from iruka_vfs import runtime_state
+        from iruka_vfs.mirror import checkpoint
+
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+        handle = self._handle(1431, {"/workspace/files/demo.txt": "one"})
+        with self.SessionLocal() as db:
+            handle.write(db, "/workspace/files/demo.txt", "two")
+            store = checkpoint.get_workspace_state_store()
+            popped: list = []
+            requeued: list = []
+            original_pop = store.pop_checkpoint
+
+            def pop_then_exit(timeout_seconds=1):
+                ref = original_pop(timeout_seconds=0)
+                if ref:
+                    popped.append(ref)
+                    runtime_state.checkpoint_exiting.set()  # the interpreter starts to exit now
+                return ref
+
+            self.addCleanup(runtime_state.checkpoint_exiting.clear)
+            with patch.object(store, "pop_checkpoint", pop_then_exit), patch.object(
+                store, "requeue_checkpoint", requeued.append
+            ), patch.object(checkpoint, "_process_checkpoint_entry") as process, patch.object(
+                runtime_state, "workspace_checkpoint_session_maker", self.SessionLocal
+            ):
+                checkpoint.workspace_checkpoint_worker(runtime_state.worker_generation)
+            runtime_state.checkpoint_exiting.clear()
+            self.assertEqual(len(popped), 1)
+            self.assertEqual(requeued, popped)
+            process.assert_not_called()
+            self.assertTrue(handle.flush())
 
 
 class RedisReadReuseTest(unittest.TestCase):

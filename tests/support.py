@@ -218,3 +218,12 @@ def without_background_checkpoints(session_maker):
         stack.enter_context(patch.object(module, "ensure_workspace_checkpoint_worker", lambda *args, **kwargs: None))
     runtime_state.workspace_checkpoint_session_maker = session_maker
     return stack
+
+
+def enforce_foreign_keys(engine) -> None:
+    """Make SQLite check foreign keys, as PostgreSQL does. Call before the first connection."""
+    from sqlalchemy import event
+
+    @event.listens_for(engine, "connect")
+    def _on_connect(dbapi_connection, _record) -> None:
+        dbapi_connection.execute("PRAGMA foreign_keys=ON")

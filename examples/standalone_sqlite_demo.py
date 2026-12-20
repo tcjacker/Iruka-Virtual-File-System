@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, create_engine
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -179,6 +179,13 @@ def main() -> None:
     # of their own, so they would each see an empty database.
     database_dir = tempfile.TemporaryDirectory()
     engine = create_engine(f"sqlite+pysqlite:///{database_dir.name}/demo.db", future=True)
+
+    # SQLite ignores foreign keys unless told otherwise, on every connection. With them on,
+    # a write in the wrong order fails here the way it would on PostgreSQL.
+    @event.listens_for(engine, "connect")
+    def _enforce_foreign_keys(dbapi_connection, _record) -> None:
+        dbapi_connection.execute("PRAGMA foreign_keys=ON")
+
     with engine.connect() as connection:
         connection.exec_driver_sql("PRAGMA journal_mode=WAL")  # readers do not block the writer
     Base.metadata.create_all(bind=engine)

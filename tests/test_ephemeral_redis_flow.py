@@ -14,6 +14,7 @@ from iruka_vfs.dependencies import VFSDependencies, configure_vfs_dependencies
 from iruka_vfs.runtime_seed import RuntimeSeed
 from iruka_vfs.sqlalchemy_models import Base, VFSFileNode, VFSShellCommand, VFSShellSession, VFSWorkspace
 from tests.support import InMemoryRedis
+from tests.support import enforce_foreign_keys
 from tests.support import without_background_checkpoints as _no_background_checkpoints
 
 
@@ -77,6 +78,7 @@ class EphemeralRedisFlowTest(unittest.TestCase):
             connect_args={"check_same_thread": False},
             poolclass=StaticPool,
         )
+        enforce_foreign_keys(self.engine)
         Base.metadata.create_all(bind=self.engine)
         self.SessionLocal = sessionmaker(bind=self.engine, autoflush=False, autocommit=False, class_=Session)
 
@@ -218,7 +220,7 @@ class EphemeralRedisFlowTest(unittest.TestCase):
             )
 
             workspace.ensure(db)
-            workspace.write_file(db, "/workspace/files/demo.txt", "host-updated", overwrite=True)
+            workspace.write(db, "/workspace/files/demo.txt", "host-updated")
 
             self.assertEqual(workspace.read_file(db, "/workspace/files/demo.txt"), "host-updated")
 
@@ -254,14 +256,12 @@ class EphemeralRedisFlowTest(unittest.TestCase):
             )
 
             workspace.ensure(db)
-            conflict = workspace.write_file(db, "/workspace/files/demo.txt", "host-updated")
-            self.assertFalse(conflict["ok"])
-            self.assertTrue(conflict["conflict"])
-            self.assertEqual(conflict["reason"], "already_exists")
+            with self.assertRaisesRegex(FileExistsError, "/workspace/files/demo.txt"):
+                workspace.write(db, "/workspace/files/demo.txt", "host-updated", overwrite=False)
             self.assertEqual(workspace.read_file(db, "/workspace/files/demo.txt"), "hello")
 
-            written = workspace.write_file(db, "/workspace/files/demo.txt", "host-updated", overwrite=True)
-            self.assertTrue(written["ok"])
+            written = workspace.write(db, "/workspace/files/demo.txt", "host-updated")
+            self.assertFalse(written["created"])
             self.assertEqual(workspace.read_file(db, "/workspace/files/demo.txt"), "host-updated")
 
     def test_append_during_agent_session_and_close_in_redis_mode(self) -> None:

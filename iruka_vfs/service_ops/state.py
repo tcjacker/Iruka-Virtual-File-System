@@ -4,6 +4,7 @@ import logging
 import queue
 import sys
 import threading
+import time
 from collections import deque
 from types import SimpleNamespace
 from typing import Any
@@ -36,6 +37,7 @@ _log_queue: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue(maxsize=5000)
 _log_worker_started = False
 _log_worker_generation = -1
 _LOG_WORKER_POLL_SECONDS = 1.0
+_LOG_WAITING_MAX = 2000
 _ephemeral_command_lock = threading.Lock()
 _ephemeral_command_id = 1_000_000_000
 _ephemeral_patch_lock = threading.Lock()
@@ -115,14 +117,107 @@ def enqueue_virtual_command_log(payload: dict[str, Any], scope_key: str | None =
         return
 
 
+def _session_not_visible(exc: BaseException) -> bool:
+    """PostgreSQL 23503: the shell session a log row points at is not in the database (yet)."""
+    return str(getattr(getattr(exc, "orig", None), "sqlstate", "") or "") == "23503"
+
+
+def _insert_command_logs(repositories, session_maker, payloads: list[dict[str, Any]]) -> BaseException | None:
+    db = session_maker()
+    try:
+        repositories.command_log.bulk_insert_command_logs(db, payloads)
+        return None
+    except Exception as exc:
+        db.rollback()
+        return exc
+    finally:
+        db.close()
+
+
+def _write_command_logs(repositories, session_maker, payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Insert the logs; return the ones whose shell session is not in the database yet.
+
+    The session row is created by the request that set the workspace up. Commands run
+    before that request commits are logged against a row no other connection can see, and
+    the insert fails on the foreign key. Those logs are kept and tried again; one failing
+    session must not take the logs of the others in the batch with it, so after such a
+    failure each session is written on its own.
+    """
+    exc = _insert_command_logs(repositories, session_maker, payloads)
+    if exc is None:
+        return []
+    if not _session_not_visible(exc):
+        logger.warning("dropped %s command log(s): %s: %s", len(payloads), type(exc).__name__, str(exc)[:300])
+        return []
+    by_session: dict[Any, list[dict[str, Any]]] = {}
+    for payload in payloads:
+        by_session.setdefault(payload.get("session_id"), []).append(payload)
+    if len(by_session) == 1:
+        return payloads
+    waiting: list[dict[str, Any]] = []
+    for group in by_session.values():
+        exc = _insert_command_logs(repositories, session_maker, group)
+        if exc is None:
+            continue
+        if _session_not_visible(exc):
+            waiting.extend(group)
+        else:
+            logger.warning("dropped %s command log(s): %s: %s", len(group), type(exc).__name__, str(exc)[:300])
+    return waiting
+
+
 def _virtual_command_log_worker(repositories, generation: int, log_queue, default_session_maker) -> None:
+    from iruka_vfs import constants
+
+    # (first failure, scope, payload) of logs waiting for their session row to be committed.
+    waiting: deque[tuple[float, str, dict[str, Any]]] = deque()
+
+    def retired() -> bool:
+        return runtime_state.worker_generation != generation or log_queue is not _log_queue
+
+    def write(entries: list[tuple[float, str, dict[str, Any]]]) -> None:
+        is_retired = retired()
+        by_scope: dict[str, list[tuple[float, dict[str, Any]]]] = {}
+        for first_failed, scope_key, payload in entries:
+            by_scope.setdefault(scope_key, []).append((first_failed, payload))
+        keep_seconds = float(constants.VFS_COMMAND_LOG_RETRY_SECONDS)
+        for scope_key, items in by_scope.items():
+            session_maker = (None if is_retired else _log_session_makers.get(scope_key)) or default_session_maker
+            first_seen = {id(payload): first_failed for first_failed, payload in items}
+            not_written = _write_command_logs(repositories, session_maker, [payload for _, payload in items])
+            now = time.time()
+            expired = 0
+            for payload in not_written:
+                first_failed = first_seen[id(payload)] or now
+                if is_retired or now - first_failed >= keep_seconds or len(waiting) >= _LOG_WAITING_MAX:
+                    expired += 1
+                else:
+                    waiting.append((first_failed, scope_key, payload))
+            if expired:
+                logger.warning(
+                    "dropped %s command log(s): their shell session is not in the database. The request "
+                    "that set the workspace up did not commit within %s seconds, or was rolled back.",
+                    expired,
+                    keep_seconds,
+                )
+
+    def retry_waiting() -> None:
+        nonlocal next_retry
+        next_retry = time.time() + _LOG_WORKER_POLL_SECONDS
+        if waiting:
+            again = list(waiting)
+            waiting.clear()
+            write(again)
+
+    next_retry = 0.0
     while True:
         try:
             first = log_queue.get(timeout=_LOG_WORKER_POLL_SECONDS)
         except queue.Empty:
+            retry_waiting()
             # Retired by configure_vfs_dependencies (or by a reload of this module): a newer
             # worker owns a newer queue, and this one has nothing left to write.
-            if runtime_state.worker_generation != generation or log_queue is not _log_queue:
+            if retired() and not waiting:
                 return
             continue
         batch = [first]
@@ -131,22 +226,9 @@ def _virtual_command_log_worker(repositories, generation: int, log_queue, defaul
                 batch.append(log_queue.get_nowait())
             except queue.Empty:
                 break
-        retired = runtime_state.worker_generation != generation or log_queue is not _log_queue
-        by_scope: dict[str, list[dict[str, Any]]] = {}
-        for scope_key, payload in batch:
-            by_scope.setdefault(scope_key, []).append(payload)
-        for scope_key, payloads in by_scope.items():
-            session_maker = (None if retired else _log_session_makers.get(scope_key)) or default_session_maker
-            db = session_maker()
-            try:
-                repositories.command_log.bulk_insert_command_logs(db, payloads)
-            except Exception as exc:
-                db.rollback()
-                logger.warning(
-                    "dropped %s command log(s): %s: %s", len(payloads), type(exc).__name__, str(exc)[:300]
-                )
-            finally:
-                db.close()
+        write([(0.0, scope_key, payload) for scope_key, payload in batch])
+        if time.time() >= next_retry:
+            retry_waiting()
 
 
 def next_ephemeral_command_id() -> int:

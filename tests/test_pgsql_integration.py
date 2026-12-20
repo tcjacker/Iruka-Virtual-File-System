@@ -433,6 +433,40 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
 
         self._run_bounded(body)
 
+    def test_commands_run_before_the_commit_are_logged_once_it_is_made(self) -> None:
+        # The log row points at the shell session, which other connections cannot see until
+        # the request commits. The log worker used to drop such a log on the foreign key.
+        import time
+
+        def logged(workspace_id: int) -> list[str]:
+            with self.SessionLocal() as other:
+                return list(
+                    other.scalars(
+                        select(VFSShellCommand.raw_cmd)
+                        .join(VFSShellSession, VFSShellSession.id == VFSShellCommand.session_id)
+                        .where(VFSShellSession.workspace_id == workspace_id)
+                        .order_by(VFSShellCommand.id)
+                    )
+                )
+
+        def body() -> None:
+            with self.SessionLocal() as db:
+                workspace = self._converged_workspace(db, "runtime:log-before-commit")
+                workspace_id = int(workspace.workspace.id)
+                workspace.ensure(db, include_tree=False)
+                with self.assertLogs("iruka_vfs", level="WARNING"):  # the mode switch cannot save yet
+                    workspace.run(db, "cat /workspace/files/demo.txt")
+                time.sleep(2.5)  # the worker has tried, and failed on the foreign key
+                self.assertEqual(logged(workspace_id), [])
+                db.commit()
+                deadline = time.time() + 10
+                while time.time() < deadline and not logged(workspace_id):
+                    time.sleep(0.2)
+                self.assertEqual(logged(workspace_id), ["cat /workspace/files/demo.txt"])
+                workspace.flush()
+
+        self._run_bounded(body)
+
     def test_setup_rolled_back_by_a_live_process_is_written_again_after_the_grace_period(self) -> None:
         from unittest.mock import patch
 

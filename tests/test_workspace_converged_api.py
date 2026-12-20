@@ -975,7 +975,10 @@ class DeprecationTest(ConvergedApiTestBase):
             handle.enter_host_mode(db)
             with self.assertWarnsRegex(DeprecationWarning, r"write_file\(\) is deprecated"):
                 conflict = handle.write_file(db, "/workspace/files/demo.txt", "x")
-            self.assertFalse(conflict.get("ok", False))
+            self.assertFalse(conflict["ok"])
+            self.assertTrue(conflict["conflict"])
+            self.assertEqual(conflict["reason"], "already_exists")
+            self.assertTrue(conflict["requires_confirmation"])
             with self.assertWarnsRegex(DeprecationWarning, r"tree\(\) is deprecated"):
                 self.assertIn("demo.txt", handle.tree(db))
 

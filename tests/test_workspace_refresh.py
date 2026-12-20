@@ -17,6 +17,7 @@ from iruka_vfs import (
     create_workspace,
 )
 from iruka_vfs.sqlalchemy_models import Base, VFSFileNode, VFSWorkspace
+from tests.support import enforce_foreign_keys
 
 
 def _reload(module_name: str):
@@ -61,6 +62,7 @@ class WorkspaceRefreshTest(unittest.TestCase):
             connect_args={"check_same_thread": False},
             poolclass=StaticPool,
         )
+        enforce_foreign_keys(self.engine)
         Base.metadata.create_all(bind=self.engine)
         self.SessionLocal = sessionmaker(bind=self.engine, autoflush=False, autocommit=False, class_=Session)
     def tearDown(self) -> None:
@@ -216,7 +218,7 @@ class WorkspaceRefreshTest(unittest.TestCase):
             )
 
             workspace.ensure(db)
-            workspace.write_file(db, "/workspace/files/demo.txt", "host-updated", overwrite=True)
+            workspace.write(db, "/workspace/files/demo.txt", "host-updated")
 
             self.assertTrue(workspace.flush())
 
