@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A save could be reported while nothing was in the database.** As long as the transaction that set a workspace up was not committed, or after it was rolled back with the process still running, a checkpoint of changes to existing files updated rows that were not there. That changes nothing and raises nothing, so `flush()` returned `True` and the mirror was marked clean. The change then never reached the database, even after the commit, until the same file was written again. A checkpoint now checks that the rows exist before it writes: while they are missing `flush()` returns `False`, the changes stay unsaved, and the checkpoint is retried without counting as a failure (logged once at WARNING). This also happened in the ordinary order `ensure` → write → commit when the background checkpoint ran before the commit.
+- **Setup rolled back by a process that keeps running is written again.** Until now only a creator that had stopped reporting in was covered. Rows still missing `VFS_SETUP_COMMIT_GRACE_SECONDS` (default 60) after a checkpoint first missed them are written again from the mirror, under the ids already in use. A transaction that is in fact still open holds the same primary keys, so the insert fails instead of duplicating the tree.
+
+### Upgrading
+
+- `flush()` before the commit that follows `ensure()` / `bootstrap_snapshot()` now returns `False` in every case, not only when new files were created. Commit first, then flush.
+- Repositories without `restore_nodes` / `restore_session` cannot recover a rolled-back setup; `flush()` then keeps returning `False` with the reason in the log, instead of `True`.
+
 ## 0.2.2
 
 ### Fixed

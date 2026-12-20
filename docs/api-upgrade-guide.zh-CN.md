@@ -254,4 +254,4 @@ for entry in iruka_vfs.list_dead_letter_workspaces():
 
 `NodeRepository` 新增 `bulk_create_nodes(db, *, tenant_key, workspace_id, payloads)`。内置的 SQLAlchemy、PostgreSQL 和内存仓储都已实现。宿主自带的仓储没有这个方法也能工作：`bootstrap_snapshot` 会退回到逐个调用 `create_node`。
 
-`NodeRepository` 可以提供 `restore_nodes(db, *, tenant_key, workspace_id, payloads)`，`SessionRepository` 可以提供 `restore_session(db, *, session_id, tenant_key, workspace_id, cwd_node_id)`。两者都按给定的 id 插入行（每个 payload 里的 `node_id`），父节点所在的调用先于子节点。它们用于把创建者在提交前退出的 workspace 重新写入数据库（见 README 的"多个进程"）。SQLAlchemy 和 PostgreSQL 仓储已实现；仓储没有这两个方法时，这类 workspace 和以前一样无法保存。
+`NodeRepository` 可以提供 `restore_nodes(db, *, tenant_key, workspace_id, payloads)`，`SessionRepository` 可以提供 `restore_session(db, *, session_id, tenant_key, workspace_id, cwd_node_id)`。两者都按给定的 id 插入行（每个 payload 里的 `node_id`），父节点所在的调用先于子节点。它们用于把初始化被回滚、或创建者在提交前退出的 workspace 重新写入数据库（见 README 的"多个进程"）。SQLAlchemy 和 PostgreSQL 仓储已实现；仓储没有这两个方法时，这类 workspace 无法保存：`flush()` 返回 `False` 并在日志里说明原因。

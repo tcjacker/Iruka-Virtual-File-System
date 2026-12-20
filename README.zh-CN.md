@@ -417,6 +417,7 @@ for entry in iruka_vfs.list_dead_letter_workspaces():
 - 进程第一次遇到某个 workspace 时，直接使用 Redis 里正在用的镜像，不会用数据库内容重建它。
 - 多个进程同时初始化同一个新 workspace 时只会建一次：第一个进程持有 workspace 锁构建镜像，其余进程等待（最长 `VFS_BOOTSTRAP_LOCK_WAIT_SECONDS`，默认 120 秒）后直接使用。
 - 如果初始化 workspace 的进程在提交前崩溃，它写的行会被回滚，而镜像还在。等该进程不再报到（`VFS_PROCESS_HEARTBEAT_SECONDS`，默认 10 秒，连续三次未报到）之后，下一次落盘会按镜像内容把这些行重新写入。在此之前 `flush()` 返回 `False`。
+- 如果初始化 workspace 的事务被回滚而进程继续运行，这些行缺失超过 `VFS_SETUP_COMMIT_GRACE_SECONDS`（默认 60 秒）后会被重新写入。行缺失期间（包括正常情况下提交之前）`flush()` 返回 `False`：请在 `ensure()` 之后先提交，再落盘。
 - 进程崩溃后，它还没保存的修改由别的进程保存。落盘逾期超过 `VFS_CHECKPOINT_ORPHAN_SECONDS`（默认 15 秒）的 workspace 会被任意一个后台线程放回队列；设为 `0` 关闭这项检查。
 - 解释器正常退出时，后台线程最多有 `VFS_CHECKPOINT_EXIT_WAIT_SECONDS`（默认 5 秒）写完手头的落盘，不会把 workspace 锁留到过期。被强杀的进程做不到这一点，它的锁要等 `VFS_REDIS_LOCK_TIMEOUT_SECONDS` 过期。
 - `flush()` 通过调用方所在进程自己的数据库连接写入。还没有用该数据库的会话做过任何 workspace 调用的进程需要传入会话：`workspace.flush(db)`。不会通过 `db` 写入任何内容，它只用来确定是哪个数据库。不传时 `flush()` 在这种进程里返回 `False`，并在日志里说明原因。
