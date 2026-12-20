@@ -214,7 +214,7 @@ VirtualWorkspace.run(...)
   -> runtime.executor.run_command_chain(...)
   -> service.set_workspace_access_mode(mode="host")
 
-VirtualWorkspace.flush()
+VirtualWorkspace.flush(db=None)
   -> service.flush_workspace(...)
   -> service_ops.file_api.flush_workspace(...)
   -> mirror.serialization.peek_workspace(...)        # nothing unsaved: return here
@@ -414,9 +414,11 @@ for entry in iruka_vfs.list_dead_letter_workspaces():
 Several processes may share one Redis and one database (the `persistent` profile). Each runs its own checkpoint worker; they take workspaces from one queue.
 
 - A process that meets a workspace for the first time uses the mirror that is live in Redis as it is. It does not rebuild it from the database.
+- Processes that set up one new workspace at the same moment do it once: the first builds the mirror under the workspace lock, the others wait (up to `VFS_BOOTSTRAP_LOCK_WAIT_SECONDS`, default 120) and use it.
+- If the process that set a workspace up dies before committing, its rows are rolled back while the mirror lives on. Once that process has stopped reporting in (`VFS_PROCESS_HEARTBEAT_SECONDS`, default 10; three missed beats), the next checkpoint writes the rows again from the mirror. Until then `flush()` returns `False`.
 - If a process dies, another one saves the changes it had not saved yet. A workspace whose checkpoint is more than `VFS_CHECKPOINT_ORPHAN_SECONDS` (default 15) overdue is put back into the queue by any worker; `0` turns that off.
 - At a normal interpreter exit the worker gets up to `VFS_CHECKPOINT_EXIT_WAIT_SECONDS` (default 5) to finish the checkpoint it is writing, so it does not leave the workspace locked until the lock expires. A killed process cannot do that; its lock runs out after `VFS_REDIS_LOCK_TIMEOUT_SECONDS`.
-- `flush()` writes through the calling process's own database connection, so it only works in a process that has called `ensure()` (or any other workspace call) with a session on that database.
+- `flush()` writes through the calling process's own database connection. A process that has made no workspace call with a session on that database yet passes one: `workspace.flush(db)`. Nothing is written through `db`; it only tells which database. Without it `flush()` returns `False` there and logs why.
 - The host still serializes calls on one workspace. `append` is the one call meant to run alongside an agent turn, from any process.
 
 ### More than one database

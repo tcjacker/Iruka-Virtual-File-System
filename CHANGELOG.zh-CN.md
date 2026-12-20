@@ -1,5 +1,18 @@
 # 变更日志
 
+## 未发布
+
+### 修复
+
+- **多个进程同时初始化同一个新 workspace 时会各建一套。** 每个进程都看到镜像不存在，各自在数据库里建目录树和 shell 会话，最后写入的镜像覆盖其余几份以及已写进去的内容。4 个进程会在数据库里留下 4 套目录树、4 个会话，并丢失若干行。`ensure` 和 `bootstrap_snapshot` 现在在构建镜像期间持有 workspace 锁；其余进程等待（最长 `VFS_BOOTSTRAP_LOCK_WAIT_SECONDS`，默认 120 秒，超时抛 `TimeoutError`），然后直接使用已建好的镜像。
+- **创建者在提交前退出的 workspace 永远无法保存。** 它的镜像仍在 Redis 里，接管的进程读写都正常，但镜像指向的行已被回滚，每次落盘都失败。镜像现在会记下构建它的进程，直到某次落盘在数据库里看到了这些行。如果行不存在、该进程也不再报到（`VFS_PROCESS_HEARTBEAT_SECONDS`，默认 10 秒，连续三次未报到视为已退出），落盘会按镜像内容、沿用原有 id 把这些行重新写入。需要仓储提供 `restore_nodes` / `restore_session`（SQLAlchemy 和 PostgreSQL 仓储已提供）。
+- **新目录里的新文件超过一批落盘的数量（64）时永远无法保存。** 每批先取最新的节点，新目录始终排不进和它的文件同一批，每次落盘都以 "flush could not remap temporary parent ids" 失败。现在每批先写新目录，再写目录里的内容。
+
+### 变更
+
+- `workspace.flush(db)` 可以传入请求的会话。还没有做过其他 workspace 调用的进程（只负责保存的 worker）现在也能落盘；此前 `flush()` 在这种进程里不声不响地返回 `False`。
+- `flush()` 返回 `False` 时，会在 `iruka_vfs.service_ops.file_api` 上记录一条说明原因的 WARNING。
+
 ## 0.2.1
 
 ### 从 0.2.0 升级

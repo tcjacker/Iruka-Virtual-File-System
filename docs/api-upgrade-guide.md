@@ -253,3 +253,5 @@ These limits change behaviour for existing hosts: a write past 8 MiB that used t
 `WorkspaceRepository` may offer `purge_workspace(db, *, workspace_id, tenant_key)`. Only the in-memory repository does; `close` treats a repository without it as durable and flushes instead of purging.
 
 `NodeRepository` gained `bulk_create_nodes(db, *, tenant_key, workspace_id, payloads)`. The built-in SQLAlchemy, PostgreSQL, and in-memory repositories implement it. A host-supplied repository without it still works: `bootstrap_snapshot` falls back to `create_node` per node.
+
+`NodeRepository` may offer `restore_nodes(db, *, tenant_key, workspace_id, payloads)` and `SessionRepository` `restore_session(db, *, session_id, tenant_key, workspace_id, cwd_node_id)`. Both insert rows under ids that are given (`node_id` in each payload), parents in an earlier call than their children. They are used to write a workspace again whose creator ended before committing (see "More than one process" in the README). The SQLAlchemy and PostgreSQL repositories implement them; with a repository that has neither, such a workspace stays unsaved as before.

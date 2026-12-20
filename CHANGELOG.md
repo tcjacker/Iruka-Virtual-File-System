@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Several processes setting up one new workspace at the same moment each built it.** Every one of them saw no mirror, created the tree and a shell session in the database, and the mirror stored last replaced the others together with what had been written to them. Four processes left four trees and four sessions in the database and lost lines. `ensure` and `bootstrap_snapshot` now hold the workspace lock while they build the mirror; the others wait (up to `VFS_BOOTSTRAP_LOCK_WAIT_SECONDS`, default 120, then `TimeoutError`) and use the mirror that was built.
+- **A workspace whose creator ended before committing could never be saved.** Its mirror stayed live in Redis and worked for whoever took it over, but pointed at rows that had been rolled back, so every checkpoint failed. The mirror now names the process that built it until a checkpoint has seen its rows in the database. If the rows are missing and that process no longer reports in (`VFS_PROCESS_HEARTBEAT_SECONDS`, default 10; gone after three missed beats), the checkpoint writes them again from the mirror, under the ids already in use. Needs repositories with `restore_nodes` / `restore_session` (the SQLAlchemy and PostgreSQL ones have them).
+- **A new directory holding more new files than one checkpoint batch (64) could never be saved.** The batch took the newest nodes first, so the directory never arrived in a batch with its files and each checkpoint failed with "flush could not remap temporary parent ids". Batches now put new directories before their contents.
+
+### Changed
+
+- `workspace.flush(db)` accepts the request session. A process that has made no other workspace call yet (a worker that only saves) can now flush; before, `flush()` returned `False` there without a word.
+- A `flush()` that returns `False` logs a WARNING with the reason on `iruka_vfs.service_ops.file_api`.
+
 ## 0.2.1
 
 ### Upgrading from 0.2.0
