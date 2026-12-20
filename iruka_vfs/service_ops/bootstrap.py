@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -100,51 +102,158 @@ def ensure_virtual_workspace(
     set_active_workspace_tenant(tenant_key)
     set_active_workspace_scope(scope_key)
     try:
-        # Only whether the mirror is still there matters here, not its contents.
-        mirror = peek_workspace(
-            workspace.id,
-            tenant_key=tenant_key,
-            scope_key=scope_key,
-        )
-        cached = get_cached_workspace_state(scope_key, workspace.id)
-        if mirror and not cached and getattr(mirror, "session_id", None) is not None:
-            # The mirror is live in the state store but this process has not seen it: another
-            # process created it, or this one restarted. The store is the source of truth and
-            # may hold changes the repository does not have yet, so use it as it is. Building
-            # a new mirror from the repository here would overwrite those changes and the
-            # access mode.
-            cached = {"workspace_id": workspace.id, "session_id": int(mirror.session_id)}
-            set_cached_workspace_state(scope_key, workspace.id, cached)
-        if cached and mirror:
-            if include_tree:
-                cached["tree"] = render_virtual_tree(db, workspace.id)
-            return cached
-
-        root = get_or_create_root(db, workspace.id)
-        get_or_create_child_dir(db, workspace.id, root.id, "workspace")
-
-        for path, content in workspace_seed.workspace_files.items():
-            seed_workspace_file(
-                db,
-                workspace.id,
-                path,
-                content,
-                op="sync_from_workspace_files",
-                overwrite_existing=False,
+        live = _use_live_mirror(db, workspace, tenant_key=tenant_key, scope_key=scope_key, include_tree=include_tree)
+        if live is not None:
+            return live
+        with _workspace_bootstrap_lock(int(workspace.id), tenant_key, scope_key):
+            # Another process may have built the mirror while this one waited for the lock.
+            live = _use_live_mirror(
+                db, workspace, tenant_key=tenant_key, scope_key=scope_key, include_tree=include_tree
             )
+            if live is not None:
+                return live
 
-        return _finalize_workspace_bootstrap(
-            db,
-            workspace,
-            workspace_seed,
-            tenant_key=tenant_key,
-            scope_key=scope_key,
-            persistence_binding=persistence_binding,
-            include_tree=include_tree,
-        )
+            root = get_or_create_root(db, workspace.id)
+            get_or_create_child_dir(db, workspace.id, root.id, "workspace")
+
+            for path, content in workspace_seed.workspace_files.items():
+                seed_workspace_file(
+                    db,
+                    workspace.id,
+                    path,
+                    content,
+                    op="sync_from_workspace_files",
+                    overwrite_existing=False,
+                )
+                _keep_bootstrap_lock(int(workspace.id), tenant_key, scope_key)
+
+            return _finalize_workspace_bootstrap(
+                db,
+                workspace,
+                workspace_seed,
+                tenant_key=tenant_key,
+                scope_key=scope_key,
+                persistence_binding=persistence_binding,
+                include_tree=include_tree,
+            )
     finally:
         set_active_workspace_tenant(None)
         set_active_workspace_scope(None)
+
+
+def _use_live_mirror(
+    db: Session, workspace: Any, *, tenant_key: str, scope_key: str, include_tree: bool
+) -> dict[str, Any] | None:
+    """The workspace's state if its mirror is live in the state store, else None."""
+    # Only whether the mirror is still there matters here, not its contents.
+    mirror = peek_workspace(workspace.id, tenant_key=tenant_key, scope_key=scope_key)
+    cached = get_cached_workspace_state(scope_key, workspace.id)
+    if mirror and not cached and getattr(mirror, "session_id", None) is not None:
+        # The mirror is live in the state store but this process has not seen it: another
+        # process created it, or this one restarted. The store is the source of truth and
+        # may hold changes the repository does not have yet, so use it as it is. Building
+        # a new mirror from the repository here would overwrite those changes and the
+        # access mode.
+        cached = {"workspace_id": workspace.id, "session_id": int(mirror.session_id)}
+        set_cached_workspace_state(scope_key, workspace.id, cached)
+        _queue_restore_if_rows_lost(db, mirror)
+    if not (cached and mirror):
+        return None
+    if include_tree:
+        cached["tree"] = render_virtual_tree(db, workspace.id)
+    return cached
+
+
+def _name_bootstrap_owner(mirror) -> None:
+    """Record which process built the mirror, while its rows may still be uncommitted."""
+    from iruka_vfs import runtime_state
+    from iruka_vfs.mirror.checkpoint import announce_process_alive
+
+    mirror.bootstrap_owner = runtime_state.process_id
+    announce_process_alive()
+
+
+def _queue_restore_if_rows_lost(db: Session, peek) -> None:
+    """A mirror whose creator died before committing has nothing behind it in the database.
+
+    With changes pending, the next checkpoint finds that out and writes the rows again.
+    Without any, no checkpoint would ever run, so mark the mirror as having work to do.
+    """
+    from iruka_vfs.mirror.checkpoint import bootstrap_rows_lost
+    from iruka_vfs.mirror.mutation import mutate_workspace_mirror
+    from iruka_vfs.service_ops.state import get_workspace_state_store
+
+    if peek.dirty or not bootstrap_rows_lost(db, _repositories(), get_workspace_state_store(), peek):
+        return
+
+    def mark(mirror):
+        mirror.dirty_workspace_metadata = True
+        return None, True
+
+    mutate_workspace_mirror(
+        int(peek.ref.workspace_id),
+        tenant_key=peek.ref.tenant_key,
+        scope_key=peek.ref.scope_key,
+        mutate=mark,
+        metadata_only=True,
+    )
+
+
+def _bootstrap_ref_key(workspace_id: int, tenant_key: str, scope_key: str):
+    from iruka_vfs.service_ops.state import get_workspace_state_store
+
+    store = get_workspace_state_store()
+    ref = store.workspace_ref(workspace_id=int(workspace_id), tenant_key=tenant_key, scope_key=scope_key)
+    return store, ref, (ref.tenant_key, int(ref.workspace_id), ref.scope_key)
+
+
+@contextmanager
+def _workspace_bootstrap_lock(workspace_id: int, tenant_key: str, scope_key: str):
+    """Hold the workspace lock while the mirror is built.
+
+    Without it, processes that start on one new workspace at the same moment each see no
+    mirror, each create the tree and a shell session in the database, and the mirror
+    published last replaces the others together with whatever was written to them.
+    """
+    from iruka_vfs import constants
+    from iruka_vfs.mirror.mutation import _LOCKED_WORKSPACE_REFS, mark_workspace_lock_held, release_workspace_lock
+
+    store, ref, ref_key = _bootstrap_ref_key(workspace_id, tenant_key, scope_key)
+    if ref_key in _LOCKED_WORKSPACE_REFS.get():
+        yield
+        return
+    lock = store.workspace_lock(workspace_ref=ref)
+    deadline = time.monotonic() + max(float(constants.VFS_BOOTSTRAP_LOCK_WAIT_SECONDS), 0.0)
+    # One attempt waits VFS_REDIS_LOCK_WAIT_SECONDS; a large workspace takes longer to build.
+    while not lock.acquire(blocking=True):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"workspace {workspace_id} is still being set up by another caller after "
+                f"{constants.VFS_BOOTSTRAP_LOCK_WAIT_SECONDS:g}s (VFS_BOOTSTRAP_LOCK_WAIT_SECONDS)"
+            )
+    try:
+        with mark_workspace_lock_held(ref, lock):
+            yield
+    finally:
+        release_workspace_lock(lock, workspace_id)
+
+
+def _keep_bootstrap_lock(workspace_id: int, tenant_key: str, scope_key: str) -> None:
+    """Push the lock's expiry out during a long build; raise if it has already run out.
+
+    Called between steps and before the mirror is published. Once the lock has expired
+    another process may be building the same workspace, and publishing would replace its
+    mirror.
+    """
+    from iruka_vfs.mirror.mutation import _HELD_WORKSPACE_LOCKS, WorkspaceLockLostError, renew_workspace_lock
+
+    _, _, ref_key = _bootstrap_ref_key(workspace_id, tenant_key, scope_key)
+    lock = _HELD_WORKSPACE_LOCKS.get().get(ref_key)
+    if lock is not None and not renew_workspace_lock(lock):
+        raise WorkspaceLockLostError(
+            f"workspace lock expired while workspace {workspace_id} was being set up; the mirror was not "
+            "published. Roll the request back and call ensure() again"
+        )
 
 
 def _finalize_workspace_bootstrap(
@@ -183,6 +292,8 @@ def _finalize_workspace_bootstrap(
 
     session = get_or_create_session(db, workspace.id)
     mirror = build_workspace_mirror(db, workspace, session=session)
+    _keep_bootstrap_lock(int(workspace.id), tenant_key, scope_key)
+    _name_bootstrap_owner(mirror)
     set_workspace_mirror(mirror)
     snapshot = {
         "workspace_id": workspace.id,
@@ -255,6 +366,7 @@ def _bulk_insert_bootstrap_nodes(
     tenant_key: str,
     plan: list[PlannedBootstrapNode],
     chunk_size: int,
+    after_batch=None,
 ) -> int:
     """Insert the plan one tree level at a time so each batch knows its parents' ids."""
     batch_size = max(int(chunk_size), 1)
@@ -282,6 +394,8 @@ def _bulk_insert_bootstrap_nodes(
                 raise ValueError(f"bulk bootstrap created {len(rows)} nodes, expected {len(batch)}")
             for item, row in zip(batch, rows):
                 created_by_path[item.path] = row
+            if after_batch is not None:
+                after_batch()
     return len(created_by_path)
 
 
@@ -325,25 +439,31 @@ def bootstrap_workspace_snapshot(
     set_active_workspace_tenant(tenant_key)
     set_active_workspace_scope(scope_key)
     try:
-        mirror = get_workspace_mirror(workspace.id, tenant_key=tenant_key, scope_key=scope_key)
-        has_nodes = mirror is not None or _repositories().node.get_root(db, int(workspace.id), tenant_key) is not None
-        if not has_nodes:
-            _bulk_insert_bootstrap_nodes(
-                db,
-                workspace_id=int(workspace.id),
-                tenant_key=tenant_key,
-                plan=plan_workspace_snapshot(workspace_seed),
-                chunk_size=chunk_size,
-            )
-            return _finalize_workspace_bootstrap(
-                db,
-                workspace,
-                workspace_seed,
-                tenant_key=tenant_key,
-                scope_key=scope_key,
-                persistence_binding=persistence_binding,
-                include_tree=include_tree,
-            )
+        def has_nodes() -> bool:
+            if peek_workspace(workspace.id, tenant_key=tenant_key, scope_key=scope_key) is not None:
+                return True
+            return _repositories().node.get_root(db, int(workspace.id), tenant_key) is not None
+
+        if not has_nodes():
+            with _workspace_bootstrap_lock(int(workspace.id), tenant_key, scope_key):
+                if not has_nodes():  # nobody built it while this caller waited for the lock
+                    _bulk_insert_bootstrap_nodes(
+                        db,
+                        workspace_id=int(workspace.id),
+                        tenant_key=tenant_key,
+                        plan=plan_workspace_snapshot(workspace_seed),
+                        chunk_size=chunk_size,
+                        after_batch=lambda: _keep_bootstrap_lock(int(workspace.id), tenant_key, scope_key),
+                    )
+                    return _finalize_workspace_bootstrap(
+                        db,
+                        workspace,
+                        workspace_seed,
+                        tenant_key=tenant_key,
+                        scope_key=scope_key,
+                        persistence_binding=persistence_binding,
+                        include_tree=include_tree,
+                    )
     finally:
         set_active_workspace_tenant(None)
         set_active_workspace_scope(None)

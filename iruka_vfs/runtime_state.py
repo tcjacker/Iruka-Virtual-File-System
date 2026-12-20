@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 import queue
 import threading
+import uuid
 from typing import Any
 
 from sqlalchemy.engine import Engine
@@ -29,6 +30,9 @@ ephemeral_patch_id = 2_000_000_000
 # started with and exits once it changes, so a reconfigured process is not left with
 # workers still acting on the previous store, engine or session maker.
 worker_generation = 0
+
+# Names this process in the state store (see WorkspaceMirror.bootstrap_owner).
+process_id = uuid.uuid4().hex
 
 workspace_checkpoint_worker_started = False
 # Worker threads that are dealing with a queue entry right now; the exit hook waits for them.

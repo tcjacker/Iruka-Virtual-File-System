@@ -44,6 +44,10 @@ class WorkspaceMirror:
     dirty_session: bool = False
     dirty_workspace_metadata: bool = False
     next_temp_id: int = -1
+    # The process that built this mirror, until a checkpoint has seen the rows it created in
+    # the database. If that process dies before its transaction commits, the rows are gone
+    # and the checkpoint puts them back (see _restore_missing_rows).
+    bootstrap_owner: str = ""
     # Earlier versions of files: node id -> [{version, content, replaced_at}], oldest first.
     file_history: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     # True until the history has been written to the store once, so a newly built

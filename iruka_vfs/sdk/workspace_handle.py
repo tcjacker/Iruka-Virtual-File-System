@@ -452,12 +452,26 @@ class VirtualWorkspace:
             tenant_id=self.tenant_id,
         )
 
-    def flush(self) -> bool:
+    def flush(self, db: Session | None = None) -> bool:
+        """Write unsaved changes to the repository. False means they are still unsaved.
+
+        ``db`` is only used to learn which database the workspace lives in, for a process
+        that has not called ``ensure`` yet (a worker that only saves what others wrote).
+        Nothing is written through it.
+        """
         from iruka_vfs import service
 
         if self.closed:
             return True
-        return service.flush_workspace(self.workspace_id, tenant_id=self.tenant_id)
+        scope_key = None
+        if db is not None:
+            from iruka_vfs.service_ops.bootstrap import _ensure_checkpoint_worker_for_db
+            from iruka_vfs.workspace_mirror import workspace_scope_for_db
+
+            self._assert_bound_db(db)
+            _ensure_checkpoint_worker_for_db(db)
+            scope_key = workspace_scope_for_db(db)
+        return service.flush_workspace(self.workspace_id, tenant_id=self.tenant_id, scope_key=scope_key)
 
     def enter_agent_mode(self, db: Session, *, flush: bool = True) -> str:
         from iruka_vfs import service

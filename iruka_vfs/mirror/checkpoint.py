@@ -158,10 +158,31 @@ def _node_matches_payload(node, payload: dict[str, object]) -> bool:
     ) and int(node.version_no or 1) == int(payload["version_no"] or 1)
 
 
+def _unsaved_ancestors(mirror: WorkspaceMirror, node_id: int) -> int:
+    """How many directories above the node, counting upwards without a gap, are not in the database yet."""
+    count = 0
+    node = mirror.nodes.get(node_id)
+    while node is not None and node.parent_id is not None and int(node.parent_id) < 0:
+        count += 1
+        if count > len(mirror.nodes):
+            break  # a parent loop; the write reports it
+        node = mirror.nodes.get(int(node.parent_id))
+    return count
+
+
 def _snapshot_dirty_batch_locked(mirror: WorkspaceMirror) -> dict[str, object]:
-    dirty_content_ids = sorted(int(node_id) for node_id in mirror.dirty_content_node_ids)[:MEMORY_CACHE_FLUSH_BATCH]
-    dirty_structure_ids = sorted(int(node_id) for node_id in mirror.dirty_structure_node_ids)[:MEMORY_CACHE_FLUSH_BATCH]
-    dirty_ids = list(dict.fromkeys(dirty_structure_ids + dirty_content_ids))[:MEMORY_CACHE_FLUSH_BATCH]
+    structure = {int(node_id) for node_id in mirror.dirty_structure_node_ids}
+    content = {int(node_id) for node_id in mirror.dirty_content_node_ids}
+    # A node can only be written once its parent has an id in the database, so new
+    # directories go before what is inside them. Taking the batch by id alone put the newest
+    # nodes first: a new directory with more new files than one batch holds was left out of
+    # every batch, and the checkpoint failed each time.
+    dirty_ids = sorted(
+        structure | content,
+        key=lambda node_id: (_unsaved_ancestors(mirror, node_id), node_id not in structure, node_id),
+    )[:MEMORY_CACHE_FLUSH_BATCH]
+    dirty_content_ids = [node_id for node_id in dirty_ids if node_id in content]
+    dirty_structure_ids = [node_id for node_id in dirty_ids if node_id in structure]
     dirty_payloads: list[dict[str, object]] = []
     for node_id in dirty_ids:
         node = mirror.nodes.get(node_id)
@@ -277,6 +298,111 @@ def _confirm_flushed_snapshot_locked(
     current.nodes_snapshot_stale = True
 
 
+def announce_process_alive(store=None) -> None:
+    """Tell the state store this process is alive (see WorkspaceMirror.bootstrap_owner)."""
+    from iruka_vfs import constants
+
+    touch = getattr(store or get_workspace_state_store(), "touch_process", None)
+    if touch is None:
+        return
+    try:
+        touch(runtime_state.process_id, max(float(constants.VFS_PROCESS_HEARTBEAT_SECONDS), 1.0) * 3)
+    except Exception:
+        logger.exception("could not record that this process is alive")
+
+
+def bootstrap_rows_lost(db, repositories, store, mirror) -> bool:
+    """True if the rows this mirror was built from are gone and their creator with them.
+
+    ``mirror`` needs workspace_id, tenant_key, session_id and bootstrap_owner (a peek will
+    do). A creator that is alive may simply not have committed yet, which is not a loss.
+    """
+    owner = str(getattr(mirror, "bootstrap_owner", "") or "")
+    if not owner or owner == runtime_state.process_id:
+        return False
+    alive = getattr(store, "process_alive", None)
+    if alive is None or alive(owner):
+        return False
+    tenant_key = str(getattr(mirror, "tenant_key", None) or mirror.ref.tenant_key)
+    workspace_id = int(getattr(mirror, "workspace_id", None) or mirror.ref.workspace_id)
+    if repositories.session.get_active_session(db, workspace_id, tenant_key) is not None:
+        return False
+    return repositories.node.get_root(db, workspace_id, tenant_key) is None
+
+
+def _restore_missing_rows(db, repositories, store, mirror: WorkspaceMirror) -> str:
+    """Deal with a mirror that still names the process that built it.
+
+    Returns "confirmed" when the rows are in the database (the creator committed),
+    "restored" when they were gone with a dead creator and have been inserted again, and
+    "" when nothing can be said yet: the creator is alive and may still commit.
+
+    The rows go back under the ids the mirror already uses, so nothing in the mirror has
+    to change and every process keeps the session id it knows. Should the creator be alive
+    after all, its uncommitted rows hold the same primary keys: the insert then waits and
+    fails, nothing is duplicated, and the next checkpoint looks again.
+    """
+    if not str(getattr(mirror, "bootstrap_owner", "") or ""):
+        return ""
+    tenant_key = str(mirror.tenant_key)
+    workspace_id = int(mirror.workspace_id)
+    session = repositories.session.get_active_session(db, workspace_id, tenant_key)
+    if session is not None:
+        return "confirmed" if int(session.id) == int(mirror.session_id) else ""
+    restore_nodes = getattr(repositories.node, "restore_nodes", None)
+    restore_session = getattr(repositories.session, "restore_session", None)
+    if restore_nodes is None or restore_session is None:
+        return ""
+    if not bootstrap_rows_lost(db, repositories, store, mirror):
+        return ""
+
+    saved = {int(node_id): node for node_id, node in mirror.nodes.items() if int(node_id) > 0}
+
+    def depth(node_id: int) -> int:
+        steps = 0
+        current = saved.get(node_id)
+        while current is not None and current.parent_id is not None and int(current.parent_id) in saved:
+            steps += 1
+            if steps > len(saved):
+                raise ValueError(f"parent loop in workspace {workspace_id}")
+            current = saved[int(current.parent_id)]
+        return steps
+
+    levels: dict[int, list[dict[str, object]]] = {}
+    for node_id, node in saved.items():
+        parent_id = int(node.parent_id) if node.parent_id is not None else None
+        levels.setdefault(depth(node_id), []).append(
+            {
+                "node_id": node_id,
+                # A parent that was never saved gets its id later; the node is dirty and
+                # the write that follows moves it there.
+                "parent_id": parent_id if parent_id in saved else None,
+                "name": str(node.name or ""),
+                "node_type": str(node.node_type or "file"),
+                "content_text": str(node.content_text or ""),
+                "version_no": int(node.version_no or 1),
+            }
+        )
+    for level in sorted(levels):  # parents before children
+        restore_nodes(db, tenant_key=tenant_key, workspace_id=workspace_id, payloads=levels[level])
+    cwd_node_id = int(mirror.cwd_node_id) if int(mirror.cwd_node_id) in saved else int(mirror.root_id)
+    restore_session(
+        db,
+        session_id=int(mirror.session_id),
+        tenant_key=tenant_key,
+        workspace_id=workspace_id,
+        cwd_node_id=cwd_node_id,
+    )
+    logger.warning(
+        "workspace %s (tenant %s) was set up by a process that ended before committing; "
+        "its %s files and directories were written to the database again from the live mirror",
+        workspace_id,
+        tenant_key,
+        len(saved),
+    )
+    return "restored"
+
+
 def _checkpoint_session_maker_for(scope_key: str | None):
     """The session maker of the database a scope lives in, or None if this process has none.
 
@@ -353,7 +479,7 @@ def ensure_workspace_checkpoint_worker(engine: Engine, scope_key: str | None = N
 
 
 def workspace_checkpoint_worker(generation: int | None = None) -> None:
-    from iruka_vfs import service
+    from iruka_vfs import constants, service
     from iruka_vfs import workspace_mirror as mirror_api
 
     if runtime_state.workspace_checkpoint_session_maker is None:
@@ -366,7 +492,11 @@ def workspace_checkpoint_worker(generation: int | None = None) -> None:
 
     store = get_workspace_state_store()
     next_orphan_check = 0.0
+    next_beat = 0.0
     while not superseded():
+        if time.time() >= next_beat:
+            announce_process_alive(store)
+            next_beat = time.time() + max(float(constants.VFS_PROCESS_HEARTBEAT_SECONDS), 1.0)
         if time.time() >= next_orphan_check:
             next_orphan_check = time.time() + min(
                 _requeue_orphaned_checkpoints(store), _retry_dead_letters(store, superseded)
@@ -698,6 +828,7 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
         try:
             _apply_db_lock_timeout(db)
             repositories = resolve_vfs_repositories()
+            rows_state = _restore_missing_rows(db, repositories, store, mirror)
             remapped_ids: list[tuple[int, int]] = []
             pending_payloads = [dict(item) for item in list(snapshot["dirty_payloads"])]
             while pending_payloads:
@@ -817,6 +948,8 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
                 return True
             with current.lock:
                 _confirm_flushed_snapshot_locked(current, snapshot=snapshot, remapped_ids=remapped_ids)
+                if rows_state:
+                    current.bootstrap_owner = ""  # its rows are in the database for good
                 mirror_api.set_workspace_mirror(current)
                 store.clear_error_payload(resolved_ref)
                 _clear_checkpoint_failure_state(resolved_ref)

@@ -39,6 +39,13 @@ VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS = float(os.getenv("VFS_CHECKPOINT_BLOCKED_G
 # A dirty workspace whose checkpoint is this long overdue has lost its place in the queue
 # (the process that took it exited); any worker puts it back. 0 turns the check off.
 VFS_CHECKPOINT_ORPHAN_SECONDS = float(os.getenv("VFS_CHECKPOINT_ORPHAN_SECONDS", "15"))
+# How long ensure() / bootstrap_snapshot() wait for another caller that is setting up the
+# same workspace before giving up with TimeoutError.
+VFS_BOOTSTRAP_LOCK_WAIT_SECONDS = float(os.getenv("VFS_BOOTSTRAP_LOCK_WAIT_SECONDS", "120"))
+# A process tells the state store it is alive this often; it counts as gone after three
+# missed beats. Used to tell a workspace whose creator crashed before committing from one
+# whose creator is still working.
+VFS_PROCESS_HEARTBEAT_SECONDS = float(os.getenv("VFS_PROCESS_HEARTBEAT_SECONDS", "10"))
 # A dead-lettered workspace is tried again this often by the background worker, and leaves
 # the dead-letter list when the write succeeds. 0 = only retry_dead_letter_workspace() does.
 VFS_CHECKPOINT_DEAD_LETTER_RETRY_SECONDS = float(os.getenv("VFS_CHECKPOINT_DEAD_LETTER_RETRY_SECONDS", "60"))

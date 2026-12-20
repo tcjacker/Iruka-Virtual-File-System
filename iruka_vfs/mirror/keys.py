@@ -80,3 +80,8 @@ def workspace_dead_letter_set_key() -> str:
 
 def workspace_dead_letter_payload_key(base_key: str) -> str:
     return f"{base_key}:checkpoint-dead-letter"
+
+
+def process_alive_key(process_id: str) -> str:
+    settings = _settings()
+    return f"{settings.redis_key_namespace}:vfs:process:{process_id}"

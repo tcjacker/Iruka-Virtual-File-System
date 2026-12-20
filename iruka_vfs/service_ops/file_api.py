@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -33,6 +35,8 @@ from iruka_vfs.workspace_mirror import (
 from iruka_vfs.mirror.checkpoint import run_checkpoint_cycle
 
 
+logger = logging.getLogger(__name__)
+
 def flush_workspace(workspace_id: int, tenant_id: str | None = None, scope_key: str | None = None) -> bool:
     tenant_key = effective_tenant_key(tenant_id)
     scope_key = scope_key or active_workspace_scope()
@@ -45,7 +49,35 @@ def flush_workspace(workspace_id: int, tenant_id: str | None = None, scope_key: 
         # Nothing to save: skip loading the workspace, the lock and the database round trip.
         return True
     ok, _ = run_checkpoint_cycle(state.ref)
+    if not ok:
+        _log_failed_flush(state.ref)
     return ok
+
+
+def _log_failed_flush(workspace_ref) -> None:
+    """Say why flush() returned False; the caller gets no exception to read."""
+    from iruka_vfs.mirror.checkpoint import _checkpoint_session_maker_for
+    from iruka_vfs.service_ops.state import get_workspace_state_store
+
+    if _checkpoint_session_maker_for(workspace_ref.scope_key) is None:
+        logger.warning(
+            "flush of workspace %s (tenant %s) did nothing: this process has no database connection "
+            "for it yet. Pass the request session, workspace.flush(db), or call ensure(db) first",
+            workspace_ref.workspace_id,
+            workspace_ref.tenant_key,
+        )
+        return
+    try:
+        error = dict(get_workspace_state_store().get_error_payload(workspace_ref) or {})
+    except Exception:
+        error = {}
+    logger.warning(
+        "flush of workspace %s (tenant %s) failed, its changes are still unsaved: %s: %s",
+        workspace_ref.workspace_id,
+        workspace_ref.tenant_key,
+        error.get("error_type") or "unknown error",
+        str(error.get("error_message") or "")[:500],
+    )
 
 
 def _run_locked(workspace: Any, tenant_key: str, scope_key: str | None, action):

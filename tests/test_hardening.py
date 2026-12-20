@@ -527,6 +527,160 @@ class TwoDatabasesTest(unittest.TestCase):
             second.close(second_db)
 
 
+class SetupLostBeforeCommitTest(unittest.TestCase):
+    """A workspace whose creator ended before committing, and a process that only saves."""
+
+    def setUp(self) -> None:
+        _persistent_harness.WorkspaceRefreshTest.setUp(self)
+
+    def tearDown(self) -> None:
+        _persistent_harness.WorkspaceRefreshTest.tearDown(self)
+
+    def _uncommitted_workspace(self, db, workspace_id: int):
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+
+        row = VFSWorkspace(
+            id=workspace_id, tenant_id="test-tenant", runtime_key=f"runtime:lost-{workspace_id}", metadata_json={}
+        )
+        db.add(row)
+        db.commit()
+        handle = _handle(workspace_id, {"/workspace/files/demo.txt": "hello", "/workspace/docs/a.md": "a"}, row=row)
+        handle.ensure(db, include_tree=False)
+        return handle, get_workspace_state_store()
+
+    def _creator_is_gone(self, store) -> None:
+        patcher = patch.object(type(store), "process_alive", lambda self, process_id: False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _owned_by_another_process(workspace_id: int) -> None:
+        from iruka_vfs.mirror.mutation import mutate_workspace_mirror
+
+        def rename(mirror):
+            mirror.bootstrap_owner = "another-process"
+            return None, True
+
+        mutate_workspace_mirror(workspace_id, tenant_key="test-tenant", mutate=rename, metadata_only=True)
+
+    def _rows(self, db, workspace_id: int):
+        db.rollback()
+        rows = list(db.scalars(select(VFSFileNode).where(VFSFileNode.workspace_id == workspace_id)))
+        files = {row.name: row.content_text for row in rows if row.node_type == "file"}
+        return files, [row for row in rows if row.parent_id is None]
+
+    def test_rows_lost_with_their_creator_are_written_again(self) -> None:
+        from iruka_vfs import runtime_state
+        from iruka_vfs.sqlalchemy_models import VFSShellSession
+
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+        with self.SessionLocal() as db:
+            handle, store = self._uncommitted_workspace(db, 31)
+            handle.write(db, "/workspace/files/demo.txt", "changed")
+            handle.write(db, "/workspace/files/new.txt", "new")
+            before = store.peek_workspace(31, tenant_key="test-tenant")
+            self.assertEqual(before.bootstrap_owner, runtime_state.process_id)
+            db.rollback()  # the request that set the workspace up never committed
+            self.assertEqual(self._rows(db, 31), ({}, []))
+
+            self._owned_by_another_process(31)
+            self._creator_is_gone(store)
+            with self.assertLogs("iruka_vfs.mirror.checkpoint", level="WARNING") as logs:
+                self.assertTrue(handle.flush())
+            self.assertIn("ended before committing", logs.output[0])
+            files, roots = self._rows(db, 31)
+            self.assertEqual(files, {"demo.txt": "changed", "a.md": "a", "new.txt": "new"})
+            self.assertEqual(len(roots), 1)
+            sessions = [row.id for row in db.scalars(select(VFSShellSession).where(VFSShellSession.workspace_id == 31))]
+            self.assertEqual(sessions, [before.session_id])  # the id every process already uses
+            after = store.peek_workspace(31, tenant_key="test-tenant")
+            self.assertEqual((after.bootstrap_owner, after.dirty), ("", False))
+            # From here on it is an ordinary workspace.
+            handle.write(db, "/workspace/files/demo.txt", "later")
+            self.assertTrue(handle.flush())
+            self.assertEqual(self._rows(db, 31)[0]["demo.txt"], "later")
+
+    def test_a_creator_that_is_alive_keeps_its_rows_to_itself(self) -> None:
+        from iruka_vfs.mirror import checkpoint
+
+        with self.SessionLocal() as db:
+            handle, store = self._uncommitted_workspace(db, 32)
+            mirror = store.get_workspace_mirror(32, tenant_key="test-tenant")
+            repositories = checkpoint.resolve_vfs_repositories()
+            db.rollback()
+            # Built by this process: it may still commit, so nothing is inserted behind its back.
+            self.assertEqual(checkpoint._restore_missing_rows(db, repositories, store, mirror), "")
+            # Built by another process that still reports in: the same.
+            mirror.bootstrap_owner = "another-process"
+            self.assertEqual(checkpoint._restore_missing_rows(db, repositories, store, mirror), "")
+            self.assertEqual(self._rows(db, 32), ({}, []))
+            handle.close(db)
+
+    def test_setup_that_was_committed_is_confirmed_by_the_first_checkpoint(self) -> None:
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+        with self.SessionLocal() as db:
+            handle, store = self._uncommitted_workspace(db, 33)
+            db.commit()
+            self._owned_by_another_process(33)
+            self._creator_is_gone(store)
+            handle.write(db, "/workspace/files/demo.txt", "changed")
+            self.assertTrue(handle.flush())
+            files, roots = self._rows(db, 33)
+            self.assertEqual((files, len(roots)), ({"demo.txt": "changed", "a.md": "a"}, 1))
+            self.assertEqual(store.peek_workspace(33, tenant_key="test-tenant").bootstrap_owner, "")
+
+    def test_taking_over_an_unchanged_workspace_whose_rows_were_lost_saves_it(self) -> None:
+        from iruka_vfs.service_ops import state
+
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+        with self.SessionLocal() as db:
+            handle, store = self._uncommitted_workspace(db, 34)
+            db.rollback()
+            self._owned_by_another_process(34)
+            self._creator_is_gone(store)
+            # Nothing is unsaved in the mirror, so no checkpoint would ever look at it.
+            self.assertFalse(store.peek_workspace(34, tenant_key="test-tenant").dirty)
+            with state._workspace_cache_lock:
+                state._workspace_cache.clear()
+            other = _handle(34, {"/workspace/files/demo.txt": "hello", "/workspace/docs/a.md": "a"}, row=handle.workspace)
+            other.ensure(db, include_tree=False)
+            self.assertTrue(store.peek_workspace(34, tenant_key="test-tenant").dirty)
+            with self.assertLogs("iruka_vfs.mirror.checkpoint", level="WARNING"):
+                self.assertTrue(other.flush())
+            self.assertEqual(self._rows(db, 34)[0], {"demo.txt": "hello", "a.md": "a"})
+
+    def test_flush_takes_the_session_in_a_process_that_never_called_ensure(self) -> None:
+        from iruka_vfs import runtime_state
+
+        with self.SessionLocal() as db:
+            handle, store = self._uncommitted_workspace(db, 35)
+            db.commit()
+            self.assertTrue(handle.flush())
+            handle.write(db, "/workspace/files/demo.txt", "unsaved")
+            # What a process that only saves looks like: no database registered for any scope
+            # (every call that takes a session registers its database).
+            makers = dict(runtime_state.workspace_checkpoint_session_makers)
+            default = runtime_state.workspace_checkpoint_session_maker
+            runtime_state.workspace_checkpoint_session_makers.clear()
+            runtime_state.workspace_checkpoint_session_maker = None
+
+            def restore() -> None:
+                runtime_state.workspace_checkpoint_session_makers.update(makers)
+                runtime_state.workspace_checkpoint_session_maker = default
+
+            self.addCleanup(restore)
+            with self.assertLogs("iruka_vfs.service_ops.file_api", level="WARNING") as logs:
+                self.assertFalse(handle.flush())
+            self.assertIn("workspace.flush(db)", logs.output[0])
+            self.assertEqual(self._rows(db, 35)[0]["demo.txt"], "hello")
+            self.assertTrue(handle.flush(db))
+            self.assertEqual(self._rows(db, 35)[0]["demo.txt"], "unsaved")
+            handle.close(db)
+
+
 class TreeCycleTest(_converged.ConvergedApiTestBase):
     def test_a_parent_loop_raises_instead_of_spinning(self) -> None:
         from types import SimpleNamespace
@@ -745,6 +899,48 @@ class RedisReadReuseTest(unittest.TestCase):
             other.enter_host_mode(db)
             other.close(db)
 
+    def test_setup_waits_for_a_caller_that_is_already_setting_the_workspace_up(self) -> None:
+        import threading
+
+        from iruka_vfs.mirror.context import workspace_scope_for_db
+        from iruka_vfs.mirror.mutation import mark_workspace_lock_held
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+
+        store = get_workspace_state_store()
+        files = {"/workspace/docs/a.md": "a\n"}
+        first, second = self._handle(1451, files), self._handle(1451, files)
+        outcome: dict[str, object] = {}
+
+        def late_caller() -> None:
+            try:
+                with self.SessionLocal() as other_db:
+                    outcome["snapshot"] = second.ensure(other_db, include_tree=False)
+            except BaseException as exc:  # reported by the assertions below
+                outcome["error"] = exc
+
+        with self.SessionLocal() as db:
+            ref = store.workspace_ref(workspace_id=1451, tenant_key="test-tenant", scope_key=workspace_scope_for_db(db))
+            lock = store.workspace_lock(workspace_ref=ref)
+            self.assertTrue(lock.acquire(blocking=True))
+            thread = threading.Thread(target=late_caller, daemon=True)
+            try:
+                thread.start()
+                thread.join(0.3)
+                # It found no mirror, and waits instead of building a second one.
+                self.assertTrue(thread.is_alive())
+                self.assertIsNone(store.peek_workspace(1451, tenant_key="test-tenant"))
+                stores = self._record_stores(store)
+                with mark_workspace_lock_held(ref, lock):
+                    snapshot = first.ensure(db, include_tree=False)
+            finally:
+                lock.release()
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertNotIn("error", outcome)
+            self.assertEqual(stores, [False])  # the mirror was built and stored once
+            self.assertEqual(outcome["snapshot"]["session_id"], snapshot["session_id"])
+            first.close(db)
+
     def test_run_with_its_mode_switches_reads_the_mirror_a_few_times(self) -> None:
         from iruka_vfs.service_ops.state import get_workspace_state_store
 
@@ -844,6 +1040,39 @@ class RedisReadReuseTest(unittest.TestCase):
             )
             self.assertEqual(handle.read_file(db, "/workspace/files/demo.txt"), "one")
             handle.close(db)
+
+
+class LargeNewDirectoryTest(_converged.ConvergedApiTestBase):
+    def test_a_new_directory_with_more_new_files_than_one_batch_is_saved(self) -> None:
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+
+        handle = self._handle(1611)
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+        count = constants.MEMORY_CACHE_FLUSH_BATCH * 2 + 20
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            handle.enter_agent_mode(db)
+            self.assertEqual(handle.bash(db, "mkdir -p /workspace/files/many/deep")["exit_code"], 0)
+            for index in range(count):
+                folder = "many/deep" if index % 2 else "many"
+                command = f"echo {index} > /workspace/files/{folder}/f{index}.txt"
+                self.assertEqual(handle.bash(db, command)["exit_code"], 0)
+            # One batch holds MEMORY_CACHE_FLUSH_BATCH nodes. The newest nodes used to go
+            # first, so the new directories never made it into a batch with their files.
+            for _ in range(8):
+                self.assertTrue(handle.flush())
+                if not get_workspace_state_store().peek_workspace(1611, tenant_key="test-tenant").dirty:
+                    break
+            self.assertFalse(get_workspace_state_store().peek_workspace(1611, tenant_key="test-tenant").dirty)
+            repositories = self.dependency_resolution.resolve_vfs_repositories()
+            stored = [
+                node.name
+                for node in repositories.node.list_workspace_nodes(db, 1611, "test-tenant")
+                if node.node_type == "file" and node.name.startswith("f")
+            ]
+            self.assertEqual(len(stored), count)
+            handle.enter_host_mode(db)
 
 
 class CheckpointDebounceTest(_converged.ConvergedApiTestBase):
