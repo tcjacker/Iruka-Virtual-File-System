@@ -23,10 +23,11 @@ python -m benchmarks.agent_tasks --provider openai-compatible --model <id> \
 |---|---|---|
 | `reference` | 回放每道题自带的参考解法 | 不需要 |
 | `anthropic` | 官方 SDK（`pip install anthropic`） | `ANTHROPIC_API_KEY`，或 `ant auth login` 的登录 |
-| `openai`、`openrouter`、`deepseek` | 带工具调用的 `/chat/completions`，只用标准库 | `OPENAI_API_KEY`、`OPENROUTER_API_KEY`、`DEEPSEEK_API_KEY` |
+| `openai` | `/responses` 接口，只用标准库（它的推理模型在 `/chat/completions` 上拒绝工具调用） | `OPENAI_API_KEY` |
+| `openrouter`、`deepseek` | 带工具调用的 `/chat/completions`，只用标准库 | `OPENROUTER_API_KEY`、`DEEPSEEK_API_KEY` |
 | `openai-compatible` | 同一协议，地址由 `--base-url` 指定 | `--api-key-env` 指定的环境变量 |
 
-其他参数：`--tasks a,b`（只跑部分题目）、`--repeats N`、`--max-turns N`（默认 30）、`--effort`（仅 Anthropic）、`--out DIR`（默认 `benchmark_reports/`，已被 git 忽略）、`--guidance full|compact`。`full` 时模型能看到 workspace 目录概览、回读提示，以及命令失败后的路径提示；`compact` 时只有退出码、stdout、stderr 和 cwd。两种都跑一遍，就能看出这些提示对某个模型值多少。
+其他参数：`--tasks a,b`（只跑部分题目）、`--repeats N`、`--max-turns N`（默认 30）、`--effort`（Anthropic 和 OpenAI）、`--out DIR`（默认 `benchmark_reports/`，已被 git 忽略）、`--guidance full|compact`。`full` 时模型能看到 workspace 目录概览、回读提示，以及命令失败后的路径提示；`compact` 时只有退出码、stdout、stderr 和 cwd。两种都跑一遍，就能看出这些提示对某个模型值多少。
 
 真实运行会把题目文本和命令输出发给模型服务商，并由对方计费。workspace 里只有 `tasks.py` 中虚构的文件。
 

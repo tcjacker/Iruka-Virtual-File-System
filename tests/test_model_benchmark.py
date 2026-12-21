@@ -213,6 +213,48 @@ class OpenAICompatibleProviderTest(_BenchmarkCase):
                 providers.OpenAICompatibleProvider("m", base_url="http://x", api_key_env="BENCH_MISSING_KEY")
 
 
+class OpenAIResponsesProviderTest(OpenAICompatibleProviderTest):
+    def test_a_task_runs_over_the_responses_protocol(self) -> None:
+        task = TASKS_BY_ID["append_line"]
+        reasoning = {"type": "reasoning", "id": "rs_1", "encrypted_content": "opaque"}
+        call = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "bash",
+                "arguments": json.dumps({"command": task.reference[0]})}
+        message = {"type": "message", "role": "assistant",
+                   "content": [{"type": "output_text", "text": "Appended."}]}
+        server = self._server([
+            {"status": "completed", "output": [reasoning, call], "usage": {"input_tokens": 100, "output_tokens": 20}},
+            {"status": "completed", "output": [message], "usage": {"input_tokens": 150, "output_tokens": 5}},
+        ])
+        with patch.dict("os.environ", {"BENCH_TEST_KEY": "test-key"}):
+            provider = providers.OpenAIResponsesProvider(
+                "some-model", base_url=f"http://127.0.0.1:{server.server_port}/v1", api_key_env="BENCH_TEST_KEY",
+                effort="low",
+            )
+        result = run_task(task, provider)
+        self.assertTrue(result.clean, result.failures or result.error)
+        self.assertEqual((result.input_tokens, result.output_tokens, result.answer), (250, 25, "Appended."))
+
+        (path, auth, first), (_, _, second) = server.requests
+        self.assertEqual((path, auth), ("/v1/responses", "Bearer test-key"))
+        self.assertEqual(first["input"], [{"role": "user", "content": task.prompt}])
+        self.assertEqual(first["tools"][0]["name"], "bash")
+        self.assertEqual((first["store"], first["reasoning"]), (False, {"effort": "low"}))
+        # The model's items go back unchanged, then the tool output.
+        self.assertEqual(second["input"][1:3], [reasoning, call])
+        output = second["input"][3]
+        self.assertEqual((output["type"], output["call_id"]), ("function_call_output", "call_1"))
+        self.assertEqual(json.loads(output["output"])["exit_code"], 0)
+
+    def test_a_cut_off_reply_is_an_error(self) -> None:
+        server = self._server([{"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}])
+        with patch.dict("os.environ", {"BENCH_TEST_KEY": "test-key"}):
+            provider = providers.OpenAIResponsesProvider(
+                "m", base_url=f"http://127.0.0.1:{server.server_port}/v1", api_key_env="BENCH_TEST_KEY"
+            )
+        result = run_task(TASKS_BY_ID["append_line"], provider)
+        self.assertIn("cut off", result.error)
+
+
 class AnthropicProviderTest(_BenchmarkCase):
     """The adapter against a stand-in for the SDK: request shape and what is sent back."""
 

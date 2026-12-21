@@ -2,8 +2,9 @@
 
 - ``ScriptedProvider``: replays a task's reference solution. No model, no key.
 - ``AnthropicProvider``: Claude through the official ``anthropic`` SDK (``pip install anthropic``).
+- ``OpenAIResponsesProvider``: OpenAI's ``/responses`` endpoint, over the standard library.
 - ``OpenAICompatibleProvider``: any ``/chat/completions`` endpoint with tool calling
-  (OpenAI, OpenRouter, DeepSeek, a local server, ...), over the standard library.
+  (OpenRouter, DeepSeek, a local server, ...), over the standard library.
 
 Third-party packages are imported inside the adapters, so the reference run needs none.
 """
@@ -158,6 +159,34 @@ def _usage_input(usage: Any) -> int:
     )
 
 
+def _post_json(url: str, key: str, body: dict[str, Any], timeout: float) -> dict[str, Any]:
+    """POST with a bearer key; retries what a retry can fix, raises ProviderError otherwise."""
+    data = json.dumps(body).encode("utf-8")
+    last = ""
+    for attempt in range(4):
+        request = urllib.request.Request(
+            url,
+            data=data,
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "User-Agent": "agent-task-benchmark",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:300]
+            last = f"HTTP {exc.code}: {detail}"
+            if exc.code not in (408, 429, 500, 502, 503, 504):
+                break
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            last = f"{type(exc).__name__}: {exc}"
+        time.sleep(2.0 * (attempt + 1))
+    raise ProviderError(last)
+
+
 class OpenAICompatibleProvider:
     def __init__(
         self,
@@ -180,30 +209,7 @@ class OpenAICompatibleProvider:
         self.label = model
 
     def _post(self, body: dict[str, Any]) -> dict[str, Any]:
-        data = json.dumps(body).encode("utf-8")
-        last = ""
-        for attempt in range(4):
-            request = urllib.request.Request(
-                self._url,
-                data=data,
-                headers={
-                    "Authorization": f"Bearer {self._key}",
-                    "Content-Type": "application/json",
-                    "User-Agent": "agent-task-benchmark",
-                },
-            )
-            try:
-                with urllib.request.urlopen(request, timeout=self._timeout) as response:
-                    return json.loads(response.read().decode("utf-8"))
-            except urllib.error.HTTPError as exc:
-                detail = exc.read().decode("utf-8", "replace")[:300]
-                last = f"HTTP {exc.code}: {detail}"
-                if exc.code not in (408, 429, 500, 502, 503, 504):
-                    break
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-                last = f"{type(exc).__name__}: {exc}"
-            time.sleep(2.0 * (attempt + 1))
-        raise ProviderError(last)
+        return _post_json(self._url, self._key, body, self._timeout)
 
     def _call(self) -> Turn:
         body = {
@@ -258,8 +264,89 @@ class OpenAICompatibleProvider:
         return self._call()
 
 
+class OpenAIResponsesProvider:
+    """OpenAI's ``/responses`` endpoint, which its reasoning models require for tool calls.
+
+    The conversation is replayed in full on every request (``store: false``), with the
+    model's output items passed back unchanged, reasoning items included.
+    """
+
+    def __init__(
+        self,
+        model: str,
+        *,
+        base_url: str = "https://api.openai.com/v1",
+        api_key_env: str = "OPENAI_API_KEY",
+        effort: str | None = None,
+        timeout: float = 300.0,
+    ) -> None:
+        key = os.environ.get(api_key_env, "")
+        if not key:
+            raise ProviderError(f"environment variable {api_key_env} is not set")
+        self._key = key
+        self._url = base_url.rstrip("/") + "/responses"
+        self._model = model
+        self._effort = effort
+        self._timeout = timeout
+        self._input: list[dict[str, Any]] = []
+        self.label = model if not effort else f"{model} ({effort})"
+
+    def _call(self) -> Turn:
+        body: dict[str, Any] = {
+            "model": self._model,
+            "instructions": SYSTEM_PROMPT,
+            "input": self._input,
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "bash",
+                    "description": BASH_TOOL_DESCRIPTION,
+                    "parameters": BASH_TOOL_SCHEMA,
+                    "strict": True,
+                }
+            ],
+            "store": False,
+            # Without stored responses, reasoning has to travel with the conversation.
+            "include": ["reasoning.encrypted_content"],
+        }
+        if self._effort:
+            body["reasoning"] = {"effort": self._effort}
+        payload = _post_json(self._url, self._key, body, self._timeout)
+        if payload.get("error"):
+            raise ProviderError(str(payload["error"])[:300])
+        if payload.get("status") == "incomplete":
+            raise ProviderError(f"the reply was cut off: {payload.get('incomplete_details')}")
+        usage = payload.get("usage") or {}
+        turn = Turn(
+            input_tokens=int(usage.get("input_tokens") or 0), output_tokens=int(usage.get("output_tokens") or 0)
+        )
+        for item in payload.get("output") or []:
+            self._input.append(item)
+            if item.get("type") == "function_call":
+                try:
+                    command = json.loads(item.get("arguments") or "{}").get("command", "")
+                except (json.JSONDecodeError, AttributeError):
+                    command = ""
+                turn.tool_calls.append(ToolCall(id=str(item.get("call_id") or ""), command=str(command or "")))
+            elif item.get("type") == "message":
+                for part in item.get("content") or []:
+                    if part.get("type") == "output_text":
+                        turn.text += str(part.get("text") or "")
+                    elif part.get("type") == "refusal":
+                        raise ProviderError("the model declined the request")
+        return turn
+
+    def start(self, task_prompt: str) -> Turn:
+        self._input = [{"role": "user", "content": task_prompt}]
+        return self._call()
+
+    def reply(self, results: list[tuple[str, str]]) -> Turn:
+        for call_id, text in results:
+            self._input.append({"type": "function_call_output", "call_id": call_id, "output": text})
+        return self._call()
+
+
 OPENAI_COMPATIBLE_PRESETS = {
-    "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY"),
     "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
     "deepseek": ("https://api.deepseek.com", "DEEPSEEK_API_KEY"),
 }

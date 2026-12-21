@@ -23,10 +23,11 @@ python -m benchmarks.agent_tasks --provider openai-compatible --model <id> \
 |---|---|---|
 | `reference` | replays each task's built-in solution | none |
 | `anthropic` | the official SDK (`pip install anthropic`) | `ANTHROPIC_API_KEY`, or an `ant auth login` profile |
-| `openai`, `openrouter`, `deepseek` | `/chat/completions` with tool calling, standard library only | `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY` |
+| `openai` | the `/responses` endpoint, standard library only (its reasoning models refuse tool calls on `/chat/completions`) | `OPENAI_API_KEY` |
+| `openrouter`, `deepseek` | `/chat/completions` with tool calling, standard library only | `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY` |
 | `openai-compatible` | the same protocol at `--base-url` | the variable named by `--api-key-env` |
 
-Other options: `--tasks a,b` (a subset), `--repeats N`, `--max-turns N` (default 30), `--effort` (Anthropic only), `--out DIR` (default `benchmark_reports/`, which is git-ignored), and `--guidance full|compact`. With `full` the model sees the workspace outline, the read-back hint and, after a failed command, the path hint; with `compact` only exit code, stdout, stderr and cwd. Running both shows what the guidance is worth to a model.
+Other options: `--tasks a,b` (a subset), `--repeats N`, `--max-turns N` (default 30), `--effort` (Anthropic and OpenAI), `--out DIR` (default `benchmark_reports/`, which is git-ignored), and `--guidance full|compact`. With `full` the model sees the workspace outline, the read-back hint and, after a failed command, the path hint; with `compact` only exit code, stdout, stderr and cwd. Running both shows what the guidance is worth to a model.
 
 A real run sends the task text and the command output to the provider and is billed by it. The workspaces contain only the made-up files in `tasks.py`.
 

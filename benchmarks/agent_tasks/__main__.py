@@ -11,6 +11,7 @@ from benchmarks.agent_tasks.providers import (
     OPENAI_COMPATIBLE_PRESETS,
     AnthropicProvider,
     OpenAICompatibleProvider,
+    OpenAIResponsesProvider,
     ProviderError,
     ScriptedProvider,
 )
@@ -26,14 +27,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--provider",
-        choices=["reference", "anthropic", "openai-compatible", *OPENAI_COMPATIBLE_PRESETS],
+        choices=["reference", "anthropic", "openai", "openai-compatible", *OPENAI_COMPATIBLE_PRESETS],
         default="reference",
         help="reference replays the built-in solutions and calls no model",
     )
     parser.add_argument("--model", default="", help="model id as the provider names it")
     parser.add_argument("--base-url", default="", help="for openai-compatible: the URL before /chat/completions")
     parser.add_argument("--api-key-env", default="", help="for openai-compatible: variable holding the key")
-    parser.add_argument("--effort", default="", help="anthropic only: low, medium, high, xhigh or max")
+    parser.add_argument("--effort", default="", help="anthropic and openai: the reasoning effort, as the provider names its levels")
     parser.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--guidance", choices=["full", "compact"], default="full")
@@ -63,6 +64,8 @@ def main(argv: list[str] | None = None) -> int:
             return ScriptedProvider(task.reference, task.reference_answer)
         if args.provider == "anthropic":
             return AnthropicProvider(args.model, effort=args.effort or None)
+        if args.provider == "openai":
+            return OpenAIResponsesProvider(args.model, effort=args.effort or None)
         base_url, key_env = OPENAI_COMPATIBLE_PRESETS.get(args.provider, ("", ""))
         base_url, key_env = args.base_url or base_url, args.api_key_env or key_env
         if not base_url or not key_env:
