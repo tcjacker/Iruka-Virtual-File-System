@@ -27,6 +27,8 @@ CI (`.github/workflows/ci.yml`) runs compileall, the suite and the standalone de
 
 A test that asserts on dirty state or key TTLs must keep the checkpoint worker from starting, or the worker may flush between two assertions: use `without_background_checkpoints` from `tests/support.py`.
 
+`benchmarks/agent_tasks` is the model benchmark (`python -m benchmarks.agent_tasks`, `docs/model-benchmark.md`): tasks with a check and a reference solution in `tasks.py`, model adapters in `providers.py`. `tests/test_model_benchmark.py` runs every reference solution, so a change to the command set that breaks one must fix the task in the same change. A real run calls a paid external API: ask first.
+
 `scripts/` holds PostgreSQL benchmarks and profilers that need a real database and Redis, plus `bench_operations.py`, which needs neither (`--store redis --redis-url …` for the Redis numbers); run it before and after a change to the mirror or store hot path. `sql/virtual_fs_pg_search_indexes.sql` is the optional Postgres search index DDL.
 
 ## Architecture
@@ -119,7 +121,9 @@ Workspace metadata carries `virtual_access_mode`: `host` or `agent`. `run_virtua
 - A checkpoint never writes while the mirror names a `bootstrap_owner` and neither the session row nor the root is visible: `_restore_missing_rows` raises `SetupNotCommitted` (an UPDATE of rows that are not there succeeds silently, which used to pass for a save). The flush returns False, the error payload gets `setup_missing_since` and `blocked_since`, and the worker retries like a blocked checkpoint. After `VFS_SETUP_COMMIT_GRACE_SECONDS` the rows are restored even if the owner is alive or is this process. SQLite with `StaticPool` shares one connection, so only a rollback makes rows "missing" there; the not-yet-committed case is in `tests/test_pgsql_integration.py`.
 - `_snapshot_dirty_batch_locked` orders a batch by `_unsaved_ancestors`, so a new directory is written before the new nodes inside it.
 - The checkpoint worker crashing is invisible to the tests that flush explicitly; a jump in pytest's warning count (`PytestUnhandledThreadExceptionWarning`) is the sign.
-- Command stdout carries no final newline (results are shown stripped). `_text_for_redirect` in `runtime/executor.py` adds it when the output goes to a file, except for `cat` (and heredocs, which run as `cat`) and `echo -n`.
+- Command stdout carries no final newline (results are shown stripped). `_text_for_redirect` in `runtime/executor.py` adds it when the output goes to a file or to the next command of a pipe, except for `cat` (and heredocs, which run as `cat`) and `echo -n`.
+- A heredoc body is content: `_detect_unsupported_shell_syntax` sees only the command line (`_text_checked_for_shell_syntax` in `command_parser.py`). Rejecting several heredoc blocks in one command is deliberate (partial execution used to pass for completion); a plain command after the terminator gets its own error, `commands_after_heredoc`.
+- `_run_find_exec` treats exit 1 from `grep`/`rg` as "no match" only when stderr is empty.
 - The command-log worker keeps logs whose insert failed on PostgreSQL 23503 (shell session not committed yet) in a local `waiting` deque and retries them each poll for `VFS_COMMAND_LOG_RETRY_SECONDS`; such a batch is rewritten per `session_id`. Any other failure drops the batch with a warning.
 - The SQLite test engines check foreign keys (`enforce_foreign_keys` in `tests/support.py`); call it for a new engine before the first connection.
 - `_retry_dead_letters` (worker upkeep, with `requeue_overdue_checkpoints`) retries dead-lettered workspaces every `VFS_CHECKPOINT_DEAD_LETTER_RETRY_SECONDS`; a successful flush clears the dead-letter state.
@@ -135,7 +139,7 @@ One workspace is one agent's execution context. The host must serialize calls on
 - Host-specific concepts (conversations, documents, seed builders) stay out of this package; see `HOST_ADAPTER.md`.
 - Prefer absolute imports. Package `__init__.py` files re-export through explicit `__all__`.
 - Tests are `unittest.TestCase` classes run under pytest. End-to-end behaviour is tested through the `ephemeral-local` profile with an in-memory SQLite engine; flush handles you create in `tearDown` so nothing is left queued for the shared checkpoint worker.
-- User-facing docs come in English and Chinese pairs (`README`, `HOST_ADAPTER`, `docs/api-upgrade-guide`, `docs/api_integration`); update both.
+- User-facing docs come in English and Chinese pairs (`README`, `HOST_ADAPTER`, `docs/api-upgrade-guide`, `docs/api_integration`, `docs/model-benchmark`); update both.
 - `docs/api_integration*.md` cover only the explicit tier and profile configuration (a note at the top says so); the converged API is documented in the README and the upgrade guide.
 - Timestamps are naive UTC: use `iruka_vfs.timeutil.utc_now()`, not `datetime.utcnow()` (deprecated; the suite should stay free of that warning).
 - A version bump goes in `pyproject.toml` and both `CHANGELOG` files.

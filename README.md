@@ -382,6 +382,7 @@ These are with `guidance="compact"`; the default `"full"` adds about 2 ms per co
 - With Redis the whole mirror is stored as one document, so each command reads and decodes the workspace once and writes it back if it changed. The cost grows with the size of the workspace, not of the file touched. Checking the access mode or whether anything is unsaved reads only a small metadata key.
 - `workspace.run` switches mode twice and saves once, on the way back to `host`; a flush with nothing to save does no work. For more than one command, `agent_session` pays the switches once.
 - `python scripts/bench_operations.py [--store redis --redis-url …] [--files N] [--guidance full]` reproduces the table on your machine. It needs no database.
+- `python -m benchmarks.agent_tasks --provider … --model …` measures how well a model works in the shell (pass rate, clean rate, kinds of failed commands). See [docs/model-benchmark.md](docs/model-benchmark.md).
 - `VFS_REDIS_LOCK_RETRY_SECONDS` (default 0.01) is how long a caller sleeps between attempts while another caller, usually a checkpoint, holds the lock.
 
 ### Dead-lettered checkpoints

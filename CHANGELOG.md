@@ -2,8 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- **Model benchmark** (`benchmarks/agent_tasks`, not part of the package): 14 file tasks a model solves through the virtual shell, scored on pass rate, clean rate and the kinds of failed commands. Providers: Anthropic (official SDK), OpenAI, OpenRouter, DeepSeek and any OpenAI-compatible endpoint; a reference run needs no model. Every task's reference solution is run by the test suite, so the tasks cannot fall behind the command set. See `docs/model-benchmark.md`.
+
 ### Fixed
 
+- **A count through a pipe was one too low.** A command's output is kept without its final newline, and the next command in a pipe received it that way, so `grep -n TODO file | wc -l` answered 1 for two matching lines, with exit code 0. A piped command now receives whole lines (`echo -n` still sends none).
+- **An error inside `find -exec` passed for "no match".** `find … -exec grep -w TODO {} \;` uses an option `grep` does not have here; the error was dropped and the command returned nothing with exit code 0. Only a `grep`/`rg` that exits 1 without a message counts as no match now; anything else stops the `find` and is reported.
+- **A heredoc could not write text containing a backtick, `$(` or `||`.** The body was checked for shell syntax like the command line, so Markdown with code spans or a Python docstring was refused as "command substitution". The body is content: with a quoted delimiter (`<<'EOF'`) it is written as given. With an unquoted delimiter a body containing `$(` or a backtick is still refused, since nothing would be expanded, and the error now says to quote the delimiter.
+- A command after a heredoc's terminator line was refused as "multiple heredoc write blocks". It is still refused, but the error (`commands_after_heredoc`) names the command to send separately.
 - **Command logs of commands run before the setup commit were dropped.** A log row points at the shell session, which other connections cannot see until the request that called `ensure()` commits; the log writer's insert failed on the foreign key and the batch was thrown away, including the logs of other workspaces in it. Such logs now wait in memory and are tried again every second for up to `VFS_COMMAND_LOG_RETRY_SECONDS` (default 120, at most 2000 logs), and a batch that fails this way is written session by session, so only the logs of the missing session wait. PostgreSQL only: SQLite does not check foreign keys unless asked to.
 
 ### Tests

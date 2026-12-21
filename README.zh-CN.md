@@ -383,6 +383,7 @@ stop()
 - 使用 Redis 时整个镜像存成一份文档，所以每条命令读取并解码整个 workspace 一次，有变更时再写回。开销随 workspace 的总大小增长，而不是随被改动文件的大小增长。查询访问模式、判断有没有未保存的修改，只读一个很小的元数据键。
 - `workspace.run` 切换两次模式、落盘一次（在切回 `host` 时）；没有东西要保存时，落盘什么都不做。要执行多条命令时，`agent_session` 只付一次切换的开销。
 - `python scripts/bench_operations.py [--store redis --redis-url …] [--files N] [--guidance full]` 可以在你的机器上重现这张表，不需要数据库。
+- `python -m benchmarks.agent_tasks --provider … --model …` 衡量一个模型在这个 shell 里干活的表现（通过率、干净通过率、失败命令的类别）。见 [docs/model-benchmark.zh-CN.md](docs/model-benchmark.zh-CN.md)。
 - `VFS_REDIS_LOCK_RETRY_SECONDS`（默认 0.01）是锁被别的调用方（通常是落盘）占着时，两次尝试之间的等待时间。
 
 ### 死信的落盘
