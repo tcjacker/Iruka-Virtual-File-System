@@ -63,6 +63,8 @@ Write rules:
 - >> appends to an existing file
 - When rewriting an existing file after reading it, prefer >| directly
 - Limited heredoc is supported, for example: cat <<'EOF' > /workspace/file ... EOF
+- With a quoted delimiter (<<'EOF') the body is written exactly as given, backticks and $(...) included
+- Send a heredoc as one command: nothing may follow its terminator line
 - edit / patch also accept heredoc input for existing-file rewrites
 - Use host write_file(..., overwrite=True) or shell >| only after confirmation
 
@@ -165,7 +167,9 @@ def _run_single_command(db: Session, session, cmd: str) -> VirtualCommandResult:
                     artifacts=artifacts,
                 )
             return VirtualCommandResult(stdout=stdout, stderr=stderr, exit_code=last_result.exit_code, artifacts=artifacts)
-        input_text = last_result.stdout
+        # The next command reads complete lines, as it would from a real pipe: without the
+        # final newline `grep ... | wc -l` counted one line too few.
+        input_text = _text_for_redirect([argv], last_result, last_result.stdout)
 
     effective_stdout = last_result.stdout
     effective_stderr = last_result.stderr

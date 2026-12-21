@@ -88,9 +88,12 @@ def parse_pipeline_and_redirect_detailed(cmd: str) -> tuple[dict[str, Any], Pars
     cmd, here_string_text, here_string_error = _extract_here_string(cmd)
     if here_string_error:
         return {}, here_string_error
-    unsupported_error = _detect_unsupported_shell_syntax(cmd)
+    unsupported_error = _detect_unsupported_shell_syntax(_text_checked_for_shell_syntax(cmd))
     if unsupported_error:
         return {}, unsupported_error
+    unquoted_body_error = _unquoted_heredoc_body_error(cmd)
+    if unquoted_body_error:
+        return {}, unquoted_body_error
 
     cmd, stdin_text, heredoc_error = _extract_heredoc(cmd)
     if heredoc_error:
@@ -246,6 +249,47 @@ def _split_chain_with_heredoc(raw_cmd: str) -> list[dict[str, str]] | None:
     return pieces
 
 
+_HEREDOC_MARKER = re.compile(r"<<\s*(?:'([^']+)'|\"([^\"]+)\"|([^\s|;&>]+))")
+
+
+def _heredoc_header(cmd: str) -> tuple[str, re.Match[str] | None]:
+    """The first line of a command that carries a heredoc, and the ``<<DELIM`` match in it."""
+    if "<<" not in cmd or "<<<" in cmd:
+        return "", None
+    header = cmd.splitlines()[0] if cmd.splitlines() else ""
+    return header, _HEREDOC_MARKER.search(header)
+
+
+def _text_checked_for_shell_syntax(cmd: str) -> str:
+    """A heredoc body is file content, not shell: only the command line itself is checked.
+
+    Checking the body rejected any file that mentions ``$(...)``, a backtick (Markdown code,
+    a Python docstring) or ``||``.
+    """
+    header, match = _heredoc_header(cmd)
+    return header if match else cmd
+
+
+def _unquoted_heredoc_body_error(cmd: str) -> ParseErrorDetail | None:
+    """``<<EOF`` (unquoted) asks a real shell to expand ``$(...)`` and backticks in the body.
+
+    Nothing is expanded here, so writing the text as it stands would not be what was asked
+    for. With the delimiter quoted the body is literal in a real shell too, and is accepted.
+    """
+    header, match = _heredoc_header(cmd)
+    if not match or match.group(3) is None:
+        return None
+    body = cmd[len(header) :]
+    if "$(" not in body and "`" not in body:
+        return None
+    delimiter = match.group(3)
+    return make_parse_error(
+        "unsupported_command_substitution",
+        "the heredoc body contains $(...) or a backtick, and command substitution is not supported.",
+        suggestion=f"To write that text as it is, quote the delimiter: <<'{delimiter}' instead of <<{delimiter}.",
+    )
+
+
 def _extract_heredoc(cmd: str) -> tuple[str, str, ParseErrorDetail | None]:
     if "<<" not in cmd:
         return cmd, "", None
@@ -275,6 +319,17 @@ def _extract_heredoc(cmd: str) -> tuple[str, str, ParseErrorDetail | None]:
     if "<<" in header_without_heredoc:
         return "", "", make_parse_error("multiple_heredocs", "multiple heredocs are not supported")
     trailing = "".join(body_lines[terminator_idx + 1 :]).strip()
+    if trailing and "<<" not in trailing:
+        first = trailing.splitlines()[0].strip()
+        return (
+            "",
+            "",
+            make_parse_error(
+                "commands_after_heredoc",
+                f"nothing may follow the heredoc terminator `{delimiter}` in the same command.",
+                suggestion=f"The heredoc was not written. Send it on its own, then `{first[:80]}` as a separate command.",
+            ),
+        )
     if trailing:
         return (
             "",

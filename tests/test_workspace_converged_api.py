@@ -688,6 +688,84 @@ class RedirectNewlineTest(ConvergedApiTestBase):
             self.assertEqual(handle.read_file(db, "/workspace/files/out-doc.txt"), "alpha\nbeta\n")
 
 
+class PipeLineCountTest(ConvergedApiTestBase):
+    """A command reading from a pipe gets whole lines, so counts are right."""
+
+    FILES = {
+        "/workspace/src/app.py": "# TODO one\nx = 1\n# TODO two\n",
+        "/workspace/src/db.py": "# TODO three\n",
+        "/workspace/src/clean.py": "y = 2\n",
+    }
+
+    def test_wc_counts_every_line_of_a_piped_search(self) -> None:
+        handle = self._handle(1501, self.FILES)
+        with self.SessionLocal() as db:
+            with handle.agent_session(db) as shell:
+                self.assertEqual(shell.run("grep -n TODO /workspace/src/app.py | wc -l")["stdout"], "2")
+                self.assertEqual(shell.run("grep -n TODO /workspace/src/db.py | wc -l")["stdout"], "1")
+                self.assertEqual(shell.run("cat /workspace/src/app.py | wc -l")["stdout"], "3")
+                self.assertEqual(shell.run("ls /workspace/src | wc -l")["stdout"], "3")
+                self.assertEqual(shell.run("echo one | wc -l")["stdout"], "1")
+                self.assertEqual(shell.run("echo -n one | wc -l")["stdout"], "0")
+                found = shell.run("find /workspace/src -type f -exec grep -n TODO {} \\; | wc -l")
+                self.assertEqual((found["exit_code"], found["stdout"]), (0, "3"))
+
+    def test_other_pipe_readers_are_unchanged(self) -> None:
+        handle = self._handle(1502, self.FILES)
+        with self.SessionLocal() as db:
+            with handle.agent_session(db) as shell:
+                self.assertEqual(shell.run("ls /workspace/src | sort | tail -n 1")["stdout"], "db.py")
+                self.assertEqual(
+                    shell.run("grep -n TODO /workspace/src/app.py | head -n 1")["stdout"],
+                    "/workspace/src/app.py:1:# TODO one",
+                )
+                counted = shell.run("find /workspace/src -name 'app.py' | xargs grep -c TODO")
+                self.assertEqual((counted["exit_code"], counted["stdout"]), (0, "2"))
+                shell.run("ls /workspace/src | sort > /workspace/names.txt")
+            self.assertEqual(handle.read_file(db, "/workspace/names.txt"), "app.py\nclean.py\ndb.py\n")
+
+
+class FindExecErrorTest(ConvergedApiTestBase):
+    def test_an_error_inside_exec_is_reported_and_no_match_is_not(self) -> None:
+        handle = self._handle(1503, PipeLineCountTest.FILES)
+        with self.SessionLocal() as db:
+            with handle.agent_session(db) as shell:
+                with self.assertLogs("iruka_vfs", level="ERROR"):
+                    wrong = shell.run("find /workspace/src -type f -exec grep -n -w TODO {} \\;")
+                self.assertEqual(wrong["exit_code"], 1)
+                self.assertIn("grep: unsupported option: -w", wrong["stderr"])
+                with self.assertLogs("iruka_vfs", level="ERROR"):
+                    piped = shell.run("find /workspace/src -type f -exec grep -n -w TODO {} \\; | wc -l")
+                self.assertEqual((piped["exit_code"], piped["stdout"]), (1, ""))
+
+                none = shell.run("find /workspace/src -type f -exec grep -l NOPE {} \\;")
+                self.assertEqual((none["exit_code"], none["stdout"], none["stderr"]), (0, "", ""))
+                some = shell.run("find /workspace/src -type f -exec grep -l TODO {} \\;")
+                self.assertEqual(some["stdout"], "/workspace/src/app.py\n/workspace/src/db.py")
+
+
+class HeredocContentTest(ConvergedApiTestBase):
+    def test_a_file_with_backticks_and_dollar_parens_can_be_written(self) -> None:
+        handle = self._handle(1504, {"/workspace/lib/retry.py": "old\n"})
+        body = '"""Call ``func`` up to $(n) times."""\nok = a || b\n'
+        with self.SessionLocal() as db:
+            with handle.agent_session(db) as shell:
+                written = shell.run(f"cat <<'EOF' >| /workspace/lib/retry.py\n{body}EOF")
+                self.assertEqual((written["exit_code"], written["stderr"]), (0, ""))
+            self.assertEqual(handle.read_file(db, "/workspace/lib/retry.py"), body)
+
+    def test_a_command_after_the_terminator_leaves_the_file_unwritten(self) -> None:
+        handle = self._handle(1505, {"/workspace/a.md": "x\n"})
+        with self.SessionLocal() as db:
+            with handle.agent_session(db) as shell:
+                with self.assertLogs("iruka_vfs", level="ERROR"):
+                    result = shell.run("cat <<'EOF' > /workspace/b.md\nhello\nEOF\ncat /workspace/b.md")
+                self.assertEqual(result["exit_code"], 2)
+                self.assertEqual(result["artifacts"]["parse_error"]["kind"], "commands_after_heredoc")
+                self.assertIn("`cat /workspace/b.md` as a separate command", result["stderr"])
+            self.assertEqual(sorted(handle.read_directory(db, "/workspace")), ["/workspace/a.md"])
+
+
 class SedRangeTest(ConvergedApiTestBase):
     def test_sed_prints_inclusive_range(self) -> None:
         handle = self._handle(911)

@@ -241,7 +241,9 @@ def _run_find_exec(
         if result.exit_code == 0 and result.stdout:
             stdout_lines.extend(line for line in result.stdout.splitlines() if line)
             continue
-        if result.exit_code == 1 and argv and argv[0] in {"grep", "rg"}:
+        # Exit 1 with nothing on stderr is "no match in this file". Exit 1 with a message is
+        # an error (an option the command does not have), and must not pass for no match.
+        if result.exit_code == 1 and not result.stderr and argv and argv[0] in {"grep", "rg"}:
             continue
         return VirtualCommandResult(
             result.stdout,

@@ -99,6 +99,41 @@ class CommandParserTest(unittest.TestCase):
         self.assertEqual(parsed["pipeline"], [["patch", "--path", "/workspace/file.txt"]])
         self.assertEqual(parsed["stdin_text"], "@@ -1,1 +1,1 @@\n-old\n+new\n")
 
+    def test_a_quoted_heredoc_body_is_content_not_shell(self) -> None:
+        body = "Use `retry()` or $(nothing).\na || b, 2>err, &>all\n"
+        parsed, error = parse_pipeline_and_redirect(f"cat <<'EOF' > /workspace/notes.md\n{body}EOF")
+        self.assertIsNone(error)
+        self.assertEqual(parsed["stdin_text"], body)
+        self.assertEqual(parsed["redirect"]["path"], "/workspace/notes.md")
+
+    def test_shell_syntax_on_the_heredoc_command_line_is_still_rejected(self) -> None:
+        parsed, error = parse_pipeline_and_redirect("cat <<'EOF' > /workspace/$(pwd).md\nhello\nEOF")
+        self.assertEqual(parsed, {})
+        self.assertEqual(error, "parse error: command substitution is not supported; use plain commands only")
+
+    def test_an_unquoted_heredoc_with_substitution_says_how_to_write_it_literally(self) -> None:
+        parsed, error = parse_pipeline_and_redirect("cat <<EOF > /workspace/notes.md\nUse `retry()`.\nEOF")
+        self.assertEqual(parsed, {})
+        self.assertEqual(
+            error,
+            "parse error: the heredoc body contains $(...) or a backtick, and command substitution is not "
+            "supported. To write that text as it is, quote the delimiter: <<'EOF' instead of <<EOF.",
+        )
+        parsed, error = parse_pipeline_and_redirect("cat <<EOF > /workspace/notes.md\na || b\nEOF")
+        self.assertIsNone(error)
+        self.assertEqual(parsed["stdin_text"], "a || b\n")
+
+    def test_a_command_after_the_heredoc_terminator_is_named_in_the_error(self) -> None:
+        parsed, error = parse_pipeline_and_redirect(
+            "cat <<'EOF' > /workspace/a\none\nEOF\ncat /workspace/a"
+        )
+        self.assertEqual(parsed, {})
+        self.assertEqual(
+            error,
+            "parse error: nothing may follow the heredoc terminator `EOF` in the same command. "
+            "The heredoc was not written. Send it on its own, then `cat /workspace/a` as a separate command.",
+        )
+
     def test_rejects_multiple_heredoc_write_blocks_in_one_raw_command(self) -> None:
         parsed, error = parse_pipeline_and_redirect(
             "cat <<'EOF' >| /workspace/a\none\nEOF\ncat <<'EOF' >| /workspace/b\ntwo\nEOF"
