@@ -186,7 +186,7 @@ Write rules:
 - for multi-line file creation, you may use: cat <<'EOF' > /workspace/file ... EOF
 - `edit` / `patch` also accept a single heredoc input
 - one raw command must not chain multiple heredoc write blocks; split them with `;` or `&&`
-- `cmd || other`, `2>/dev/null`, and one-line groups `( a; b )` / `{ a; b; }` (optionally followed by `| cmd` or `> file`) are supported
+- `cmd || other`, `2>/dev/null`, and groups `( a; b )` / `{ a; b; }` (optionally followed by `| cmd` or `> file`) are supported
 - do not generate real-shell extras such as: general `||`, <, <<<, 1>, general 2>, &>, $(...), `...`
 
 Before finishing a multi-file task:

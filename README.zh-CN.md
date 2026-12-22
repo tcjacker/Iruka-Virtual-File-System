@@ -189,7 +189,7 @@ pwd, cd, ls, cat, nl, find, rg, grep, status, verify, wc, mkdir, touch, cp [-r],
 - 多行写文件时可以使用：cat <<'EOF' > /workspace/file ... EOF
 - `edit` / `patch` 也支持单个 heredoc 输入
 - 单条 raw command 里不要串多个 heredoc 写入块；需要用 `;` 或 `&&` 拆成两条命令
-- 支持 `cmd || other`、`2>/dev/null`，以及单行分组 `( a; b )` / `{ a; b; }`（后面可以接 `| cmd` 或 `> file`）
+- 支持 `cmd || other`、`2>/dev/null`，以及分组 `( a; b )` / `{ a; b; }`（后面可以接 `| cmd` 或 `> file`）
 - 不要生成真实 shell 扩展语法：通用 `||`、<、<<<、1>、通用 `2>`、&>、$(...)、`...`
 
 多文件任务结束前：

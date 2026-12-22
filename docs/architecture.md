@@ -50,6 +50,7 @@ iruka_vfs/
     workspace.py
     node.py
     command_log.py
+  shell_lexer.py
   command_parser.py
   parse_errors.py
   limits.py                  # size, count, output and search limits

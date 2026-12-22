@@ -592,6 +592,18 @@ class ShellSyntaxTest(ShellCommandsTestBase):
         self.assertIn("missing.txt", results[3]["stderr"])
         self.assertEqual((results[4]["exit_code"], results[4]["stdout"]), (0, "ran"))
 
+    def test_a_quoted_operator_does_not_redirect_or_pipe(self) -> None:
+        results, tree = self._run_all(
+            [
+                "cd /workspace && echo '>' marker.txt",
+                "echo 'a|b' > /workspace/table.md && grep -c '|' /workspace/table.md",
+                "echo 'x 2>/dev/null y; z && w'",
+                "(\n echo two\n echo one\n) | sort",
+            ]
+        )
+        self.assertEqual([r["stdout"] for r in results], ["> marker.txt", "1", "x 2>/dev/null y; z && w", "one\ntwo"])
+        self.assertNotIn("/workspace/marker.txt", tree)
+
     def test_test_command_answers_with_its_exit_code(self) -> None:
         with self.assertLogs("iruka_vfs", level="ERROR"):
             results, tree = self._run_all(

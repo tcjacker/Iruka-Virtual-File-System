@@ -5,7 +5,7 @@
 ### 新增
 
 - **`cmd || other`**：只在 `cmd` 失败时执行 `other`，可以和 `&&`、`;` 像在 shell 里一样连用。以前除了 `|| true`、`|| :`、`|| help`、`|| echo text` 之外都是解析错误；这四种写法的行为和 artifacts 不变。
-- **单行分组：** `( a; b )` 和 `{ a; b; }` 把里面的命令当作一步执行，后面可以接 `| cmd`、`> file` 或 `>> file`。`( ... )` 里的 `cd` 不会带到分组外面。分组里的控制流仍然会在执行任何命令之前被拒绝。
+- **分组：** `( a; b )` 和 `{ a; b; }` 把里面的命令当作一步执行，后面可以接 `| cmd`、`> file` 或 `>> file`。`( ... )` 里的 `cd` 不会带到分组外面。分组里的控制流仍然会在执行任何命令之前被拒绝。
 - **`awk`** 在 `print` 之外只多支持这几种固定写法：`{gsub(/re/, "text"); print}`（以及 `sub`，`&` 表示匹配到的内容）、`{n[$3]++} END {for (k in n) print k, n[k]}`（或 `n[$1] += $2`）、`{s += $2} END {print s}`。键按第一次出现的顺序输出。
 - **`find -printf`** 支持 `%p`、`%P`、`%f`、`%h`；**`find -type l`** 不匹配任何东西（工作区里没有链接），所以 `-type f -o -type l` 就是文件。
 - **`test` 和 `[ ... ]`**：支持 `-e`、`-f`、`-d`、`-s`、`-n`、`-z`、`=`、`!=` 和前置的 `!`，只返回退出码 0 或 1、不输出内容，用于 `test -f log && cat log || echo missing` 这类写法。
@@ -17,6 +17,8 @@
 - `python`、`perl`、`sh`、`bash`、`node` 等被拒绝时会给出该用哪些命令，不再只是 "Try: help"。
 - 进程替换 `<( ... )` 有了自己的解析错误（`unsupported_process_substitution`）；以前会被当成名为 `(sort` 的文件。
 - 宿主如果按 `unsupported_or_fallback` 这个解析错误做判断，普通的 `|| command` 不会再触发它。
+- 随着命令行改为只扫描一次：接受 `cmd > out 2>&1`；`cat a || cat <<EOF` 和 `cat <<EOF > a && echo ok`（heredoc 首行后面还有命令）按命令链执行；分组可以跨行；here-string 后面可以接管道（`grep x <<< 'text' | sort`）；`ls & pwd` 会以 `unsupported_background` 被拒绝，不再把 `&` 和 `pwd` 当成 `ls` 的参数；命令中间出现的 `( ... )` 会以 `unsupported_group_position` 被拒绝。
+- 双引号里的 `\$` 和 `` \` `` 现在得到 `$` 和反引号，和 shell 一致；以前反斜杠会留在文本里。
 
 ### 修复
 
@@ -24,6 +26,7 @@
 - **`mv` 到已存在的文件**时，提示是 "redirect: file already exists … rerun the same command with >|"，这个建议对 `mv` 不适用。现在会说明目标已存在、请先删除或换个名字；`mv a a` 会报两者是同一个文件。
 - 基准把以“搜索无匹配”结尾的命令链（`cat f; rg word f`，退出码 1、stderr 为空）算成了失败命令。
 - **管道会在第一个退出码非 0 的命令处中断**，即使那只是一个状态：`diff a b | grep '^>'` 返回的是未过滤的整段 diff，`grep word f | wc -l` 返回空且退出码为 1，而 shell 会输出 `0`。现在只要该命令没有报错信息，管道后面的命令就继续执行，退出码由最后一个命令决定。带报错信息失败的命令（`cat missing | wc -l`）仍然会中断管道，并返回它的报错和退出码。
+- **带引号的运算符会被当成运算符**（当它是一个完整的参数时）：`grep '|' file` 被当成管道执行，`echo '>' x` 会创建文件 `x`，`echo '2>&1'` 会丢掉参数。引号里的文字还会被当成语法检查或改写：`grep 'a || b' f` 和 `grep '&>' f` 被拒绝，`echo 'a << b'` 报缺少 heredoc 结束符，`echo 'a 2>/dev/null b'` 丢了其中的文字，`echo 'x;y' && cat <<EOF` 在引号里的 `;` 处被切断。现在命令行只扫描一次、切成 token（`iruka_vfs/shell_lexer.py`），后面每一步都只处理 token。
 
 ## 0.3.0
 

@@ -5,7 +5,7 @@
 ### Added
 
 - **`cmd || other`** runs `other` only when `cmd` failed, and chains with `&&` and `;` as in a shell. It used to be a parse error except for `|| true`, `|| :`, `|| help` and `|| echo text`; those four keep their behaviour and artifacts.
-- **Groups on one line:** `( a; b )` and `{ a; b; }` run their commands as one step, and may be followed by `| cmd`, `> file` or `>> file`. A `cd` inside `( ... )` does not outlive the group. Control flow inside a group is still refused before anything runs.
+- **Groups:** `( a; b )` and `{ a; b; }` run their commands as one step, and may be followed by `| cmd`, `> file` or `>> file`. A `cd` inside `( ... )` does not outlive the group. Control flow inside a group is still refused before anything runs.
 - **`awk`**, in exactly these forms beyond `print`: `{gsub(/re/, "text"); print}` (and `sub`, `&` for the match), `{n[$3]++} END {for (k in n) print k, n[k]}` (or `n[$1] += $2`), and `{s += $2} END {print s}`. Keys come out in the order they were first seen.
 - **`find -printf`** with `%p`, `%P`, `%f`, `%h`, and **`find -type l`**, which matches nothing because the workspace has no links, so `-type f -o -type l` is the files.
 - **`test` and `[ ... ]`** with `-e`, `-f`, `-d`, `-s`, `-n`, `-z`, `=`, `!=` and a leading `!`: exit 0 or 1 and no output, for `test -f log && cat log || echo missing`.
@@ -17,6 +17,8 @@
 - `python`, `perl`, `sh`, `bash`, `node` and the like are refused with the commands to use instead, not just "Try: help".
 - Process substitution `<( ... )` is refused with its own parse error (`unsupported_process_substitution`); it used to be read as a file named `(sort`.
 - A host that matched on the `unsupported_or_fallback` parse error will no longer see it for an ordinary `|| command`.
+- Following from the single scan of the command line: `cmd > out 2>&1` is accepted; `cat a || cat <<EOF` and `cat <<EOF > a && echo ok` (commands after a heredoc on its first line) run as chains; a group may span lines; a here-string may be followed by a pipe (`grep x <<< 'text' | sort`); `ls & pwd` is refused as `unsupported_background` instead of passing `&` and `pwd` to `ls`; a `( ... )` in the middle of a command is refused as `unsupported_group_position`.
+- Inside double quotes `\$` and `` \` `` now give `$` and a backtick, as in a shell; the backslash used to stay in the text.
 
 ### Fixed
 
@@ -24,6 +26,7 @@
 - **`mv` onto an existing file** said "redirect: file already exists … rerun the same command with >|", advice that does not apply to `mv`. It now says the target exists and to remove it or pick another name, and `mv a a` reports that the two are the same file.
 - The benchmark counted a chain that ends in a search with no match (`cat f; rg word f`, exit code 1, nothing on stderr) as a failed command.
 - **A pipe stopped at the first command that exited non-zero**, even when that was only a status: `diff a b | grep '^>'` returned the whole diff unfiltered, and `grep word f | wc -l` returned nothing with exit code 1 where a shell prints `0`. The rest of the pipe now runs when the command printed no error, and the last command decides the exit code. A command that fails with a message (`cat missing | wc -l`) still stops the pipe with that message and its exit code.
+- **A quoted operator was taken for an operator** when it was a whole argument: `grep '|' file` ran as a pipe, `echo '>' x` created the file `x`, and `echo '2>&1'` lost its argument. Quoted text was also checked as syntax or rewritten: `grep 'a || b' f` and `grep '&>' f` were refused, `echo 'a << b'` asked for a heredoc terminator, `echo 'a 2>/dev/null b'` lost those words, and `echo 'x;y' && cat <<EOF` was cut at the quoted `;`. The command line is now scanned once into tokens (`iruka_vfs/shell_lexer.py`) and every later step works on those.
 
 ## 0.3.0
 

@@ -192,5 +192,81 @@ class CommandParserTest(unittest.TestCase):
         )
 
 
+class QuotedOperatorTest(unittest.TestCase):
+    """Text inside quotes is text, whatever it looks like: every step sees the same tokens."""
+
+    def _argv(self, command: str):
+        parsed, error = parse_pipeline_and_redirect(command)
+        self.assertIsNone(error, command)
+        return parsed
+
+    def test_a_quoted_operator_is_an_argument(self) -> None:
+        cases = {
+            "grep '|' f": [["grep", "|", "f"]],
+            "echo '>' x": [["echo", ">", "x"]],
+            'echo ">>" x': [["echo", ">>", "x"]],
+            "grep '<' f": [["grep", "<", "f"]],
+            "echo '2>&1'": [["echo", "2>&1"]],
+            "echo 'a 2>/dev/null b'": [["echo", "a 2>/dev/null b"]],
+            "grep 'a || b' f": [["grep", "a || b", "f"]],
+            "grep '&>' f": [["grep", "&>", "f"]],
+            "echo 'a << b'": [["echo", "a << b"]],
+            'echo "a <(b)" \'x & y\'': [["echo", "a <(b)", "x & y"]],
+            "echo a\\|b \\> c": [["echo", "a|b", ">", "c"]],
+            "cut -d'|' -f2 f | sort": [["cut", "-d|", "-f2", "f"], ["sort"]],
+        }
+        for command, pipeline in cases.items():
+            with self.subTest(command=command):
+                parsed = self._argv(command)
+                self.assertEqual(parsed["pipeline"], pipeline)
+                self.assertIsNone(parsed["redirect"])
+                self.assertFalse(parsed["discard_stderr"] or parsed["merge_stderr"])
+
+    def test_operators_outside_quotes_still_work_without_spaces(self) -> None:
+        parsed = self._argv("cat a|sort>out")
+        self.assertEqual((parsed["pipeline"], parsed["redirect"]["path"]), ([["cat", "a"], ["sort"]], "out"))
+        parsed = self._argv("cat a 2>/dev/null | wc -l > out 2>&1")
+        self.assertEqual(parsed["pipeline"], [["cat", "a"], ["wc", "-l"]])
+        self.assertTrue(parsed["discard_stderr"] and parsed["merge_stderr"])
+        parsed = self._argv("grep demo <<< 'a b' | sort")
+        self.assertEqual((parsed["pipeline"], parsed["stdin_text"]), ([["grep", "demo"], ["sort"]], "a b\n"))
+
+    def test_the_chain_is_split_outside_quotes_only(self) -> None:
+        self.assertEqual(split_chain("echo 'a && b; c || d' && pwd"), [{"op": ";", "cmd": "echo 'a && b; c || d'"}, {"op": "&&", "cmd": "pwd"}])
+        self.assertEqual(
+            split_chain("echo 'x;y' && cat <<EOF > f\nbody; more\nEOF\npwd"),
+            [{"op": ";", "cmd": "echo 'x;y'"}, {"op": "&&", "cmd": "cat <<EOF > f\nbody; more\nEOF"}, {"op": ";", "cmd": "pwd"}],
+        )
+        self.assertEqual(
+            split_chain("cat a || cat <<'EOF'\nfallback\nEOF"),
+            [{"op": ";", "cmd": "cat a"}, {"op": "||", "cmd": "cat <<'EOF'\nfallback\nEOF"}],
+        )
+        self.assertEqual(
+            split_chain("cat <<'EOF' > a && echo ok\nbody\nEOF"),
+            [{"op": ";", "cmd": "cat <<'EOF' > a\nbody\nEOF"}, {"op": "&&", "cmd": "echo ok"}],
+        )
+        self.assertEqual(split_chain("(\n echo a\n echo ')'\n) | sort; pwd"), [{"op": ";", "cmd": "(\n echo a\n echo ')'\n) | sort"}, {"op": ";", "cmd": "pwd"}])
+
+    def test_what_is_not_supported_is_named(self) -> None:
+        for command, kind in {
+            "ls & pwd": "unsupported_background",
+            "echo a | (cat)": "unsupported_group_position",
+            "echo 'open": "shlex_error",
+            "echo a 2>> err.log": "unsupported_general_stderr_redirect",
+            "echo a >&2": "unsupported_general_stderr_redirect",
+            'echo "$(pwd)"': "unsupported_command_substitution",
+            "diff <(sort a) b": "unsupported_process_substitution",
+        }.items():
+            with self.subTest(command=command):
+                from iruka_vfs.command_parser import parse_pipeline_and_redirect_detailed
+
+                parsed, error = parse_pipeline_and_redirect_detailed(command)
+                self.assertEqual((parsed, error.kind), ({}, kind))
+
+    def test_escapes_inside_double_quotes_follow_the_shell(self) -> None:
+        parsed = self._argv('echo "cost \\$5 for \\"x\\" at 10\\%" \'\\$5\'')
+        self.assertEqual(parsed["pipeline"], [["echo", 'cost $5 for "x" at 10\\%', "\\$5"]])
+
+
 if __name__ == "__main__":
     unittest.main()

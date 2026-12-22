@@ -68,7 +68,8 @@ Shell syntax:
 - Pipes: cmd | cmd.  Input from a file: cmd < file
 - An unquoted * or ? in an argument is expanded to the matching paths (** crosses directories)
 - cmd || other runs other only when cmd failed; 2>/dev/null and 2>&1 are accepted
-- ( a; b ) and { a; b; } group commands on one line, and may be followed by | cmd or > file
+- ( a; b ) and { a; b; } group commands, and may be followed by | cmd or > file
+- Text in quotes is never an operator: grep '|' file, echo 'a > b'
 - Not supported: variables ($NAME), $(...), backticks, for/while/if, functions, python, git
 
 Discovery tips:
