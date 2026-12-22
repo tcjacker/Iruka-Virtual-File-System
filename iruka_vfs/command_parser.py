@@ -317,6 +317,10 @@ def shell_tokens(cmd: str) -> list[str]:
     return [_restore_marked(token) for token in merged]
 
 
+_VALUE_OPTIONS = frozenset({"--path", "--find", "--replace", "--unified"})
+_KNOWN_OPTIONS = _VALUE_OPTIONS | {"--all"}
+
+
 def parse_options(args: list[str]) -> dict[str, Any]:
     values: dict[str, Any] = {"flags": set()}
     idx = 0
@@ -325,6 +329,11 @@ def parse_options(args: list[str]) -> dict[str, Any]:
         if token.startswith("--"):
             next_idx = idx + 1
             parts: list[str] = []
+            # The word after an option that takes a value is that value, even when it starts
+            # with "--": a unified diff begins with "--- a/file".
+            if token in _VALUE_OPTIONS and next_idx < len(args) and args[next_idx] not in _KNOWN_OPTIONS:
+                parts.append(args[next_idx])
+                next_idx += 1
             while next_idx < len(args) and not args[next_idx].startswith("--"):
                 parts.append(args[next_idx])
                 next_idx += 1

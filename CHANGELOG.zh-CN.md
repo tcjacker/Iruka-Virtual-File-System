@@ -6,6 +6,10 @@
 
 - **`find` 按起点的写法输出路径**，和真实的 find 一致：`find src` 输出 `src/app.py`，`find .`（或不写路径）输出 `./src/app.py`，只有起点是绝对路径时才输出绝对路径。以前一律输出绝对路径，所以 `find chapters -name '*.md' | sed 's#^chapters/##'` 什么都没改。`-path` 按输出的形式匹配。`find -delete` 仍然报告它删掉的绝对路径。宿主如果从相对起点的 `find` 输出里读路径，现在拿到的是相对路径。
 
+### 修复
+
+- **`patch --unified` 和 `edit --find` / `--replace` 接受以 `--` 开头的值。** 以前这些选项后面的词会被当成另一个选项，所以直接写在参数里的 unified diff（第一行是 `--- a/file`）会被拒绝并提示 "require either --unified …"，`edit f --find '--quiet' --replace '--verbose'` 则提示 "require --find and --replace"。
+
 ## 0.3.0
 
 ### 从 0.2.x 升级

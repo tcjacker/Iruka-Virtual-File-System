@@ -482,6 +482,20 @@ class ShellSyntaxTest(ShellCommandsTestBase):
         self.assertEqual(result["exit_code"], 1)
         self.assertIn("missing.txt", result["stderr"])
 
+    def test_an_option_value_may_start_with_two_dashes(self) -> None:
+        files = {"/workspace/app.cfg": "name=billing\nreplicas=2\nmode=--quiet\n"}
+        diff = "--- a/app.cfg\n+++ b/app.cfg\n@@ -1,3 +1,3 @@\n name=billing\n-replicas=2\n+replicas=4\n mode=--quiet\n"
+        results, tree = self._run_all(
+            [
+                f"patch --path /workspace/app.cfg --unified '{diff}'",
+                "edit /workspace/app.cfg --find '--quiet' --replace '--verbose'",
+                "edit /workspace/app.cfg --find name=billing --replace name=pay --all",
+            ],
+            files,
+        )
+        self.assertEqual([(r["exit_code"], r["stderr"]) for r in results], [(0, "")] * 3)
+        self.assertEqual(tree["/workspace/app.cfg"], "name=pay\nreplicas=4\nmode=--verbose\n")
+
 
 class TextToolsTest(unittest.TestCase):
     def test_sort_and_uniq(self) -> None:

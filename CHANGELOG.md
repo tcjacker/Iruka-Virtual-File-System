@@ -6,6 +6,10 @@
 
 - **`find` prints paths the way the start was written**, as the real one does: `find src` gives `src/app.py`, `find .` (or no path) gives `./src/app.py`, and only an absolute start gives absolute paths. It always printed absolute paths, so `find chapters -name '*.md' | sed 's#^chapters/##'` changed nothing. `-path` is matched against the printed form. `find -delete` still reports the absolute paths it removed. A host that reads paths out of the stdout of a `find` with a relative start now gets relative ones.
 
+### Fixed
+
+- **`patch --unified` and `edit --find` / `--replace` accept a value that starts with `--`.** The word after one of these options was taken for another option, so a unified diff written in the argument (its first line is `--- a/file`) was refused with "require either --unified …", and `edit f --find '--quiet' --replace '--verbose'` with "require --find and --replace".
+
 ## 0.3.0
 
 ### Upgrading from 0.2.x
