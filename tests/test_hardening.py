@@ -1122,8 +1122,8 @@ class RedisReadReuseTest(unittest.TestCase):
                 self.assertEqual(shell.run("cat /workspace/docs/f2.md")["exit_code"], 0)
                 self.assertEqual(stores, [])
                 # What the metadata-only stores left in Redis still fits the files.
-                self.assertEqual(shell.run("cat f1.md")["stdout"], "needle 1\nmore")
-                self.assertEqual(shell.run("cat new.md")["stdout"], "new")
+                self.assertEqual(shell.run("cat f1.md")["stdout"], "needle 1\nmore\n")
+                self.assertEqual(shell.run("cat new.md")["stdout"], "new\n")
                 self.assertEqual(shell.run("echo again >> f2.md")["exit_code"], 0)
             self.assertEqual(handle.read_file(db, "/workspace/docs/f2.md"), "needle 2\nagain\n")
             self.assertEqual(handle.read_file(db, "/workspace/docs/new.md"), "new\n")
@@ -1140,7 +1140,7 @@ class RedisReadReuseTest(unittest.TestCase):
             self.assertTrue(handle.flush())
             self.assertEqual(handle.run(db, "cat /workspace/docs/f1.md", guidance="compact")["exit_code"], 0)
             stores = self._record_stores(store)
-            self.assertEqual(handle.run(db, "cat /workspace/docs/f1.md", guidance="compact")["stdout"], "text")
+            self.assertEqual(handle.run(db, "cat /workspace/docs/f1.md", guidance="compact")["stdout"], "text\n")
             # To agent and back: two metadata stores. The save that follows the switch back
             # is the checkpoint's own store.
             self.assertEqual(stores.count(True), 2)

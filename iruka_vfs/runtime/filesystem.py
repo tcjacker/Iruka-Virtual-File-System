@@ -357,6 +357,26 @@ def delete_node(db: Session, node) -> None:
     _persist_delete_node(db, node)
 
 
+def delete_nodes(db: Session, nodes: list) -> None:
+    """Delete several nodes in one mirror mutation; give children before their parents."""
+    from iruka_vfs import service
+
+    if not nodes:
+        return
+
+    def mutate(mirror):
+        changed = False
+        for node in nodes:
+            changed = _mutate_delete_node(service, mirror, node)[1] or changed
+        return changed, changed
+
+    service._mutate_workspace_mirror(
+        int(nodes[0].workspace_id), tenant_key=getattr(nodes[0], "tenant_id", None), mutate=mutate
+    )
+    for node in nodes:
+        _persist_delete_node(db, node)
+
+
 def _mutate_delete_node(service, mirror, node):
     node_id = int(node.id)
     doomed = mirror.nodes.get(node_id)

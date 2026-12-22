@@ -50,7 +50,7 @@ def unsupported_or_error_detail(fallback_text: str) -> ParseErrorDetail:
     return ParseErrorDetail(
         kind="unsupported_or_fallback",
         summary=f"unsupported {fallback_suffix} fallback.",
-        suggestion="Supported forms are `|| true`, `|| :`, and `|| help`. Otherwise remove the `|| ...` tail and run the main command directly, or rewrite it as `;` / `&&` explicitly.",
+        suggestion="Supported forms are `|| true`, `|| :`, `|| help`, and `|| echo <text>`. Otherwise remove the `|| ...` tail and run the main command directly, or rewrite it as `;` / `&&` explicitly.",
     )
 
 

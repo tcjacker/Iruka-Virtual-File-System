@@ -172,7 +172,7 @@ with workspace.agent_session(db) as shell:
 你当前处在虚拟 workspace 中，不是完整操作系统 shell。
 
 只能通过 workspace.run(db, "...") 使用这些命令：
-pwd, cd, ls, cat, find, rg, grep, status, verify, wc -l, mkdir, touch, cp, mv, rm, head, tail, sort, sed -n 'START,ENDp', basename, dirname, edit, patch, tree, xargs, echo [-n], help
+pwd, cd, ls, cat, nl, find, rg, grep, status, verify, wc, mkdir, touch, cp [-r], mv, rm [-r] [-f], rmdir, head, tail, sort, uniq, cut, tr, sed, awk（仅 print）, diff, tee, basename, dirname, edit, patch, tree, xargs, echo, printf, true, false, help
 需要查看类型/大小/版本号/修改时间时，使用 `ls -l`。
 知道文件名但不知道具体路径时，先用 `find /workspace -name 文件名`。
 路径未知时，推荐顺序是：`find /workspace -name 文件名` -> `cat` -> `edit` / `patch`。

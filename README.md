@@ -169,7 +169,7 @@ Recommended minimal agent prompt:
 You are in a virtual workspace, not a full OS shell.
 
 Use workspace.run(db, "...") with only these commands:
-pwd, cd, ls, cat, find, rg, grep, status, verify, wc -l, mkdir, touch, cp, mv, rm, head, tail, sort, sed -n 'START,ENDp', basename, dirname, edit, patch, tree, xargs, echo [-n], help
+pwd, cd, ls, cat, nl, find, rg, grep, status, verify, wc, mkdir, touch, cp [-r], mv, rm [-r] [-f], rmdir, head, tail, sort, uniq, cut, tr, sed, awk (print only), diff, tee, basename, dirname, edit, patch, tree, xargs, echo, printf, true, false, help
 Use `ls -l` when you need type/size/version/mtime.
 When you know a filename but not its exact path, start with `find /workspace -name <name>`.
 When the path is unknown, prefer: `find /workspace -name <name>` -> `cat` -> `edit` / `patch`.

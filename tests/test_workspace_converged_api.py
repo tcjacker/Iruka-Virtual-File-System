@@ -56,7 +56,7 @@ class RunTest(ConvergedApiTestBase):
         with self.SessionLocal() as db:
             result = handle.run(db, "cat /workspace/files/demo.txt")
             self.assertEqual(result["exit_code"], 0)
-            self.assertEqual(result["stdout"], "line1\nline2\nline3\nline4")
+            self.assertEqual(result["stdout"], "line1\nline2\nline3\nline4\n")
             self.assertEqual(self._mode(db, handle), "host")
 
     def test_run_restores_host_even_when_entered_in_agent_mode(self) -> None:
@@ -152,7 +152,7 @@ class AgentSessionTest(ConvergedApiTestBase):
                     shell.run("edit /workspace/files/demo.txt --find line2 --replace LINE2")
                     result = shell.run("sed -n '1,2p' /workspace/files/demo.txt")
                     self.assertEqual(self._mode(db, handle), "agent")
-            self.assertEqual(result["stdout"], "LINE1\nLINE2")
+            self.assertEqual(result["stdout"], "LINE1\nLINE2\n")
             self.assertEqual(switches, [("agent", True), ("host", True)])
             self.assertEqual(self._mode(db, handle), "host")
             self.assertEqual(handle.read_file(db, "/workspace/files/demo.txt"), "LINE1\nLINE2\nline3\nline4\n")
@@ -224,10 +224,10 @@ class AppendTest(ConvergedApiTestBase):
             with handle.agent_session(db) as shell:
                 handle.append(db, "/workspace/meeting/transcript.md", "line a\n")
                 self.assertEqual(self._mode(db, handle), "agent")
-                self.assertEqual(shell.run("cat /workspace/meeting/transcript.md")["stdout"], "line a")
+                self.assertEqual(shell.run("cat /workspace/meeting/transcript.md")["stdout"], "line a\n")
                 shell.run("edit /workspace/meeting/transcript.md --find 'line a' --replace 'LINE A'")
                 handle.append(db, "/workspace/meeting/transcript.md", "line b\n")
-                self.assertEqual(shell.run("tail -n 1 /workspace/meeting/transcript.md")["stdout"], "line b")
+                self.assertEqual(shell.run("tail -n 1 /workspace/meeting/transcript.md")["stdout"], "line b\n")
             self.assertEqual(handle.read_file(db, "/workspace/meeting/transcript.md"), "LINE A\nline b\n")
             self.assertEqual(self._mode(db, handle), "host")
 
@@ -359,11 +359,11 @@ class TailTest(ConvergedApiTestBase):
     def test_tail_prints_last_lines(self) -> None:
         handle = self._handle(981)
         with self.SessionLocal() as db:
-            self.assertEqual(handle.run(db, "tail -n 2 /workspace/files/demo.txt")["stdout"], "line3\nline4")
-            self.assertEqual(handle.run(db, "tail -1 /workspace/files/demo.txt")["stdout"], "line4")
-            self.assertEqual(handle.run(db, "tail /workspace/files/demo.txt")["stdout"], "line1\nline2\nline3\nline4")
+            self.assertEqual(handle.run(db, "tail -n 2 /workspace/files/demo.txt")["stdout"], "line3\nline4\n")
+            self.assertEqual(handle.run(db, "tail -1 /workspace/files/demo.txt")["stdout"], "line4\n")
+            self.assertEqual(handle.run(db, "tail /workspace/files/demo.txt")["stdout"], "line1\nline2\nline3\nline4\n")
             self.assertEqual(handle.run(db, "tail -n 0 /workspace/files/demo.txt")["stdout"], "")
-            self.assertEqual(handle.run(db, "cat /workspace/files/demo.txt | tail -n 1")["stdout"], "line4")
+            self.assertEqual(handle.run(db, "cat /workspace/files/demo.txt | tail -n 1")["stdout"], "line4\n")
 
     def test_tail_reports_errors_under_its_own_name(self) -> None:
         handle = self._handle(982)
@@ -714,10 +714,10 @@ class PipeLineCountTest(ConvergedApiTestBase):
         handle = self._handle(1502, self.FILES)
         with self.SessionLocal() as db:
             with handle.agent_session(db) as shell:
-                self.assertEqual(shell.run("ls /workspace/src | sort | tail -n 1")["stdout"], "db.py")
+                self.assertEqual(shell.run("ls /workspace/src | sort | tail -n 1")["stdout"], "db.py\n")
                 self.assertEqual(
                     shell.run("grep -n TODO /workspace/src/app.py | head -n 1")["stdout"],
-                    "/workspace/src/app.py:1:# TODO one",
+                    "/workspace/src/app.py:1:# TODO one\n",
                 )
                 counted = shell.run("find /workspace/src -name 'app.py' | xargs grep -c TODO")
                 self.assertEqual((counted["exit_code"], counted["stdout"]), (0, "2"))
@@ -731,11 +731,11 @@ class FindExecErrorTest(ConvergedApiTestBase):
         with self.SessionLocal() as db:
             with handle.agent_session(db) as shell:
                 with self.assertLogs("iruka_vfs", level="ERROR"):
-                    wrong = shell.run("find /workspace/src -type f -exec grep -n -w TODO {} \\;")
+                    wrong = shell.run("find /workspace/src -type f -exec grep -n -P TODO {} \\;")
                 self.assertEqual(wrong["exit_code"], 1)
-                self.assertIn("grep: unsupported option: -w", wrong["stderr"])
+                self.assertIn("grep: unsupported option: -P", wrong["stderr"])
                 with self.assertLogs("iruka_vfs", level="ERROR"):
-                    piped = shell.run("find /workspace/src -type f -exec grep -n -w TODO {} \\; | wc -l")
+                    piped = shell.run("find /workspace/src -type f -exec grep -n -P TODO {} \\; | wc -l")
                 self.assertEqual((piped["exit_code"], piped["stdout"]), (1, ""))
 
                 none = shell.run("find /workspace/src -type f -exec grep -l NOPE {} \\;")
@@ -754,16 +754,105 @@ class HeredocContentTest(ConvergedApiTestBase):
                 self.assertEqual((written["exit_code"], written["stderr"]), (0, ""))
             self.assertEqual(handle.read_file(db, "/workspace/lib/retry.py"), body)
 
-    def test_a_command_after_the_terminator_leaves_the_file_unwritten(self) -> None:
+    def test_commands_after_the_terminator_run_in_turn(self) -> None:
         handle = self._handle(1505, {"/workspace/a.md": "x\n"})
         with self.SessionLocal() as db:
             with handle.agent_session(db) as shell:
+                result = shell.run(
+                    "cat <<'EOF' > /workspace/b.md\nhello\nEOF\ncat /workspace/b.md\n"
+                    "cat <<'EOF' >> /workspace/b.md\nagain\nEOF\nwc -l /workspace/b.md"
+                )
+                self.assertEqual((result["exit_code"], result["stderr"]), (0, ""))
+                self.assertEqual(result["stdout"], "hello\n2 /workspace/b.md")
+            self.assertEqual(handle.read_file(db, "/workspace/b.md"), "hello\nagain\n")
+
+
+class CommonShellFormsTest(ConvergedApiTestBase):
+    """Forms models reach for first: printf, find -maxdepth, grep/rg -i, grep -r."""
+
+    FILES = {
+        "/workspace/src/app.py": "# TODO one\nx = 1\n# todo two\n",
+        "/workspace/src/util/text.py": "# Todo three\n",
+        "/workspace/notes.md": "nothing here\n",
+    }
+
+    def test_printf_writes_exactly_what_the_format_says(self) -> None:
+        handle = self._handle(1511, self.FILES)
+        with self.SessionLocal() as db:
+            with handle.agent_session(db) as shell:
+                self.assertEqual(shell.run(r"printf '%s\n' one two three")["stdout"], "one\ntwo\nthree\n")
+                self.assertEqual(shell.run(r"printf '%s\n' one two | wc -l")["stdout"], "2")
+                self.assertEqual(shell.run(r"printf '%-4s|%03d|%.1f|%%\n' ab 5 2.5")["stdout"], "ab  |005|2.5|%\n")
+                self.assertEqual(shell.run("printf plain extra")["stdout"], "plain")
+                for command in (
+                    r"printf '# Q1\nRevenue:\t%d%%\n' 12 > /workspace/out.md",
+                    "printf 'no newline' >> /workspace/out.md",
+                    r"printf '\nlast\n' >> /workspace/out.md",
+                ):
+                    self.assertEqual(shell.run(command)["exit_code"], 0, command)
+            self.assertEqual(handle.read_file(db, "/workspace/out.md"), "# Q1\nRevenue:\t12%\nno newline\nlast\n")
+
+    def test_printf_errors_are_reported(self) -> None:
+        handle = self._handle(1512, self.FILES)
+        with self.SessionLocal() as db:
+            with handle.agent_session(db) as shell:
+                for command, message in (
+                    ("printf", "printf: missing format"),
+                    ("printf '%x' 1", "printf: unsupported format: %x"),
+                    ("printf '%d' abc", "printf: abc: not a number (for %d)"),
+                ):
+                    with self.assertLogs("iruka_vfs", level="ERROR"):
+                        result = shell.run(command)
+                    self.assertEqual(result["exit_code"], 1, command)
+                    self.assertIn(message, result["stderr"])
+
+    def test_find_maxdepth_limits_the_levels_below_the_root(self) -> None:
+        handle = self._handle(1513, self.FILES)
+        with self.SessionLocal() as db:
+            with handle.agent_session(db) as shell:
+                self.assertEqual(shell.run("find /workspace/src -maxdepth 0")["stdout"], "/workspace/src")
+                self.assertEqual(
+                    shell.run("find /workspace/src -maxdepth 1")["stdout"].splitlines(),
+                    ["/workspace/src", "/workspace/src/app.py", "/workspace/src/util"],
+                )
+                self.assertEqual(
+                    shell.run("find /workspace/src -maxdepth 1 -type f -name '*.py'")["stdout"], "/workspace/src/app.py"
+                )
+                self.assertEqual(
+                    shell.run("find /workspace/src -type f -name '*.py'")["stdout"].splitlines(),
+                    ["/workspace/src/app.py", "/workspace/src/util/text.py"],
+                )
+                counted = shell.run("find /workspace/src -maxdepth 1 -type f -exec grep -c TODO {} \\;")
+                self.assertEqual((counted["exit_code"], counted["stdout"]), (0, "1"))
                 with self.assertLogs("iruka_vfs", level="ERROR"):
-                    result = shell.run("cat <<'EOF' > /workspace/b.md\nhello\nEOF\ncat /workspace/b.md")
-                self.assertEqual(result["exit_code"], 2)
-                self.assertEqual(result["artifacts"]["parse_error"]["kind"], "commands_after_heredoc")
-                self.assertIn("`cat /workspace/b.md` as a separate command", result["stderr"])
-            self.assertEqual(sorted(handle.read_directory(db, "/workspace")), ["/workspace/a.md"])
+                    bad = shell.run("find /workspace -maxdepth deep")
+                self.assertIn("find: -maxdepth needs a number", bad["stderr"])
+
+    def test_search_ignores_case_only_when_asked(self) -> None:
+        handle = self._handle(1514, self.FILES)
+        with self.SessionLocal() as db:
+            with handle.agent_session(db) as shell:
+                self.assertEqual(shell.run("grep -c TODO /workspace/src/app.py")["stdout"], "1")
+                self.assertEqual(shell.run("grep -ic todo /workspace/src/app.py")["stdout"], "2")
+                self.assertEqual(shell.run("grep -i -c 'TO+DO' /workspace/src/app.py")["stdout"], "2")
+                self.assertEqual(
+                    shell.run("rg -il todo /workspace/src")["stdout"].splitlines(),
+                    ["/workspace/src/app.py", "/workspace/src/util/text.py"],
+                )
+                self.assertEqual(shell.run("rg -l todo /workspace/src")["stdout"], "/workspace/src/app.py")
+                self.assertEqual(shell.run("cat /workspace/src/app.py | grep -i todo | wc -l")["stdout"], "2")
+                self.assertEqual(shell.run("grep -iv todo /workspace/src/app.py")["stdout"], "/workspace/src/app.py:2:x = 1")
+
+    def test_grep_accepts_the_recursive_flag_it_does_not_need(self) -> None:
+        handle = self._handle(1515, self.FILES)
+        with self.SessionLocal() as db:
+            with handle.agent_session(db) as shell:
+                plain = shell.run("grep -n TODO /workspace/src")["stdout"]
+                self.assertEqual(shell.run("grep -rn TODO /workspace/src")["stdout"], plain)
+                self.assertEqual(shell.run("grep -Rni todo /workspace/src | wc -l")["stdout"], "3")
+                with self.assertLogs("iruka_vfs", level="ERROR"):
+                    replace = shell.run("rg -r x TODO /workspace/src")
+                self.assertIn("rg: unsupported option: -r", replace["stderr"])
 
 
 class SedRangeTest(ConvergedApiTestBase):
@@ -772,12 +861,12 @@ class SedRangeTest(ConvergedApiTestBase):
         with self.SessionLocal() as db:
             result = handle.run(db, "sed -n '2,3p' /workspace/files/demo.txt")
             self.assertEqual(result["exit_code"], 0)
-            self.assertEqual(result["stdout"], "line2\nline3")
+            self.assertEqual(result["stdout"], "line2\nline3\n")
 
     def test_sed_clamps_end_and_returns_empty_past_eof(self) -> None:
         handle = self._handle(912)
         with self.SessionLocal() as db:
-            self.assertEqual(handle.run(db, "sed -n '3,99p' /workspace/files/demo.txt")["stdout"], "line3\nline4")
+            self.assertEqual(handle.run(db, "sed -n '3,99p' /workspace/files/demo.txt")["stdout"], "line3\nline4\n")
             past = handle.run(db, "sed -n '10,12p' /workspace/files/demo.txt")
             self.assertEqual((past["exit_code"], past["stdout"]), (0, ""))
 
@@ -785,8 +874,8 @@ class SedRangeTest(ConvergedApiTestBase):
         handle = self._handle(913)
         with self.SessionLocal() as db, self.assertLogs("iruka_vfs.integrations.agent.shell", level="ERROR"):
             for cmd, fragment in [
-                ("sed -i 's/a/b/' /workspace/files/demo.txt", "unsupported usage"),
-                ("sed -n '2p' /workspace/files/demo.txt", "unsupported expression"),
+                ("sed 'y/a/b/' /workspace/files/demo.txt", "unsupported sed command"),
+                ("sed -z 's/a/b/' /workspace/files/demo.txt", "unsupported option: -z"),
                 ("sed -n '0,2p' /workspace/files/demo.txt", "must start at 1"),
                 ("sed -n '3,2p' /workspace/files/demo.txt", "greater than or equal"),
             ]:
@@ -868,7 +957,7 @@ class WriteEditTest(ConvergedApiTestBase):
         with self.SessionLocal() as db:
             handle.write(db, "/workspace/notes/summary.md", "hello from host")
             handle.edit(db, "/workspace/files/demo.txt", "First", "Rewritten")
-            self.assertEqual(handle.run(db, "cat /workspace/files/demo.txt")["stdout"], "Rewritten draft line.")
+            self.assertEqual(handle.run(db, "cat /workspace/files/demo.txt")["stdout"], "Rewritten draft line.\n")
             handle.run(db, "edit /workspace/files/demo.txt --find draft --replace final")
             self.assertEqual(handle.read_file(db, "/workspace/files/demo.txt"), "Rewritten final line.\n")
             self.assertEqual(

@@ -1,0 +1,319 @@
+"""grep and rg.
+
+One implementation for both names. Directories are always searched recursively. A match in
+a file is printed as ``path:line:text`` (the line number is always there, as it was before
+this module), context lines as ``path-line-text``; piped input is printed without a prefix.
+"""
+from __future__ import annotations
+
+import fnmatch
+import re
+
+from sqlalchemy.orm import Session
+
+from iruka_vfs.limits import check_search_deadline, check_search_pattern
+from iruka_vfs.models import VirtualCommandResult
+from iruka_vfs.runtime.search import collect_files_for_search, find_paths, search_display_path
+
+_FLAGS = set("lLcnvirRwoEFhHqxsINSU")
+_VALUED = {"A": "after", "B": "before", "C": "context", "m": "max_count", "e": "pattern", "g": "glob", "t": "type", "f": None}
+_LONG = {
+    "--ignore-case": "i", "--line-number": "n", "--count": "c", "--files-with-matches": "l", "--files-without-match": "L",
+    "--invert-match": "v", "--word-regexp": "w", "--only-matching": "o", "--extended-regexp": "E", "--fixed-strings": "F",
+    "--recursive": "r", "--no-filename": "h", "--with-filename": "H", "--quiet": "q", "--line-regexp": "x",
+    "--no-messages": "s", "--hidden": "", "--no-heading": "", "--no-line-number": "", "--smart-case": "S", "--no-ignore": "",
+    "--text": "", "--binary-files=text": "",
+}
+_LONG_VALUED = {
+    "--include": "include", "--exclude": "exclude", "--glob": "glob", "--type": "type", "--max-count": "max_count",
+    "--after-context": "after", "--before-context": "before", "--context": "context", "--regexp": "pattern",
+    "--exclude-dir": "exclude_dir", "--color": None, "--colour": None,
+}
+_TYPES = {
+    "py": ["*.py"], "python": ["*.py"], "js": ["*.js", "*.mjs", "*.cjs", "*.jsx"], "ts": ["*.ts", "*.tsx"], "md": ["*.md", "*.markdown"],
+    "markdown": ["*.md", "*.markdown"], "json": ["*.json"], "yaml": ["*.yaml", "*.yml"], "toml": ["*.toml"], "txt": ["*.txt"],
+    "html": ["*.html", "*.htm"], "css": ["*.css"], "sh": ["*.sh"], "go": ["*.go"], "rust": ["*.rs"], "java": ["*.java"],
+    "c": ["*.c", "*.h"], "cpp": ["*.cpp", "*.cc", "*.hpp", "*.h"], "sql": ["*.sql"], "xml": ["*.xml"], "csv": ["*.csv"],
+}
+
+
+def _supported(name: str) -> str:
+    if name == "rg":
+        return "-i -n -l -c -v -w -o -F -e -m N -A/-B/-C N -g GLOB -t TYPE --files"
+    return "-i -n -l -L -c -v -w -o -x -E -F -h -q -r -e -m N -A/-B/-C N --include=GLOB --exclude=GLOB"
+
+
+def _unsupported(name: str, flag: str) -> VirtualCommandResult:
+    return VirtualCommandResult(
+        "",
+        f"{name}: unsupported option: {flag}. Supported options: {_supported(name)}. "
+        f"Try: {name} -l PATTERN /workspace to locate files or {name} -c PATTERN <paths> to count matches.",
+        1,
+        {},
+    )
+
+
+def _parse(name: str, args: list[str]):
+    flags: set[str] = set()
+    values: dict[str, list[str]] = {}
+    positional: list[str] = []
+    list_files = False
+    index = 0
+    while index < len(args):
+        arg = str(args[index])
+        if arg == "--":
+            positional.extend(str(item) for item in args[index + 1 :])
+            break
+        if arg == "--files" and name == "rg":
+            list_files = True
+        elif arg.startswith("--"):
+            key, _, attached = arg.partition("=")
+            if arg in _LONG:
+                flags.update(_LONG[arg])
+            elif key in _LONG_VALUED:
+                if not attached:
+                    index += 1
+                    if index >= len(args):
+                        return None, _unsupported(name, f"{arg} (it needs a value)")
+                    attached = str(args[index])
+                if _LONG_VALUED[key]:
+                    values.setdefault(_LONG_VALUED[key], []).append(attached)
+            else:
+                return None, _unsupported(name, arg)
+        elif arg.startswith("-") and len(arg) > 1:
+            position = 1
+            while position < len(arg):
+                flag = arg[position]
+                if flag in _VALUED and not (flag == "f"):
+                    value = arg[position + 1 :]
+                    if not value:
+                        index += 1
+                        if index >= len(args):
+                            return None, _unsupported(name, f"-{flag} (it needs a value)")
+                        value = str(args[index])
+                    values.setdefault(_VALUED[flag], []).append(value)
+                    break
+                if flag.isdigit():  # -3 is -C 3
+                    values.setdefault("context", []).append(arg[position:])
+                    break
+                if flag not in _FLAGS or (name == "rg" and flag in "rRh") or (name == "grep" and flag in "NSU"):
+                    return None, _unsupported(name, f"-{flag}")
+                flags.add(flag)
+                position += 1
+        else:
+            positional.append(arg)
+        index += 1
+    return (flags, values, positional, list_files), None
+
+
+def _number(values: dict[str, list[str]], key: str, name: str):
+    if key not in values:
+        return 0, None
+    raw = values[key][-1]
+    if not raw.isdigit():
+        return 0, VirtualCommandResult("", f"{name}: {raw!r} is not a number", 1, {})
+    return int(raw), None
+
+
+def _name_filter(values: dict[str, list[str]]):
+    include = list(values.get("include", []))
+    exclude = list(values.get("exclude", []))
+    exclude_dirs = list(values.get("exclude_dir", []))
+    unknown_type = None
+    for glob in values.get("glob", []):
+        (exclude if glob.startswith("!") else include).append(glob.lstrip("!"))
+    for file_type in values.get("type", []):
+        if file_type not in _TYPES:
+            unknown_type = file_type
+        include.extend(_TYPES.get(file_type, []))
+
+    def matches(glob: str, path: str) -> bool:
+        base = path.rsplit("/", 1)[-1]
+        return fnmatch.fnmatchcase(base, glob) or fnmatch.fnmatchcase(path, glob) or fnmatch.fnmatchcase(path, f"*/{glob.lstrip('/')}")
+
+    def accept(path: str) -> bool:
+        if include and not any(matches(glob, path) for glob in include):
+            return False
+        if any(matches(glob, path) for glob in exclude):
+            return False
+        parts = path.split("/")[:-1]
+        return not any(fnmatch.fnmatchcase(part, glob) for part in parts for glob in exclude_dirs)
+
+    return accept, unknown_type
+
+
+def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: str = "") -> VirtualCommandResult:
+    from iruka_vfs import service
+
+    parsed, failure = _parse(name, args)
+    if failure:
+        return failure
+    flags, values, positional, list_files = parsed
+    shown_flags = sorted(f"-{flag}" for flag in flags)
+    accept, unknown_type = _name_filter(values)
+    if unknown_type:
+        return VirtualCommandResult("", f"{name}: unknown file type: {unknown_type}. Use -g '*.ext' instead.", 1, {})
+
+    if list_files:
+        return _list_files(db, session, positional, accept)
+
+    patterns = list(values.get("pattern", []))
+    if not patterns:
+        if not positional:
+            return VirtualCommandResult("", f"{name}: missing pattern", 1, {})
+        patterns.append(positional.pop(0))
+    targets = positional
+    if "l" in flags and "c" in flags:
+        return VirtualCommandResult("", f"{name}: use either -l or -c, not both", 1, {})
+    before, failure = _number(values, "before", name)
+    after, failure = (_number(values, "after", name) if not failure else (0, failure))
+    context, failure = (_number(values, "context", name) if not failure else (0, failure))
+    max_count, failure = (_number(values, "max_count", name) if not failure else (0, failure))
+    if failure:
+        return failure
+    before, after = max(before, context), max(after, context)
+
+    pattern = patterns[0] if len(patterns) == 1 else "|".join(f"(?:{item})" for item in patterns)
+    for item in patterns:
+        check_search_pattern(item)
+    if "F" in flags:
+        source = "|".join(re.escape(item) for item in patterns)
+    elif name == "grep" and "E" not in flags and len(patterns) == 1:
+        # Basic syntax: \| \( \) \+ \? are the operators. A bare | is still read as "or", as before.
+        source = re.sub(r"\\([|()+?{}])", r"\1", pattern) if "\\" in pattern else pattern
+    else:
+        source = pattern
+    if "w" in flags:
+        source = rf"\b(?:{source})\b"
+    if "x" in flags:
+        source = rf"^(?:{source})$"
+    ignore_case = "i" in flags or ("S" in flags and pattern == pattern.lower())
+    try:
+        regex: re.Pattern[str] | None = re.compile(source, re.IGNORECASE if ignore_case else 0)
+    except re.error:
+        regex = None  # not a regular expression: matched as text, ignoring case (as before)
+    needle = pattern.lower()
+    invert = "v" in flags
+
+    def hit(line: str) -> bool:
+        check_search_deadline()
+        found = bool(regex.search(line)) if regex else needle in line.lower()
+        return found != invert
+
+    def parts(line: str) -> list[str]:
+        if regex is None:
+            return [pattern]
+        return [found.group(0) for found in regex.finditer(line) if found.group(0)]
+
+    if not targets and (input_text or name == "grep" and not flags & {"r", "R"}):
+        return _search_stdin(input_text, flags, hit, parts, before, after, max_count, shown_flags)
+    if not targets:
+        targets = ["."]
+
+    seen: set[str] = set()
+    outputs: list[str] = []
+    match_count = 0
+    files_searched = 0
+    single_file = False
+    for target in targets:
+        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+        if not node:
+            if "s" in flags:
+                continue
+            return VirtualCommandResult(
+                "", service._format_missing_path_error(name, target, directory_style=True, db=db, session=session), 1, {}
+            )
+        single_file = len(targets) == 1 and node.node_type == "file"
+        prefilter = regex if not invert and "L" not in flags and "w" not in flags and "x" not in flags and "F" not in flags else None
+        candidates = collect_files_for_search(db, session.workspace_id, node, pattern=pattern if prefilter else "", regex=prefilter or re.compile(""))
+        for item in candidates:
+            path = search_display_path(db, item)
+            if path in seen or (node.node_type != "file" and not accept(path)):
+                continue
+            seen.add(path)
+            files_searched += 1
+            lines = service._get_node_content(db, item).splitlines()
+            matched = [number for number, line in enumerate(lines, start=1) if hit(line)]
+            if max_count:
+                matched = matched[:max_count]
+            match_count += len(matched)
+            if "L" in flags:
+                if not matched:
+                    outputs.append(path)
+                continue
+            if not matched:
+                continue
+            if "l" in flags:
+                outputs.append(path)
+            elif "c" in flags:
+                outputs.append(str(len(matched)) if single_file else f"{path}:{len(matched)}")
+            elif "q" not in flags:
+                label = "" if "h" in flags else path
+                outputs.extend(_render(lines, matched, label, "n" in flags or bool(label), "o" in flags, parts, before, after, bool(outputs)))
+    artifacts = {"match_count": match_count, "pattern": pattern, "flags": shown_flags, "targets": list(targets)}
+    if "L" in flags:
+        return VirtualCommandResult("\n".join(outputs), "", 0 if outputs else 1, artifacts)
+    if not match_count:
+        return VirtualCommandResult("", "", 1, {"match_count": 0})
+    return VirtualCommandResult("\n".join(outputs), "", 0, artifacts)
+
+
+def _render(lines, matched, label, numbered, only_matching, parts, before, after, separate) -> list[str]:
+    def prefix(number: int, mark: str) -> str:
+        head = f"{label}{mark}" if label else ""
+        return f"{head}{number}{mark}" if numbered else head
+
+    if only_matching:
+        return [f"{prefix(number, ':')}{piece}" for number in matched for piece in parts(lines[number - 1])]
+    if not before and not after:
+        return [f"{prefix(number, ':')}{lines[number - 1]}" for number in matched]
+    wanted: dict[int, str] = {}
+    for number in matched:
+        for near in range(max(1, number - before), min(len(lines), number + after) + 1):
+            wanted.setdefault(near, "-")
+        wanted[number] = ":"
+    out: list[str] = []
+    previous = None
+    for number in sorted(wanted):
+        if (previous is not None and number != previous + 1) or (previous is None and separate):
+            out.append("--")
+        out.append(f"{prefix(number, wanted[number])}{lines[number - 1]}")
+        previous = number
+    return out
+
+
+def _search_stdin(input_text, flags, hit, parts, before, after, max_count, shown_flags) -> VirtualCommandResult:
+    lines = input_text.splitlines()
+    matched = [number for number, line in enumerate(lines, start=1) if hit(line)]
+    if max_count:
+        matched = matched[:max_count]
+    artifacts = {"match_count": len(matched), "source": "stdin", "flags": shown_flags}
+    if "c" in flags:
+        return VirtualCommandResult(str(len(matched)), "", 0 if matched else 1, artifacts)
+    if "L" in flags:
+        return VirtualCommandResult("" if matched else "stdin", "", 1 if matched else 0, artifacts)
+    if not matched:
+        return VirtualCommandResult("", "", 1, {**artifacts, "match_count": 0})
+    if "l" in flags:
+        return VirtualCommandResult("stdin", "", 0, {**artifacts, "match_count": 1})
+    if "q" in flags:
+        return VirtualCommandResult("", "", 0, artifacts)
+    rendered = _render(lines, matched, "", "n" in flags, "o" in flags, parts, before, after, False)
+    return VirtualCommandResult("\n".join(rendered), "", 0, artifacts)
+
+
+def _list_files(db: Session, session, targets: list[str], accept) -> VirtualCommandResult:
+    from iruka_vfs import service
+
+    paths: list[str] = []
+    for target in targets or ["."]:
+        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+        if not node:
+            return VirtualCommandResult(
+                "", service._format_missing_path_error("rg", target, directory_style=True, db=db, session=session), 1, {}
+            )
+        for path in find_paths(db, session.workspace_id, node, node_type="file"):
+            if accept(path) and path not in paths:
+                paths.append(path)
+    paths.sort()
+    return VirtualCommandResult("\n".join(paths), "", 0 if paths else 1, {"match_count": len(paths), "files_listed": True})

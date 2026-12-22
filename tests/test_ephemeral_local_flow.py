@@ -324,7 +324,7 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                 workspace_seed=runtime_seed,
                 tenant_id="test-tenant",
             )
-            self.assertEqual(updated["stdout"], "replaced")
+            self.assertEqual(updated["stdout"], "replaced\n")
 
     def test_heredoc_redirect_creates_file(self) -> None:
         workspace, runtime_seed = self._make_workspace(3022)
@@ -355,7 +355,7 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                 workspace_seed=runtime_seed,
                 tenant_id="test-tenant",
             )
-            self.assertEqual(created["stdout"], "# 第一章\n\n（在此处开始撰写小说内容）")
+            self.assertEqual(created["stdout"], "# 第一章\n\n（在此处开始撰写小说内容）\n")
 
     def test_patch_unified_conflict_keeps_original_content(self) -> None:
         workspace, runtime_seed = self._make_workspace(303)
@@ -617,7 +617,7 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                 workspace_seed=runtime_seed,
                 tenant_id="test-tenant",
             )
-            self.assertEqual(updated["stdout"], "# Summary\n\nCurrent version: 1.4.0")
+            self.assertEqual(updated["stdout"], "# Summary\n\nCurrent version: 1.4.0\n")
 
     def test_patch_supports_unquoted_multiword_find_replace(self) -> None:
         workspace = VFSWorkspace(
@@ -657,7 +657,7 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                 workspace_seed=runtime_seed,
                 tenant_id="test-tenant",
             )
-            self.assertEqual(updated["stdout"], "# Summary\n\nCurrent version: 1.4.0")
+            self.assertEqual(updated["stdout"], "# Summary\n\nCurrent version: 1.4.0\n")
 
     def test_edit_supports_heredoc_full_rewrite_for_existing_file(self) -> None:
         with self.SessionLocal() as db:
@@ -680,7 +680,7 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                 workspace_seed=runtime_seed,
                 tenant_id="test-tenant",
             )
-            self.assertEqual(updated["stdout"], "rewritten")
+            self.assertEqual(updated["stdout"], "rewritten\n")
 
     def test_patch_supports_heredoc_unified_diff(self) -> None:
         with self.SessionLocal() as db:
@@ -704,7 +704,7 @@ class EphemeralLocalFlowTest(unittest.TestCase):
             )
             self.assertEqual(updated["stdout"], "patched")
 
-    def test_multiple_heredoc_write_blocks_are_rejected(self) -> None:
+    def test_several_heredoc_blocks_in_one_command_are_all_written(self) -> None:
         workspace = VFSWorkspace(
             id=3243,
             tenant_id="test-tenant",
@@ -743,14 +743,8 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                 workspace_seed=runtime_seed,
                 tenant_id="test-tenant",
             )
-            self.assertEqual(result["exit_code"], 2)
-            self.assertEqual(
-                result["stderr"],
-                "parse error: multiple heredoc write blocks in a single raw command are not supported. "
-                "Split them into two commands with `;` or `&&`. "
-                "Template: `cat <<'EOF' >| /workspace/a ... EOF ; cat <<'EOF' >| /workspace/b ... EOF`",
-            )
-            self.assertEqual(result["artifacts"]["parse_error"]["kind"], "multiple_heredoc_write_blocks")
+            self.assertEqual((result["exit_code"], result["stderr"]), (0, ""))
+            self.assertEqual(len(result["artifacts"]["results"]), 2)
 
             pricing = self.file_api.run_virtual_bash(
                 db,
@@ -766,8 +760,8 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                 workspace_seed=runtime_seed,
                 tenant_id="test-tenant",
             )
-            self.assertEqual(pricing["stdout"], "def add_tax(price, tax_rate):\n    return price - price * tax_rate")
-            self.assertEqual(bugfix["stdout"], "Pending fix.")
+            self.assertEqual(pricing["stdout"], "def add_tax(price, tax_rate):\n    return price + price * tax_rate\n")
+            self.assertEqual(bugfix["stdout"], "Fixed add_tax to add tax instead of subtracting it.\n")
 
     def test_patch_fails_when_target_text_is_missing(self) -> None:
         with self.SessionLocal() as db:
@@ -900,16 +894,16 @@ class EphemeralLocalFlowTest(unittest.TestCase):
             self.assertEqual(result["exit_code"], 0)
             self.assertIn("Supported commands:", result["stdout"])
             self.assertIn("- help", result["stdout"])
-            self.assertIn("- find [path] [-type f|d] [-name <glob>]", result["stdout"])
-            self.assertIn("- grep [-l|-c|-v|-n] <pattern> [path...]", result["stdout"])
+            self.assertIn("- find [path] [-maxdepth <n>] [-mindepth <n>] [-type f|d] [-name|-iname|-path <glob>] [-not ...] [-delete]", result["stdout"])
+            self.assertIn("- grep [-i] [-l|-c|-v|-n] <pattern> [path...]", result["stdout"])
             self.assertIn("- status", result["stdout"])
             self.assertIn("- verify [path...]", result["stdout"])
             self.assertIn("- xargs <command> [args...]", result["stdout"])
-            self.assertIn("- cp <source> <target>", result["stdout"])
-            self.assertIn("- mv <source> <target>", result["stdout"])
-            self.assertIn("- rm <file>", result["stdout"])
+            self.assertIn("- cp [-r] <source...> <target>", result["stdout"])
+            self.assertIn("- mv <source...> <target>", result["stdout"])
+            self.assertIn("- rm [-r] [-f] <path...>", result["stdout"])
             self.assertIn("- head [-n <count>] [file...]", result["stdout"])
-            self.assertIn("- sort [file...]", result["stdout"])
+            self.assertIn("- sort [-r] [-n] [-u] [-k <n>] [-t <sep>] [file...]", result["stdout"])
             self.assertIn(">| overwrites an existing file explicitly", result["stdout"])
             self.assertIn("find /workspace -name <file> -> cat -> edit/patch", result["stdout"])
             self.assertIn("2>/dev/null and restricted || fallbacks (true, :, help)", result["stdout"])
@@ -935,6 +929,14 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                     "tail",
                     "sort",
                     "sed",
+                    "uniq",
+                    "cut",
+                    "tr",
+                    "awk",
+                    "diff",
+                    "tee",
+                    "nl",
+                    "rmdir",
                     "basename",
                     "dirname",
                     "edit",
@@ -942,6 +944,9 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                     "tree",
                     "xargs",
                     "echo",
+                    "printf",
+                    "true",
+                    "false",
                     "help",
                 ],
             )
@@ -1714,7 +1719,7 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                 tenant_id="test-tenant",
             )
             self.assertEqual(result["exit_code"], 0)
-            self.assertEqual(result["stdout"], "one\ntwo")
+            self.assertEqual(result["stdout"], "one\ntwo\n")
 
     def test_head_reads_first_lines_from_pipeline(self) -> None:
         workspace = VFSWorkspace(
@@ -1747,7 +1752,7 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                 tenant_id="test-tenant",
             )
             self.assertEqual(result["exit_code"], 0)
-            self.assertEqual(result["stdout"], "one\ntwo\nthree")
+            self.assertEqual(result["stdout"], "one\ntwo\nthree\n")
 
     def test_head_supports_short_numeric_flag(self) -> None:
         workspace = VFSWorkspace(
@@ -1780,7 +1785,7 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                 tenant_id="test-tenant",
             )
             self.assertEqual(result["exit_code"], 0)
-            self.assertEqual(result["stdout"], "one\ntwo")
+            self.assertEqual(result["stdout"], "one\ntwo\n")
 
     def test_sort_sorts_file_lines(self) -> None:
         workspace = VFSWorkspace(
@@ -1911,11 +1916,17 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                 workspace_seed=runtime_seed,
                 tenant_id="test-tenant",
             )
-            self.assertEqual(result["exit_code"], 1)
-            self.assertEqual(
-                result["stderr"],
-                "ls: unsupported option: -R. Try: tree for recursion or find /workspace -name <file>",
+            self.assertEqual(result["exit_code"], 0)
+            self.assertTrue(result["stdout"].startswith("/workspace/files:\n"), result["stdout"])
+            unknown = self.file_api.run_virtual_bash(
+                db,
+                workspace,
+                "ls -Z /workspace/files",
+                workspace_seed=runtime_seed,
+                tenant_id="test-tenant",
             )
+            self.assertEqual(unknown["exit_code"], 1)
+            self.assertEqual(unknown["stderr"], "ls: unsupported option: -Z. Supported: -l, -a, -1, -R, -d")
 
     def test_parse_error_is_returned_for_missing_redirect_target(self) -> None:
         with self.SessionLocal() as db:
@@ -2048,11 +2059,11 @@ class EphemeralLocalFlowTest(unittest.TestCase):
             self.assertEqual(
                 result["stderr"],
                 "parse error: unsupported `|| false` fallback. "
-                "Supported forms are `|| true`, `|| :`, and `|| help`. "
+                "Supported forms are `|| true`, `|| :`, `|| help`, and `|| echo <text>`. "
                 "Otherwise remove the `|| ...` tail and run the main command directly, or rewrite it as `;` / `&&` explicitly.",
             )
             self.assertEqual(result["artifacts"]["parse_error"]["kind"], "unsupported_or_fallback")
-            self.assertIn("Supported forms are `|| true`, `|| :`, and `|| help`", result["artifacts"]["parse_error"]["suggestion"])
+            self.assertIn("Supported forms are `|| true`, `|| :`, `|| help`, and `|| echo <text>`", result["artifacts"]["parse_error"]["suggestion"])
 
     def test_redirect_fails_when_target_is_directory(self) -> None:
         with self.SessionLocal() as db:
@@ -2127,7 +2138,7 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                 workspace_seed=runtime_seed,
                 tenant_id="test-tenant",
             )
-            self.assertEqual(existing["stdout"], "# Release Notes\n\nOld content.")
+            self.assertEqual(existing["stdout"], "# Release Notes\n\nOld content.\n")
 
     def test_redirect_fails_outside_workspace(self) -> None:
         with self.SessionLocal() as db:

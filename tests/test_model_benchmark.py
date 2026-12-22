@@ -64,7 +64,7 @@ class TaskSetTest(_BenchmarkCase):
 class ScoringTest(_BenchmarkCase):
     def test_a_recovered_mistake_passes_but_is_not_clean(self) -> None:
         task = TASKS_BY_ID["locate_and_edit"]
-        commands = ("cat /workspace/settings.md", "sed -i s/30/45/ /workspace/projects/atlas/config/settings.md",
+        commands = ("cat /workspace/settings.md", "python fix.py /workspace/projects/atlas/config/settings.md",
                     *task.reference)
         with self.assertLogs("iruka_vfs", level="ERROR"):
             result = run_task(task, providers.ScriptedProvider(commands))

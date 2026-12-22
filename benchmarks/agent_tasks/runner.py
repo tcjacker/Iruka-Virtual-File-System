@@ -57,7 +57,7 @@ def classify_failure(command: str, result: dict[str, Any]) -> str:
     stderr = str(result.get("stderr") or "")
     lowered = stderr.lower()
     words = command.split()
-    if not stderr.strip() and words and words[0] in ("grep", "rg") and int(result.get("exit_code") or 0) == 1:
+    if not stderr.strip() and words and words[0] in ("grep", "rg", "diff", "false", "find") and int(result.get("exit_code") or 0) == 1:
         return "no_match"
     if "target text not found" in lowered:
         return "edit_miss"

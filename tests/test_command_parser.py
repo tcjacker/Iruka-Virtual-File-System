@@ -45,14 +45,58 @@ class CommandParserTest(unittest.TestCase):
         self.assertEqual(
             error,
             "parse error: unsupported `|| cat b.txt` fallback. "
-            "Supported forms are `|| true`, `|| :`, and `|| help`. "
+            "Supported forms are `|| true`, `|| :`, `|| help`, and `|| echo <text>`. "
             "Otherwise remove the `|| ...` tail and run the main command directly, or rewrite it as `;` / `&&` explicitly.",
         )
 
-    def test_rejects_input_redirect_with_explicit_error(self) -> None:
-        parsed, error = parse_pipeline_and_redirect("cat < input.txt")
+    def test_input_redirect_names_the_file_the_first_command_reads(self) -> None:
+        parsed, error = parse_pipeline_and_redirect("tr a-z A-Z < input.txt | sort > out.txt")
+        self.assertIsNone(error)
+        self.assertEqual(parsed["pipeline"], [["tr", "a-z", "A-Z"], ["sort"]])
+        self.assertEqual((parsed["stdin_path"], parsed["redirect"]["path"]), ("input.txt", "out.txt"))
+        parsed, error = parse_pipeline_and_redirect("grep '<div>' page.html")
+        self.assertEqual((parsed["pipeline"], parsed["stdin_path"]), ([["grep", "<div>", "page.html"]], None))
+        parsed, error = parse_pipeline_and_redirect("cat a.txt | sort < b.txt")
         self.assertEqual(parsed, {})
-        self.assertEqual(error, "parse error: input redirect < is not supported")
+        self.assertIn("only supported once, on the first command of a pipe", error)
+
+    def test_unquoted_globs_are_marked_and_quoted_ones_are_not(self) -> None:
+        from iruka_vfs.command_parser import GlobToken
+
+        parsed, error = parse_pipeline_and_redirect("ls *.txt 'a*b' \"c?\" d\\*e notes/")
+        self.assertIsNone(error)
+        argv = parsed["pipeline"][0]
+        self.assertEqual(argv, ["ls", "*.txt", "a*b", "c?", "d*e", "notes/"])
+        self.assertEqual([isinstance(token, GlobToken) for token in argv], [False, True, False, False, False, False])
+
+    def test_lines_are_commands_and_a_heredoc_may_be_followed_by_more(self) -> None:
+        self.assertEqual(split_chain("pwd\nls /workspace"), [{"op": ";", "cmd": "pwd"}, {"op": ";", "cmd": "ls /workspace"}])
+        self.assertEqual(split_chain("echo 'two\nlines' > f"), [{"op": ";", "cmd": "echo 'two\nlines' > f"}])
+        self.assertEqual(split_chain("ls \\\n  -l"), [{"op": ";", "cmd": "ls   -l"}])
+        pieces = split_chain("mkdir -p d && cat <<'EOF' > d/a\none; two\nEOF\ncat d/a\ncat <<EOF >> d/a\nthree\nEOF")
+        self.assertEqual(
+            pieces,
+            [
+                {"op": ";", "cmd": "mkdir -p d"},
+                {"op": "&&", "cmd": "cat <<'EOF' > d/a\none; two\nEOF"},
+                {"op": ";", "cmd": "cat d/a"},
+                {"op": ";", "cmd": "cat <<EOF >> d/a\nthree\nEOF"},
+            ],
+        )
+
+    def test_variables_are_refused_instead_of_passed_as_text(self) -> None:
+        for command in ('echo $HOME', 'echo "${NAME}"', 'grep "^$key=" file'):
+            parsed, error = parse_pipeline_and_redirect(command)
+            self.assertEqual(parsed, {}, command)
+            self.assertIn("shell variables are not supported", error)
+        for command in ("awk '{print $1}' f", "sed '$d' f", 'echo "costs $5"', "grep 'end$' f", "edit f --find '`x` $(y) $z' --replace ok"):
+            parsed, error = parse_pipeline_and_redirect(command)
+            self.assertIsNone(error, command)
+
+    def test_merging_stderr_is_accepted(self) -> None:
+        parsed, error = parse_pipeline_and_redirect("ls /nope 2>&1")
+        self.assertIsNone(error)
+        self.assertTrue(parsed["merge_stderr"])
 
     def test_rejects_stderr_redirect_with_explicit_error(self) -> None:
         parsed, error = parse_pipeline_and_redirect("cat a.txt 2> err.txt")
@@ -69,7 +113,8 @@ class CommandParserTest(unittest.TestCase):
         self.assertEqual(parsed, {})
         self.assertEqual(
             error,
-            "parse error: command substitution is not supported; use plain commands only",
+            "parse error: command substitution is not supported; use plain commands only "
+            "To pass $(...) or a backtick as text, put the argument in single quotes.",
         )
 
     def test_parse_here_string_into_stdin(self) -> None:
@@ -109,7 +154,7 @@ class CommandParserTest(unittest.TestCase):
     def test_shell_syntax_on_the_heredoc_command_line_is_still_rejected(self) -> None:
         parsed, error = parse_pipeline_and_redirect("cat <<'EOF' > /workspace/$(pwd).md\nhello\nEOF")
         self.assertEqual(parsed, {})
-        self.assertEqual(error, "parse error: command substitution is not supported; use plain commands only")
+        self.assertIn("parse error: command substitution is not supported; use plain commands only", error)
 
     def test_an_unquoted_heredoc_with_substitution_says_how_to_write_it_literally(self) -> None:
         parsed, error = parse_pipeline_and_redirect("cat <<EOF > /workspace/notes.md\nUse `retry()`.\nEOF")

@@ -13,7 +13,82 @@ from iruka_vfs.parse_errors import (
 )
 
 
+class GlobToken(str):
+    """An argument with an unquoted ``*`` or ``?``: the executor expands it against the tree."""
+
+
+# Private-use characters standing in for an unquoted *, ? and < while shlex splits the words.
+_GLOB_STAR, _GLOB_ANY, _INPUT_REDIRECT = "\ue000", "\ue001", "\ue002"
+
+
+def _logical_lines(raw_cmd: str) -> list[str]:
+    """The command split at newlines outside quotes; a heredoc keeps its body and terminator.
+
+    A backslash at the end of a line joins it to the next one, as in a shell.
+    """
+    lines: list[str] = []
+    current: list[str] = []
+    in_single = in_double = False
+    index = 0
+    text = raw_cmd.replace("\r\n", "\n")
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and not in_single and index + 1 < len(text):
+            if text[index + 1] == "\n" and not in_double:
+                index += 2
+                continue
+            current.append(text[index : index + 2])
+            index += 2
+            continue
+        if char == "'" and not in_double:
+            in_single = not in_single
+        elif char == '"' and not in_single:
+            in_double = not in_double
+        elif char == "\n" and not in_single and not in_double:
+            line = "".join(current)
+            current = []
+            index += 1
+            header, match = _heredoc_header(line)
+            if match:
+                delimiter = next(group for group in match.groups() if group is not None)
+                end = index
+                body: list[str] = []
+                closed = False
+                while end < len(text):
+                    stop = text.find("\n", end)
+                    stop = len(text) if stop == -1 else stop
+                    body.append(text[end:stop])
+                    end = stop + 1
+                    if body[-1] == delimiter:
+                        closed = True
+                        break
+                line = line + "\n" + "\n".join(body)
+                index = end if closed else len(text)
+            lines.append(line)
+            continue
+        current.append(char)
+        index += 1
+    if current:
+        lines.append("".join(current))
+    return [line for line in lines if line.strip()]
+
+
 def split_chain(raw_cmd: str) -> list[dict[str, str]]:
+    """The commands of one request, in order, each with the operator that precedes it.
+
+    Commands on separate lines run one after another, like ``;``. A heredoc may be followed
+    by more commands, and by more heredocs: each block is a command of its own.
+    """
+    lines = _logical_lines(raw_cmd)
+    if len(lines) <= 1:
+        return _split_one_line(lines[0] if lines else raw_cmd)
+    pieces: list[dict[str, str]] = []
+    for line in lines:
+        pieces.extend(_split_one_line(line))
+    return pieces
+
+
+def _split_one_line(raw_cmd: str) -> list[dict[str, str]]:
     heredoc_cmd = _split_chain_with_heredoc(raw_cmd)
     if heredoc_cmd is not None:
         return heredoc_cmd
@@ -113,12 +188,25 @@ def parse_pipeline_and_redirect_detailed(cmd: str) -> tuple[dict[str, Any], Pars
     merge_stderr = False
     discard_stderr = bool(compat["discard_stderr"])
     ignore_error = bool(compat["ignore_error"])
+    stdin_path: str | None = None
     idx = 0
     while idx < len(tokens):
         token = tokens[idx]
         if token == "2>&1":
             merge_stderr = True
             idx += 1
+            continue
+        if token == _INPUT_REDIRECT:
+            if idx + 1 >= len(tokens) or tokens[idx + 1] in {"|", ">", ">>", ">|", _INPUT_REDIRECT}:
+                return {}, make_parse_error("missing_input_redirect_source", "input redirect < is missing a file")
+            if pipeline or stdin_path is not None or stdin_text or here_string_text:
+                return {}, make_parse_error(
+                    "unsupported_input_redirect",
+                    "input redirect < is only supported once, on the first command of a pipe.",
+                    suggestion="Use `cat <file> | <command>` instead.",
+                )
+            stdin_path = str(tokens[idx + 1])
+            idx += 2
             continue
         if token == "|":
             if not current:
@@ -130,11 +218,14 @@ def parse_pipeline_and_redirect_detailed(cmd: str) -> tuple[dict[str, Any], Pars
         if token in {">", ">>", ">|"}:
             if idx + 1 >= len(tokens):
                 return {}, make_parse_error("missing_redirect_target", "redirect target is missing")
-            redirect = {"op": token, "path": tokens[idx + 1], "force": token == ">|"}
+            redirect = {"op": token, "path": str(tokens[idx + 1]), "force": token == ">|"}
             idx += 2
             if idx < len(tokens) and tokens[idx] == "--force":
                 redirect["force"] = True
                 idx += 1
+            if idx + 1 < len(tokens) and tokens[idx] == _INPUT_REDIRECT and stdin_path is None and not pipeline:
+                stdin_path = str(tokens[idx + 1])  # `cmd > out < in`
+                idx += 2
             if idx < len(tokens):
                 return {}, make_parse_error("trailing_tokens_after_redirect", "trailing tokens after redirect target")
             break
@@ -153,11 +244,44 @@ def parse_pipeline_and_redirect_detailed(cmd: str) -> tuple[dict[str, Any], Pars
         "ignore_error": ignore_error,
         "or_fallback": compat["or_fallback"],
         "stdin_text": stdin_text or here_string_text,
+        "stdin_path": stdin_path,
     }, None
 
 
+def _mark_unquoted(cmd: str) -> str:
+    """Replace each unquoted ``*``, ``?`` and ``<`` with a stand-in that survives shlex."""
+    out: list[str] = []
+    in_single = in_double = False
+    index = 0
+    while index < len(cmd):
+        char = cmd[index]
+        if char == "\\" and not in_single and index + 1 < len(cmd):
+            out.append(cmd[index : index + 2])
+            index += 2
+            continue
+        if char == "'" and not in_double:
+            in_single = not in_single
+        elif char == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if char == "*":
+                char = _GLOB_STAR
+            elif char == "?":
+                char = _GLOB_ANY
+            elif char == "<":
+                char = f" {_INPUT_REDIRECT} "
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _restore_marked(token: str) -> str:
+    plain = token.replace(_GLOB_STAR, "*").replace(_GLOB_ANY, "?")
+    return GlobToken(plain) if plain != token else token
+
+
 def shell_tokens(cmd: str) -> list[str]:
-    lexer = shlex.shlex(cmd, posix=True, punctuation_chars="|>&")
+    lexer = shlex.shlex(_mark_unquoted(cmd), posix=True, punctuation_chars="|>&")
     lexer.whitespace_split = True
     lexer.commenters = ""
     tokens = list(lexer)
@@ -190,7 +314,7 @@ def shell_tokens(cmd: str) -> list[str]:
             continue
         merged.append(normalized[i])
         i += 1
-    return merged
+    return [_restore_marked(token) for token in merged]
 
 
 def parse_options(args: list[str]) -> dict[str, Any]:
@@ -219,7 +343,7 @@ def parse_options(args: list[str]) -> dict[str, Any]:
 def _split_chain_with_heredoc(raw_cmd: str) -> list[dict[str, str]] | None:
     if "<<" not in raw_cmd:
         return None
-    lines = raw_cmd.splitlines(keepends=True)
+    lines = raw_cmd.strip().splitlines(keepends=True)
     if not lines:
         return None
     header = lines[0].rstrip("\r\n")
@@ -385,8 +509,20 @@ def _detect_unsupported_shell_syntax(cmd: str) -> ParseErrorDetail | None:
             _, fallback_text = fallback
             return unsupported_or_error_detail(fallback_text)
         return unsupported_or_error_detail("")
-    if "$(" in stripped or "`" in stripped:
-        return make_parse_error("unsupported_command_substitution", "command substitution is not supported; use plain commands only")
+    expandable = _without_single_quoted(stripped)
+    if "$(" in expandable or "`" in expandable:
+        return make_parse_error(
+            "unsupported_command_substitution",
+            "command substitution is not supported; use plain commands only",
+            suggestion="To pass $(...) or a backtick as text, put the argument in single quotes.",
+        )
+    variable = re.search(r"(?<!\\)\$(?:\{[^}]*\}|[A-Za-z_][A-Za-z0-9_]*)", expandable)
+    if variable:
+        return make_parse_error(
+            "unsupported_variable",
+            f"shell variables are not supported: {variable.group(0)} would be passed as that literal text.",
+            suggestion="Write the value itself, or put the argument in single quotes if the text is meant literally.",
+        )
     if "<<<" in stripped:
         return make_parse_error(
             "unsupported_here_string_redirect",
@@ -395,15 +531,35 @@ def _detect_unsupported_shell_syntax(cmd: str) -> ParseErrorDetail | None:
         )
     if "&>" in stripped:
         return make_parse_error("&>_not_supported", "&> redirect is not supported; only >, >>, >|, and 2>&1 are supported")
-    if re.search(r"(^|[^0-9])(?:1>|2>)", stripped):
+    if re.search(r"(^|[^0-9])(?:1>|2>)", re.sub(r"2>&1", " ", stripped)):
         return make_parse_error(
             "unsupported_general_stderr_redirect",
             "general 1>/2> redirects are not supported.",
             suggestion="Use `2>/dev/null` to discard stderr, `2>&1` to merge stderr into stdout, or remove the stderr redirect tail and run the main command directly.",
         )
-    if _contains_plain_input_redirect(stripped):
-        return make_parse_error("unsupported_input_redirect", "input redirect < is not supported")
     return None
+
+
+def _without_single_quoted(cmd: str) -> str:
+    """The command with single-quoted text removed: what a shell would still expand."""
+    out: list[str] = []
+    in_single = in_double = False
+    index = 0
+    while index < len(cmd):
+        char = cmd[index]
+        if char == "\\" and not in_single and index + 1 < len(cmd):
+            out.append(cmd[index : index + 2])
+            index += 2
+            continue
+        if char == "'" and not in_double:
+            in_single = not in_single
+        elif char == '"' and not in_single:
+            in_double = not in_double
+            out.append(char)
+        elif not in_single:
+            out.append(char)
+        index += 1
+    return "".join(out)
 
 
 def _contains_plain_input_redirect(cmd: str) -> bool:
@@ -451,6 +607,13 @@ def _extract_compatible_shell_tails(cmd: str) -> tuple[str, dict[str, bool]]:
         return primary, compat
     if fallback_name == "help":
         compat["or_fallback"] = ["help"]
+        return primary, compat
+    if re.match(r"echo(\s|$)", fallback_name) and not re.search(r"[|;&<>$`]", fallback_name):
+        # `cat file || echo "missing"`: a plain message when the command fails.
+        try:
+            compat["or_fallback"] = [str(token) for token in shlex.split(fallback_name)]
+        except ValueError:
+            return stripped, compat
         return primary, compat
 
     return stripped, compat

@@ -2,7 +2,7 @@
 
 [中文](model-benchmark.zh-CN.md)
 
-`benchmarks/agent_tasks` measures how well a model works in the virtual shell: 14 small file tasks, each run in a fresh in-memory workspace (`ephemeral-local`, no Redis or database server). The model gets one tool, `bash`, and a three-sentence system prompt; everything else it learns from the runtime's own output, which is what the benchmark is about.
+`benchmarks/agent_tasks` measures how well a model works in the virtual shell: 26 file tasks (14 small ones and 12 harder ones: whole directories, many files, text processing, line edits), each run in a fresh in-memory workspace (`ephemeral-local`, no Redis or database server). The model gets one tool, `bash`, and a three-sentence system prompt; everything else it learns from the runtime's own output, which is what the benchmark is about.
 
 It is not part of the installed package.
 

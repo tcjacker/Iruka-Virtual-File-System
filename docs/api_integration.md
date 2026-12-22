@@ -333,8 +333,8 @@ pwd, cd, ls, cat, find, rg, grep, status, verify, wc -l, mkdir, touch, edit, pat
 {
   "kind": "unsupported_or_fallback",
   "summary": "unsupported `|| false` fallback.",
-  "message": "parse error: unsupported `|| false` fallback. Supported forms are `|| true`, `|| :`, and `|| help`. Otherwise remove the `|| ...` tail and run the main command directly, or rewrite it as `;` / `&&` explicitly.",
-  "suggestion": "Supported forms are `|| true`, `|| :`, and `|| help`. Otherwise remove the `|| ...` tail and run the main command directly, or rewrite it as `;` / `&&` explicitly."
+  "message": "parse error: unsupported `|| false` fallback. Supported forms are `|| true`, `|| :`, `|| help`, and `|| echo <text>`. Otherwise remove the `|| ...` tail and run the main command directly, or rewrite it as `;` / `&&` explicitly.",
+  "suggestion": "Supported forms are `|| true`, `|| :`, `|| help`, and `|| echo <text>`. Otherwise remove the `|| ...` tail and run the main command directly, or rewrite it as `;` / `&&` explicitly."
 }
 ```
 
@@ -342,11 +342,10 @@ pwd, cd, ls, cat, find, rg, grep, status, verify, wc -l, mkdir, touch, edit, pat
 
 ```json
 {
-  "kind": "multiple_heredoc_write_blocks",
-  "summary": "multiple heredoc write blocks in a single raw command are not supported.",
-  "message": "parse error: multiple heredoc write blocks in a single raw command are not supported. Split them into two commands with `;` or `&&`. Template: `cat <<'EOF' >| /workspace/a ... EOF ; cat <<'EOF' >| /workspace/b ... EOF`",
-  "suggestion": "Split them into two commands with `;` or `&&`.",
-  "example": "Template: `cat <<'EOF' >| /workspace/a ... EOF ; cat <<'EOF' >| /workspace/b ... EOF`"
+  "kind": "unsupported_control_flow",
+  "summary": "`for` is shell control flow, which is not supported; nothing was run.",
+  "message": "parse error: `for` is shell control flow, which is not supported; nothing was run. For many files use a glob (rm /workspace/tmp/*.log, sed -i 's/a/b/' /workspace/src/*.py) or find <dir> -name <glob> -exec <command> {} \\; and send one command per step otherwise.",
+  "suggestion": "For many files use a glob (rm /workspace/tmp/*.log, sed -i 's/a/b/' /workspace/src/*.py) or find <dir> -name <glob> -exec <command> {} \\; and send one command per step otherwise."
 }
 ```
 

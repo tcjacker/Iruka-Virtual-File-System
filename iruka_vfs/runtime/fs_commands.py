@@ -142,36 +142,31 @@ def count_lines(text: str) -> int:
 
 
 def exec_wc(db: Session, session, args: list[str], *, input_text: str) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.runtime.text_commands import exec_wc as run
 
-    if not args:
-        return VirtualCommandResult(str(count_lines(input_text)), "", 0, {"source": "stdin"})
-
-    opts = [arg for arg in args if arg.startswith("-")]
-    files = [arg for arg in args if not arg.startswith("-")]
-    if any(opt != "-l" for opt in opts):
-        return VirtualCommandResult("", "wc: only -l is supported. Use grep -c PATTERN <paths> to count matches.", 1, {})
-    if opts and "-l" not in opts:
-        return VirtualCommandResult("", "wc: only -l is supported. Use grep -c PATTERN <paths> to count matches.", 1, {})
-
-    if not files:
-        return VirtualCommandResult(str(count_lines(input_text)), "", 0, {"source": "stdin"})
-
-    lines: list[str] = []
-    total = 0
-    for target in files:
-        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
-        if not node or node.node_type != "file":
-            return VirtualCommandResult("", service._format_missing_path_error("wc", target, db=db, session=session), 1, {})
-        count = count_lines(service._get_node_content(db, node))
-        total += count
-        lines.append(f"{count} {service._node_path(db, node)}")
-    if len(files) > 1:
-        lines.append(f"{total} total")
-    return VirtualCommandResult("\n".join(lines), "", 0, {"files": files, "total": total})
+    return run(db, session, args, input_text=input_text)
 
 
 def exec_cp(db: Session, session, args: list[str]) -> VirtualCommandResult:
+    from iruka_vfs.runtime.tree_commands import exec_cp as run
+
+    return run(db, session, args)
+
+
+def exec_mv(db: Session, session, args: list[str]) -> VirtualCommandResult:
+    from iruka_vfs.runtime.tree_commands import exec_mv as run
+
+    return run(db, session, args)
+
+
+def exec_rm(db: Session, session, args: list[str]) -> VirtualCommandResult:
+    from iruka_vfs.runtime.tree_commands import exec_rm as run
+
+    return run(db, session, args)
+
+
+def cp_single(db: Session, session, args: list[str]) -> VirtualCommandResult:
+    """Copy one file; an existing target file is never replaced."""
     from iruka_vfs import service
     from iruka_vfs.write_conflicts import build_overwrite_conflict, format_overwrite_conflict_message
 
@@ -216,7 +211,8 @@ def exec_cp(db: Session, session, args: list[str]) -> VirtualCommandResult:
     )
 
 
-def exec_mv(db: Session, session, args: list[str]) -> VirtualCommandResult:
+def mv_single(db: Session, session, args: list[str]) -> VirtualCommandResult:
+    """Move or rename one file or one directory (with everything in it)."""
     from iruka_vfs import service
     from iruka_vfs.write_conflicts import build_overwrite_conflict, format_overwrite_conflict_message
 
@@ -224,8 +220,16 @@ def exec_mv(db: Session, session, args: list[str]) -> VirtualCommandResult:
         return VirtualCommandResult("", "mv: require <source> <target>", 1, {})
     source, target = args
     source_node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, source)
-    if not source_node or source_node.node_type != "file":
+    if not source_node:
         return VirtualCommandResult("", service._format_missing_path_error("mv", source, db=db, session=session), 1, {})
+    is_dir = source_node.node_type == "dir"
+    source_path = service._node_path(db, source_node)
+    if source_node.parent_id is None or source_path.rstrip("/") in ("", "/workspace"):
+        return VirtualCommandResult("", f"mv: refusing to move {source_path}: it is the workspace root", 1, {})
+    allowed, deny_reason = service._allow_write_path(db, session, source_path)
+    if not allowed:
+        return VirtualCommandResult("", f"mv: {deny_reason}", 1, {"path": source_path})
+    target = target.rstrip("/") or target
     target_node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
     if target_node:
         if target_node.node_type == "dir":
@@ -245,8 +249,13 @@ def exec_mv(db: Session, session, args: list[str]) -> VirtualCommandResult:
         return VirtualCommandResult("", f"mv: cannot move to '{target}': invalid parent path", 1, {})
     if service._node_path(db, source_node) == resolved_target:
         return VirtualCommandResult(f"moved {resolved_target} -> {resolved_target}", "", 0, {"source": resolved_target, "target": resolved_target})
-    version_no = service.move_node(db, source_node, parent_id=int(parent.id), name=name)
+    try:
+        version_no = service.move_node(db, source_node, parent_id=int(parent.id), name=name)
+    except ValueError as exc:
+        return VirtualCommandResult("", f"mv: {exc}", 1, {})
     moved_path = service._node_path(db, service._resolve_path(db, session.workspace_id, session.cwd_node_id, resolved_target))
+    if is_dir:
+        return VirtualCommandResult(f"moved {source_path}/ -> {moved_path}/", "", 0, {"moved_dir": moved_path, "version": version_no})
     return VirtualCommandResult(
         f"moved {source} -> {moved_path} (version {version_no})",
         "",
@@ -255,43 +264,10 @@ def exec_mv(db: Session, session, args: list[str]) -> VirtualCommandResult:
     )
 
 
-def exec_rm(db: Session, session, args: list[str]) -> VirtualCommandResult:
-    from iruka_vfs import service
-
-    if len(args) != 1:
-        return VirtualCommandResult("", "rm: require exactly one file path", 1, {})
-    target = args[0]
-    if target.startswith("-"):
-        return VirtualCommandResult("", f"rm: unsupported option: {target}", 1, {})
-    node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
-    if not node or node.node_type != "file":
-        return VirtualCommandResult("", service._format_missing_path_error("rm", target, db=db, session=session), 1, {})
-    node_path = service._node_path(db, node)
-    allowed, deny_reason = service._allow_write_path(db, session, node_path)
-    if not allowed:
-        return VirtualCommandResult("", f"rm: {deny_reason}", 1, {"path": node_path})
-    service.delete_node(db, node)
-    return VirtualCommandResult(f"removed {node_path}", "", 0, {"path": node_path})
-
-
 def exec_sort(db: Session, session, args: list[str], *, input_text: str) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.runtime.text_commands import exec_sort as run
 
-    if any(arg.startswith("-") for arg in args):
-        first_flag = next(arg for arg in args if arg.startswith("-"))
-        return VirtualCommandResult("", f"sort: unsupported option: {first_flag}", 1, {})
-    if not args:
-        lines = input_text.splitlines()
-        return VirtualCommandResult("\n".join(sorted(lines)), "", 0, {"source": "stdin"})
-    gathered: list[str] = []
-    files: list[str] = []
-    for target in args:
-        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
-        if not node or node.node_type != "file":
-            return VirtualCommandResult("", service._format_missing_path_error("sort", target, db=db, session=session), 1, {})
-        gathered.extend(service._get_node_content(db, node).splitlines())
-        files.append(service._node_path(db, node))
-    return VirtualCommandResult("\n".join(sorted(gathered)), "", 0, {"files": files})
+    return run(db, session, args, input_text=input_text)
 
 
 def exec_head(db: Session, session, args: list[str], *, input_text: str) -> VirtualCommandResult:
@@ -306,6 +282,7 @@ def _exec_head_or_tail(db: Session, session, args: list[str], *, input_text: str
     from iruka_vfs import service
 
     line_count = 10
+    from_start = all_but = False
     targets: list[str] = []
     idx = 0
     while idx < len(args):
@@ -313,12 +290,13 @@ def _exec_head_or_tail(db: Session, session, args: list[str], *, input_text: str
         if token == "-n":
             if idx + 1 >= len(args):
                 return VirtualCommandResult("", f"{name}: missing line count after -n", 1, {})
-            try:
-                line_count = int(args[idx + 1])
-            except ValueError:
-                return VirtualCommandResult("", f"{name}: invalid line count: {args[idx + 1]}", 1, {})
-            if line_count < 0:
-                return VirtualCommandResult("", f"{name}: invalid line count: {args[idx + 1]}", 1, {})
+            raw_count = str(args[idx + 1])
+            # tail -n +N starts at line N; head -n -N stops N lines before the end.
+            from_start = name == "tail" and raw_count.startswith("+")
+            all_but = name == "head" and raw_count.startswith("-")
+            if not raw_count.lstrip("+-" if from_start or all_but else "").isdigit() or raw_count[1:2] in ("+", "-"):
+                return VirtualCommandResult("", f"{name}: invalid line count: {raw_count}", 1, {})
+            line_count = int(raw_count.lstrip("+-"))
             idx += 2
             continue
         if token.startswith("-") and len(token) > 1 and token[1:].isdigit():
@@ -331,16 +309,20 @@ def _exec_head_or_tail(db: Session, session, args: list[str], *, input_text: str
         idx += 1
 
     def take(lines: list[str]) -> list[str]:
+        if from_start:
+            return lines[max(line_count - 1, 0) :]
+        if all_but:
+            return lines[: len(lines) - line_count] if line_count else lines
         if name == "head":
             return lines[:line_count]
         return lines[-line_count:] if line_count else []
 
     if not targets:
         return VirtualCommandResult(
-            "\n".join(take(input_text.splitlines())),
+            "".join(take(input_text.splitlines(keepends=True))),
             "",
             0,
-            {"source": "stdin", "line_count": line_count},
+            {"source": "stdin", "line_count": line_count, "no_trailing_newline": True},
         )
 
     gathered: list[str] = []
@@ -349,19 +331,31 @@ def _exec_head_or_tail(db: Session, session, args: list[str], *, input_text: str
         node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
         if not node or node.node_type != "file":
             return VirtualCommandResult("", service._format_missing_path_error(name, target, db=db, session=session), 1, {})
-        gathered.extend(service._get_node_content(db, node).splitlines())
+        if gathered and not gathered[-1].endswith("\n"):
+            gathered[-1] += "\n"  # the next file starts on a line of its own
+        gathered.extend(service._get_node_content(db, node).splitlines(keepends=True))
         files.append(service._node_path(db, node))
+    # Lines keep their own endings, so the output shows whether the file ends with a newline.
     return VirtualCommandResult(
-        "\n".join(take(gathered)),
+        "".join(take(gathered)),
         "",
         0,
-        {"files": files, "line_count": line_count},
+        {"files": files, "line_count": line_count, "no_trailing_newline": True},
     )
 
 
 def exec_basename(args: list[str]) -> VirtualCommandResult:
+    # One name per path, as `xargs basename` expects. A second argument with a slash cannot be a suffix.
+    if args and args[0] in {"-a", "--multiple"} or len(args) > 2 or (len(args) == 2 and "/" in args[1]):
+        names = [PurePosixPath(item.rstrip("/") or item).name or item for item in args if item not in {"-a", "--multiple"}]
+        return VirtualCommandResult("\n".join(names), "", 0, {})
+    if len(args) == 2:  # basename PATH SUFFIX
+        name = PurePosixPath(args[0].rstrip("/") or args[0]).name
+        if args[1] and name.endswith(args[1]) and name != args[1]:
+            name = name[: -len(args[1])]
+        return VirtualCommandResult(name, "", 0, {"path": args[0]})
     if len(args) != 1:
-        return VirtualCommandResult("", "basename: require exactly one path", 1, {})
+        return VirtualCommandResult("", "basename: require a path, and optionally a suffix to strip", 1, {})
     target = args[0]
     if target == "/":
         return VirtualCommandResult("/", "", 0, {"path": target})

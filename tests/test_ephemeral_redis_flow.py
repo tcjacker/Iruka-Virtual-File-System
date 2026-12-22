@@ -281,7 +281,7 @@ class EphemeralRedisFlowTest(unittest.TestCase):
                 workspace.append(db, "/workspace/meeting/transcript.md", "two\n")
                 shell.run("edit /workspace/meeting/transcript.md --find one --replace ONE")
                 workspace.append(db, "/workspace/meeting/transcript.md", "three\n")
-                self.assertEqual(shell.run("tail -n 1 /workspace/meeting/transcript.md")["stdout"], "three")
+                self.assertEqual(shell.run("tail -n 1 /workspace/meeting/transcript.md")["stdout"], "three\n")
             self.assertEqual(workspace.read_file(db, "/workspace/meeting/transcript.md"), "ONE\ntwo\nthree\n")
 
             marker = ":workspace:431"

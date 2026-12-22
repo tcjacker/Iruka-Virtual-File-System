@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from iruka_vfs.command_parser import parse_pipeline_and_redirect_detailed, split_chain
 from iruka_vfs.models import VirtualCommandResult
+from iruka_vfs.parse_errors import make_parse_error
 from iruka_vfs.limits import WorkspaceLimitError, search_time_budget
 from iruka_vfs.timeutil import utc_now
 
@@ -18,33 +19,54 @@ HELP_TEXT = """Virtual workspace shell
 Supported commands:
 - pwd
 - cd <path>
-- ls [path]
+- ls [-l] [-a] [-R] [-d] [path...]
   ls -l / ls -la also work and show type, size, version, and mtime
-- cat <file>
-- find [path] [-type f|d] [-name <glob>]
-- rg [-l|-c|-n] <pattern> [path...]
-- grep [-l|-c|-v|-n] <pattern> [path...]
+- cat [-n] [-A] <file...>   (-A marks each line end with $, to see whether a file ends in a newline)
+- nl [-ba] <file>
+- find [path] [-maxdepth <n>] [-mindepth <n>] [-type f|d] [-name|-iname|-path <glob>] [-not ...] [-delete]
+- rg [-i] [-l|-c|-n] <pattern> [path...]   (directories are searched recursively)
+  also: -w -o -F -e <pattern> -m <n> -A/-B/-C <n> -g <glob> -t <type> --files
+- grep [-i] [-l|-c|-v|-n] <pattern> [path...]   (recursive too; -r is accepted)
+  also: -w -o -x -E -F -h -q -L -e <pattern> -m <n> -A/-B/-C <n> --include=<glob> --exclude=<glob>
 - status
 - verify [path...]
-- wc -l <file>
+- wc [-l] [-w] [-c] [file...]
 - mkdir [-p] <path>
 - touch <file>
-- cp <source> <target>
-- mv <source> <target>
-- rm <file>
+- cp [-r] <source...> <target>
+- mv <source...> <target>   (files and directories)
+- rm [-r] [-f] <path...>
+- rmdir <empty directory>
 - head [-n <count>] [file...]
-- tail [-n <count>] [file...]
-- sed -n 'START,ENDp' <file>   (inclusive line range read; no other sed forms)
-- sort [file...]
-- basename <path>
+- tail [-n <count>] [file...]   (tail -n +N starts at line N)
+- sed -n 'START,ENDp' <file>   (inclusive line range read)
+- sed [-i] [-E] 's/old/new/[g]' <file...>   (also Nd, /re/d, Na text, Ni text, Nc text)
+- sort [-r] [-n] [-u] [-k <n>] [-t <sep>] [file...]
+- uniq [-c] [-d] [-u] [file]
+- cut -d <delim> -f <list> [file...]   (or -c <list>)
+- tr <set1> <set2> | tr -d <set> | tr -s <set>   (reads piped input or < file)
+- awk [-F <sep>] '[condition] {print $1, $2}' [file...]   (fields, NR, NF, comparisons, /re/; no variables or loops)
+- diff [-u] <file1> <file2>   (only the differing lines; -u adds context; exit code 1 means the files differ)
+- tee [-a] <file>
+- basename <path> [suffix]
 - dirname <path>
 - edit <file> --find <text> --replace <text> [--all]
 - patch --path <file> --find <text> --replace <text>
 - patch --path <file> --unified <diff>
 - tree
 - xargs <command> [args...]
-- echo [-n] <text>
+  xargs -I {} <command> ... {} ...   (one run per input line)
+- echo [-n] [-e] <text>
+- printf <format> [args...]   (%s %d %% and \\n \\t; prints no newline unless the format has one)
+- true, false
 - help
+
+Shell syntax:
+- Several commands: one per line, or joined with ; or &&
+- Pipes: cmd | cmd.  Input from a file: cmd < file
+- An unquoted * or ? in an argument is expanded to the matching paths (** crosses directories)
+- 2>/dev/null and 2>&1 are accepted; || only as || true, || :, || help or || echo <text>
+- Not supported: variables ($NAME), $(...), backticks, for/while/if, functions, python, git
 
 Discovery tips:
 - When the target path is unknown, use: find /workspace -name <file> -> cat -> edit/patch
@@ -64,15 +86,14 @@ Write rules:
 - When rewriting an existing file after reading it, prefer >| directly
 - Limited heredoc is supported, for example: cat <<'EOF' > /workspace/file ... EOF
 - With a quoted delimiter (<<'EOF') the body is written exactly as given, backticks and $(...) included
-- Send a heredoc as one command: nothing may follow its terminator line
+- More commands, and more heredocs, may follow a heredoc's terminator line; each runs in turn
 - edit / patch also accept heredoc input for existing-file rewrites
+- cp and tee do not replace an existing file; sed -i, edit and patch change files in place
 - Use host write_file(..., overwrite=True) or shell >| only after confirmation
-
-Do not use unsupported shell syntax such as:
-- general ||
-- <, general 1>, 2>, &>
-- $(...) or `...`
 """
+
+
+_CONTROL_WORDS = {"for", "while", "until", "if", "case", "function", "do", "done", "then", "else", "elif", "fi", "esac"}
 
 
 def run_command_chain(db: Session, session, raw_cmd: str) -> VirtualCommandResult:
@@ -81,6 +102,19 @@ def run_command_chain(db: Session, session, raw_cmd: str) -> VirtualCommandResul
     stderr_chunks: list[str] = []
     artifacts: dict[str, Any] = {"results": []}
     last_exit = 0
+    last_stdout_exact = False
+
+    for item in pieces:
+        words = item["cmd"].split(None, 1)
+        if words and words[0] in _CONTROL_WORDS:
+            # Refused as a whole: run piece by piece, `do rm ...` would fail while what follows still ran.
+            error = make_parse_error(
+                "unsupported_control_flow",
+                f"`{words[0]}` is shell control flow, which is not supported; nothing was run.",
+                suggestion="For many files use a glob (rm /workspace/tmp/*.log, sed -i 's/a/b/' /workspace/src/*.py) "
+                "or find <dir> -name <glob> -exec <command> {} \\; and send one command per step otherwise.",
+            )
+            return VirtualCommandResult("", error.render(), 2, {"parse_error": error.as_artifact(), "results": []})
 
     for item in pieces:
         op = item["op"]
@@ -91,6 +125,7 @@ def run_command_chain(db: Session, session, raw_cmd: str) -> VirtualCommandResul
         last_exit = result.exit_code
         if result.stdout:
             stdout_chunks.append(result.stdout)
+            last_stdout_exact = bool(isinstance(result.artifacts, dict) and result.artifacts.get("no_trailing_newline"))
         if result.stderr:
             stderr_chunks.append(result.stderr)
         artifacts["results"].append({"cmd": cmd, "exit_code": result.exit_code, "artifacts": result.artifacts})
@@ -98,11 +133,28 @@ def run_command_chain(db: Session, session, raw_cmd: str) -> VirtualCommandResul
             artifacts.update(result.artifacts)
 
     return VirtualCommandResult(
-        stdout="\n".join(chunk for chunk in stdout_chunks if chunk).strip(),
+        stdout=_join_chain_stdout(stdout_chunks, last_exact=last_stdout_exact),
         stderr="\n".join(chunk for chunk in stderr_chunks if chunk).strip(),
         exit_code=last_exit,
         artifacts=artifacts,
     )
+
+
+def _join_chain_stdout(chunks: list[str], *, last_exact: bool) -> str:
+    """The stdout of a chain: each command's output on its own lines, the final newline dropped.
+
+    The exception is a last command that passes text on as it is (`cat`, `head`, `tail`, `sed`,
+    `tr`, `tee`, `printf`, `echo -n`): its end is kept, so a reader can tell whether the file
+    ends with a newline. Without that, `cat log` looked as if the last line were unterminated
+    and the next `printf '\\nline' >> log` left a blank line in the file.
+    Leading spaces are kept: `cat -n` and `uniq -c` align their first line with them.
+    """
+    if not chunks:
+        return ""
+    if not last_exact:
+        return "\n".join(chunk.rstrip("\n") for chunk in chunks).rstrip().lstrip("\n")
+    earlier = "\n".join(chunk.rstrip("\n") for chunk in chunks[:-1]).lstrip("\n")
+    return f"{earlier}\n{chunks[-1]}" if earlier else chunks[-1]
 
 
 def run_single_command(db: Session, session, cmd: str) -> VirtualCommandResult:
@@ -130,9 +182,27 @@ def _run_single_command(db: Session, session, cmd: str) -> VirtualCommandResult:
     pipeline_artifacts: list[dict[str, Any]] = []
     last_result = VirtualCommandResult("", "", 0, {})
 
-    for argv in pipeline:
+    stdin_path = parsed.get("stdin_path")
+    if stdin_path:
+        from iruka_vfs import service as _service
+
+        source = _service._resolve_path(db, session.workspace_id, session.cwd_node_id, stdin_path)
+        if not source or source.node_type != "file":
+            message = _service._format_missing_path_error("<", stdin_path, db=db, session=session)
+            return VirtualCommandResult("", message, 1, {})
+        input_text = _service._get_node_content(db, source)
+
+    from iruka_vfs.runtime.tree_commands import expand_globs
+
+    for position, argv in enumerate(pipeline):
+        argv = pipeline[position] = expand_globs(db, session, argv)
         last_result = exec_argv(db, session, argv, input_text=input_text)
         pipeline_artifacts.append({"argv": argv, "exit_code": last_result.exit_code, "artifacts": last_result.artifacts})
+        if last_result.exit_code != 0 and merge_stderr and position < len(pipeline) - 1:
+            # `cmd 2>&1 | next`: the error text is what the next command was asked to read.
+            merged = "\n".join(chunk for chunk in (last_result.stdout, last_result.stderr) if chunk)
+            input_text = merged + ("\n" if merged and not merged.endswith("\n") else "")
+            continue
         if last_result.exit_code != 0:
             stdout = last_result.stdout
             stderr = last_result.stderr
@@ -179,6 +249,9 @@ def _run_single_command(db: Session, session, cmd: str) -> VirtualCommandResult:
         effective_stdout = (effective_stdout + ("\n" if effective_stdout and not effective_stdout.endswith("\n") else "") + effective_stderr).strip()
         effective_stderr = ""
 
+    if redirect and str(redirect.get("path") or "") == "/dev/null":
+        redirect = None  # output thrown away, as asked
+        effective_stdout = ""
     if redirect:
         write_result = apply_redirect(
             db,
@@ -201,6 +274,7 @@ def _run_single_command(db: Session, session, cmd: str) -> VirtualCommandResult:
 
 def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") -> VirtualCommandResult:
     from iruka_vfs import service
+    from iruka_vfs.runtime import text_commands
 
     if not argv:
         return VirtualCommandResult("", "", 0, {})
@@ -231,126 +305,58 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
         return VirtualCommandResult("", "", 0, {"cwd": service._node_path(db, node)})
 
     if name == "ls":
-        flags = {arg for arg in args if arg.startswith("-")}
-        targets = [arg for arg in args if not arg.startswith("-")]
-        unsupported_flags = sorted(flag for flag in flags if flag not in {"-l", "-a", "-la", "-al"})
-        if unsupported_flags:
-            return VirtualCommandResult(
-                "",
-                _format_ls_unsupported_option(unsupported_flags[0]),
-                1,
-                {"unsupported_option": unsupported_flags[0]},
-            )
-        target = targets[0] if targets else "."
-        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
-        if not node:
-            return VirtualCommandResult("", _format_ls_missing_target(db, session, target), 1, {})
-        long_format = bool(flags & {"-l", "-la", "-al"})
-        if node.node_type == "file":
-            label = _format_ls_entry(node, long_format=long_format)
-            return VirtualCommandResult(label, "", 0, {"path": service._node_path(db, node), "flags": sorted(flags)})
-        children = service._list_children(db, session.workspace_id, node.id)
-        listing = [_format_ls_entry(item, long_format=long_format) for item in children]
-        return VirtualCommandResult(
-            "\n".join(listing),
-            "",
-            0,
-            {"path": service._node_path(db, node), "count": len(listing), "flags": sorted(flags)},
-        )
+        from iruka_vfs.runtime.tree_commands import exec_ls
+
+        return exec_ls(db, session, args)
 
     if name == "cat":
-        if not args:
-            return VirtualCommandResult(input_text, "", 0, {})
-        outputs: list[str] = []
-        files: list[str] = []
-        for target in args:
-            node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
-            if not node or node.node_type != "file":
-                return VirtualCommandResult("", service._format_missing_path_error("cat", target, db=db, session=session), 1, {})
-            outputs.append(service._get_node_content(db, node))
-            files.append(service._node_path(db, node))
-        return VirtualCommandResult("\n".join(outputs), "", 0, {"files": files})
+        return text_commands.exec_cat(db, session, args, input_text=input_text)
 
     if name == "find":
         return service._exec_find(db, session, args)
 
     if name in {"rg", "grep"}:
-        flags = _expand_short_flags([arg for arg in args if arg.startswith("-")])
-        supported_flags = {"-l", "-c", "-n"} | ({"-v"} if name == "grep" else set())
-        unsupported_flags = sorted(flag for flag in flags if flag not in supported_flags)
-        if unsupported_flags:
-            return VirtualCommandResult("", _format_search_unsupported_option(name, unsupported_flags[0]), 1, {})
-        if "-l" in flags and "-c" in flags:
-            return VirtualCommandResult("", f"{name}: use either -l or -c, not both", 1, {})
-        non_flags = [arg for arg in args if not arg.startswith("-")]
-        if len(non_flags) < 1:
-            return VirtualCommandResult("", f"{name}: missing pattern", 1, {})
-        pattern = non_flags[0]
-        targets = non_flags[1:]
-        list_only = "-l" in flags
-        count_only = "-c" in flags
-        invert_match = "-v" in flags
-        line_number = "-n" in flags
-        if not targets:
-            matched = service._search_text_lines(input_text, pattern, invert_match=invert_match)
-            match_count = len(matched)
-            if count_only:
-                return VirtualCommandResult(
-                    str(match_count),
-                    "",
-                    0 if match_count else 1,
-                    {"match_count": match_count, "source": "stdin", "flags": sorted(flags)},
-                )
-            if not matched:
-                return VirtualCommandResult("", "", 1, {"match_count": 0, "source": "stdin", "flags": sorted(flags)})
-            if list_only:
-                return VirtualCommandResult("stdin", "", 0, {"match_count": 1, "source": "stdin", "flags": sorted(flags)})
-            if line_number:
-                matched = [f"{index}:{line}" for index, line in enumerate(matched, start=1)]
-            return VirtualCommandResult("\n".join(matched), "", 0, {"match_count": match_count, "source": "stdin", "flags": sorted(flags)})
-        outputs: list[str] = []
-        match_count = 0
-        seen_outputs: set[str] = set()
-        for target in targets:
-            node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
-            if not node:
-                return VirtualCommandResult("", service._format_missing_path_error(name, target, directory_style=True, db=db, session=session), 1, {})
-            if list_only:
-                matches = service._search_matching_file_paths(
-                    db, session.workspace_id, node, pattern, invert_match=invert_match
-                )
-                match_count += len(matches)
-            elif count_only:
-                counts = service._search_match_counts(
-                    db, session.workspace_id, node, pattern, invert_match=invert_match
-                )
-                matches = _format_count_outputs(counts, single_target=len(targets) == 1 and node.node_type == "file")
-                match_count += sum(count for _, count in counts)
-            else:
-                matches = service._search_nodes(
-                    db, session.workspace_id, node, pattern, invert_match=invert_match
-                )
-                match_count += len(matches)
-            for item in matches:
-                if item in seen_outputs:
-                    continue
-                seen_outputs.add(item)
-                outputs.append(item)
-        if not outputs:
-            return VirtualCommandResult("", "", 1, {"match_count": 0})
-        return VirtualCommandResult(
-            "\n".join(outputs),
-            "",
-            0,
-            {"match_count": match_count, "pattern": pattern, "flags": sorted(flags), "targets": list(targets)},
-        )
+        from iruka_vfs.runtime.grep_command import exec_grep
+
+        return exec_grep(db, session, name, args, input_text=input_text)
 
     if name == "xargs":
+        if not args:
+            return VirtualCommandResult("", "xargs: missing command", 1, {})
+        placeholder = None
+        while args and str(args[0]).startswith("-"):
+            flag = str(args[0])
+            if flag in {"-r", "-0", "-t", "--no-run-if-empty"}:
+                args = args[1:]
+            elif flag == "-I" and len(args) > 1:
+                placeholder, args = str(args[1]), args[2:]
+            elif flag.startswith("-I") and len(flag) > 2:
+                placeholder, args = flag[2:], args[1:]
+            elif flag == "-n" and len(args) > 1 and str(args[1]) == "1" or flag == "-n1":
+                placeholder, args = placeholder or "", args[(1 if flag == "-n1" else 2) :]
+            else:
+                return VirtualCommandResult("", f"xargs: unsupported option: {flag}. Supported: -I NAME, -n 1", 1, {})
         if not args:
             return VirtualCommandResult("", "xargs: missing command", 1, {})
         stdin_paths = [line.strip() for line in input_text.splitlines() if line.strip()]
         if not stdin_paths:
             return VirtualCommandResult("", "", 0, {"input_count": 0})
+        if placeholder is not None:
+            # One run per input line; the first failure stops the rest and is reported.
+            outputs: list[str] = []
+            merged: dict[str, Any] = {"input_count": len(stdin_paths), "written_paths": [], "removed_paths": []}
+            for done, item in enumerate(stdin_paths):
+                argv = [str(arg).replace(placeholder, item) for arg in args] if placeholder else [*args, item]
+                result = exec_argv(db, session, argv, input_text="")
+                if result.stdout:
+                    outputs.append(result.stdout)
+                made = result.artifacts or {}
+                merged["written_paths"].extend(made.get("written_paths") or ([made["target"]] if isinstance(made.get("target"), str) else []))
+                merged["removed_paths"].extend(made.get("removed_paths") or [])
+                if result.exit_code != 0:
+                    note = f" (stopped after {done} of {len(stdin_paths)} inputs)"
+                    return VirtualCommandResult("\n".join(outputs), result.stderr + note, result.exit_code, merged)
+            return VirtualCommandResult("\n".join(outputs), "", 0, merged)
         result = exec_argv(db, session, args + stdin_paths, input_text="")
         artifacts = dict(result.artifacts or {})
         artifacts["input_count"] = len(stdin_paths)
@@ -374,7 +380,19 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
     if name == "sort":
         return service._exec_sort(db, session, args, input_text=input_text)
     if name == "sed":
-        return _exec_sed_range(db, session, args)
+        if len(args) == 3 and args[0] == "-n" and re.fullmatch(r"\d+,\d+p", str(args[1])):
+            return _exec_sed_range(db, session, args)
+        return text_commands.exec_sed(db, session, args, input_text=input_text)
+    if name in _TEXT_COMMANDS:
+        return getattr(text_commands, f"exec_{name}")(db, session, args, input_text=input_text)
+    if name == "rmdir":
+        from iruka_vfs.runtime.tree_commands import exec_rmdir
+
+        return exec_rmdir(db, session, args)
+    if name == "true":
+        return VirtualCommandResult("", "", 0, {"noop": True})
+    if name == "false":
+        return VirtualCommandResult("", "", 1, {"noop": True})
     if name == "status":
         return _exec_status(db, session)
     if name == "verify":
@@ -390,9 +408,18 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
     if name == "tree":
         return VirtualCommandResult(service.render_virtual_tree(db, session.workspace_id), "", 0, {})
     if name == "echo":
-        if args and args[0] == "-n":
-            return VirtualCommandResult(" ".join(args[1:]), "", 0, {"no_trailing_newline": True})
-        return VirtualCommandResult(" ".join(args), "", 0, {})
+        words = list(args)
+        no_newline = escapes = False
+        while words and re.fullmatch(r"-[neE]+", str(words[0])):
+            no_newline = no_newline or "n" in words[0]
+            escapes = (escapes or "e" in words[0]) and "E" not in words[0]
+            words.pop(0)
+        text = " ".join(words)
+        if escapes:
+            text = _printf_unescape(text)
+        return VirtualCommandResult(text, "", 0, {"no_trailing_newline": True} if no_newline else {})
+    if name == "printf":
+        return _exec_printf(args)
     if name == ":":
         return VirtualCommandResult("", "", 0, {"noop": True})
     if name == "help":
@@ -421,6 +448,14 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
                     "tail",
                     "sort",
                     "sed",
+                    "uniq",
+                    "cut",
+                    "tr",
+                    "awk",
+                    "diff",
+                    "tee",
+                    "nl",
+                    "rmdir",
                     "basename",
                     "dirname",
                     "edit",
@@ -428,6 +463,9 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
                     "tree",
                     "xargs",
                     "echo",
+                    "printf",
+                    "true",
+                    "false",
                     "help",
                 ],
                 "redirects": [">", ">|", ">>"],
@@ -440,6 +478,67 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
         return service._exec_touch(db, session, args)
 
     return VirtualCommandResult("", f"unsupported command: {name}. Try: help", 127, {})
+
+
+_PRINTF_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"', "'": "'", "a": "\a", "0": "\0"}
+_PRINTF_SPEC = re.compile(r"%(?P<flags>[-0 +]*)(?P<width>\d+)?(?:\.(?P<precision>\d+))?(?P<kind>[a-zA-Z%])")
+
+
+def _printf_unescape(text: str) -> str:
+    return re.sub(r"\\(.)", lambda found: _PRINTF_ESCAPES.get(found.group(1), found.group(0)), text, flags=re.DOTALL)
+
+
+def _exec_printf(args: list[str]) -> VirtualCommandResult:
+    """`printf FORMAT [ARG...]`: %s %b %d %i %f and %%, with the format reused while arguments remain."""
+    if args and args[0] == "--":
+        args = args[1:]
+    if not args:
+        return VirtualCommandResult("", "printf: missing format. Example: printf '%s\\n' first second", 1, {})
+    template, values = args[0], list(args[1:])
+    specs = [found for found in _PRINTF_SPEC.finditer(template) if found.group("kind") != "%"]
+    for found in specs:
+        if found.group("kind") not in "sbdif":
+            return VirtualCommandResult(
+                "", f"printf: unsupported format: {found.group(0)}. Supported: %s %b %d %i %f %%", 1, {}
+            )
+
+    def render() -> str:
+        def fill(found: re.Match[str]) -> str:
+            kind = found.group("kind")
+            if kind == "%":
+                return "%"
+            raw = values.pop(0) if values else ""
+            layout = "%" + found.group("flags") + (found.group("width") or "")
+            if found.group("precision") is not None:
+                layout += "." + found.group("precision")
+            if kind in "sb":
+                return (layout + "s") % (_printf_unescape(raw) if kind == "b" else raw)
+            try:
+                if kind == "f":
+                    return (layout + "f") % float(raw or 0)
+                return (layout + "d") % int(raw or 0)
+            except ValueError:
+                raise ValueError(f"{raw}: not a number (for {found.group(0)})") from None
+
+        pieces: list[str] = []
+        position = 0
+        for found in _PRINTF_SPEC.finditer(template):
+            pieces.append(_printf_unescape(template[position : found.start()]))
+            pieces.append(fill(found))
+            position = found.end()
+        pieces.append(_printf_unescape(template[position:]))
+        return "".join(pieces)
+
+    try:
+        output = render()
+        while values and specs:
+            output += render()
+    except ValueError as exc:
+        return VirtualCommandResult("", f"printf: {exc}", 1, {})
+    return VirtualCommandResult(output, "", 0, {"no_trailing_newline": True})
+
+
+_TEXT_COMMANDS = {"nl", "uniq", "cut", "tr", "awk", "diff", "tee"}
 
 
 def _exec_sed_range(db: Session, session, args: list[str]) -> VirtualCommandResult:
@@ -468,13 +567,13 @@ def _exec_sed_range(db: Session, session, args: list[str]) -> VirtualCommandResu
         return VirtualCommandResult("", service._format_missing_path_error("sed", target, db=db, session=session), 1, {})
 
     node_path = service._node_path(db, node)
-    lines = service._get_node_content(db, node).splitlines()
+    lines = service._get_node_content(db, node).splitlines(keepends=True)
     selected = lines[start_line - 1 : end_line]
     return VirtualCommandResult(
-        "\n".join(selected),
+        "".join(selected),
         "",
         0,
-        {"path": node_path, "files": [node_path], "start": start_line, "end": end_line},
+        {"path": node_path, "files": [node_path], "start": start_line, "end": end_line, "no_trailing_newline": True},
     )
 
 
@@ -516,7 +615,7 @@ def _format_ls_unsupported_option(flag: str) -> str:
 
 
 def _format_search_unsupported_option(command: str, flag: str) -> str:
-    supported = "-l, -c, -n" if command == "rg" else "-l, -c, -v, -n"
+    supported = "-l, -c, -n, -i" if command == "rg" else "-l, -c, -v, -n, -i, -r"
     return (
         f"{command}: unsupported option: {flag}. Supported options: {supported}. "
         f"Try: {command} -l PATTERN /workspace to locate files or {command} -c PATTERN <paths> to count matches."
@@ -587,7 +686,7 @@ def _format_missing_target_hint(command: str, target: str, *, db: Session, sessi
 def _text_for_redirect(pipeline: list[list[str]], last_result: VirtualCommandResult, output_text: str) -> str:
     """What a redirect writes: the command's output as a shell would have produced it.
 
-    Commands here return their lines without the final newline (results are shown that way).
+    Commands that print lines return them without the final newline (results are shown that way).
     Written to a file as they are, two `echo line >> file` would run the lines together.
     `cat` (and a heredoc, which runs as `cat`) passes content through unchanged, and
     `echo -n` asks for no newline.
@@ -595,8 +694,8 @@ def _text_for_redirect(pipeline: list[list[str]], last_result: VirtualCommandRes
     if output_text.endswith("\n"):
         return output_text
     command = pipeline[-1][0] if pipeline and pipeline[-1] else ""
-    if command == "cat" or (last_result.artifacts or {}).get("no_trailing_newline"):
-        return output_text
+    if (last_result.artifacts or {}).get("no_trailing_newline"):
+        return output_text  # cat, tr, sed, printf, echo -n: the text is passed on as it is
     if not output_text and command != "echo":
         return output_text  # nothing was printed; a bare `echo` prints an empty line
     return output_text + "\n"

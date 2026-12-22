@@ -222,7 +222,20 @@ def _summarize_command(command: str, artifacts: dict[str, Any]) -> dict[str, lis
     source = artifacts.get("source")
     target = artifacts.get("target")
 
-    if command in {"cat", "head", "tail", "sed", "wc", "sort", "verify"}:
+    # Commands that touch several paths list them: a recursive rm or cp, mv with several
+    # sources, sed -i on several files, tee, find -delete.
+    many_written = [item for item in artifacts.get("written_paths", []) if isinstance(item, str) and item]
+    many_removed = [item for item in artifacts.get("removed_paths", []) if isinstance(item, str) and item]
+    if many_written or many_removed:
+        for item in many_written:
+            written_paths.append(item)
+            target_candidates.append(item)
+            events.append({"kind": "write", "path": item})
+        for item in many_removed:
+            removed_paths.append(item)
+            target_candidates.append(item)
+            events.append({"kind": "remove", "path": item})
+    elif command in {"cat", "head", "tail", "sed", "wc", "sort", "verify", "nl", "diff"}:
         read_paths.extend(files)
         verification_reads.extend(files)
         target_candidates.extend(files)

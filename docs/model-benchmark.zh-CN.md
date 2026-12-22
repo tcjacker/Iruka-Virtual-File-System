@@ -2,7 +2,7 @@
 
 [English](model-benchmark.md)
 
-`benchmarks/agent_tasks` 用来衡量一个模型在虚拟 shell 里干活的表现：14 道小的文件任务，每道题都在一个全新的内存 workspace 里运行（`ephemeral-local`，不需要 Redis 或数据库服务）。模型只有一个工具 `bash` 和三句话的系统提示，其余的都要从运行时自己的输出里学到，这正是这套评测要看的东西。
+`benchmarks/agent_tasks` 用来衡量一个模型在虚拟 shell 里干活的表现：26 道文件任务（14 道小题，加 12 道更难的：整目录操作、批量文件、文本处理、按行编辑），每道题都在一个全新的内存 workspace 里运行（`ephemeral-local`，不需要 Redis 或数据库服务）。模型只有一个工具 `bash` 和三句话的系统提示，其余的都要从运行时自己的输出里学到，这正是这套评测要看的东西。
 
 它不属于安装包的一部分。
 
