@@ -225,18 +225,33 @@ def exec_find(db: Session, session, args: list[str]) -> VirtualCommandResult:
         below = path[len(root_path.rstrip("/")) :].strip("/")
         return len(below.split("/")) if below else 0
 
-    matches = [
-        path
+    def shown(path: str) -> str:
+        # Paths are printed the way the start was written, as find does: `find src` gives
+        # src/app.py and `find .` gives ./src/app.py, so the output can be cut or compared
+        # against the same prefix. An absolute start gives absolute paths.
+        if target.startswith("/"):
+            return path
+        below = path[len(root_path.rstrip("/")) :]
+        return (target.rstrip("/") or target) + below if below else target
+
+    found = [
+        (path, shown(path))
         for path in matches
         if depth(path) >= min_depth
-        and (not predicates or any(fits(kind, pattern, path) for kind, pattern in predicates))
-        and all(fits(kind, pattern, path) for kind, pattern in predicates_all)
-        and not any(fits(kind, pattern, path) for kind, pattern in excluded)
+    ]
+    found = [
+        (path, text)
+        for path, text in found
+        if (not predicates or any(fits(kind, pattern, text) for kind, pattern in predicates))
+        and all(fits(kind, pattern, text) for kind, pattern in predicates_all)
+        and not any(fits(kind, pattern, text) for kind, pattern in excluded)
     ]
     if predicates:
-        matches.sort()
+        found.sort(key=lambda item: item[1])
     if delete:
-        return _run_find_delete(db, session, matches)
+        # By absolute path: the checks that protect the workspace root compare against it.
+        return _run_find_delete(db, session, [path for path, _ in found])
+    matches = [text for _, text in found]
     if exec_tokens is not None and exec_batch:
         if "{}" not in exec_tokens:
             return VirtualCommandResult("", "find: -exec command must include {}", 1, {})

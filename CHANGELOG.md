@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- **`find` prints paths the way the start was written**, as the real one does: `find src` gives `src/app.py`, `find .` (or no path) gives `./src/app.py`, and only an absolute start gives absolute paths. It always printed absolute paths, so `find chapters -name '*.md' | sed 's#^chapters/##'` changed nothing. `-path` is matched against the printed form. `find -delete` still reports the absolute paths it removed. A host that reads paths out of the stdout of a `find` with a relative start now gets relative ones.
+
 ## 0.3.0
 
 ### Upgrading from 0.2.x

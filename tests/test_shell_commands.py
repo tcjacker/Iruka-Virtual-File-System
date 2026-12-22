@@ -427,6 +427,38 @@ class ShellSyntaxTest(ShellCommandsTestBase):
         self.assertEqual(results[6]["exit_code"], 1)
         self.assertIn("stopped after 0 of 1 inputs", results[6]["stderr"])
 
+    def test_find_prints_paths_the_way_the_start_was_written(self) -> None:
+        results, tree = self._run_all(
+            [
+                "find src -type f",
+                "cd /workspace/src && find . -name '*.py'",
+                "cd /workspace/src && find -name '*.py'",
+                "cd /workspace && find src -type f | sed 's#^src/##'",
+                "find /workspace/src -name '*.md'",
+                "cd /workspace && find src/ -name app.py",
+                "cd /workspace && find src -path 'src/util/*'",
+                "find . -maxdepth 0",
+                "cd /workspace && find src -name '*.py' | xargs grep -l TODO",
+                "cd /workspace && find src -name notes.md -exec cat {} \\;",
+                "cd /workspace/tmp && find . -name '*.tmp' -delete && find . -type f",
+            ]
+        )
+        self.assertEqual([result["exit_code"] for result in results[:-1]], [0] * 10)
+        out = [result["stdout"] for result in results]
+        self.assertEqual(sorted(out[0].splitlines()), ["src/app.py", "src/notes.md", "src/util/helpers.py"])
+        self.assertEqual(out[1], "./app.py\n./util/helpers.py")
+        self.assertEqual(out[2], out[1])
+        self.assertEqual(sorted(out[3].splitlines()), ["app.py", "notes.md", "util/helpers.py"])
+        self.assertEqual(out[4], "/workspace/src/notes.md")
+        self.assertEqual(out[5], "src/app.py")
+        self.assertEqual(out[6], "src/util/helpers.py")
+        self.assertEqual(out[7], ".")
+        self.assertEqual(out[8], "/workspace/src/app.py")
+        self.assertEqual(out[9], "# Notes\ntodo later")
+        self.assertEqual(results[10]["artifacts"]["removed_paths"], ["/workspace/tmp/deep/two.tmp", "/workspace/tmp/one.tmp"])
+        self.assertNotIn("/workspace/tmp/one.tmp", tree)
+        self.assertIn("/workspace/a.txt", tree)
+
     def test_find_exec_replaces_the_placeholder_inside_an_argument(self) -> None:
         results, tree = self._run_all(
             [
