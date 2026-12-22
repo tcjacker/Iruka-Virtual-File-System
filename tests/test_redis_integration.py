@@ -132,10 +132,10 @@ class RedisIntegrationTest(unittest.TestCase):
         workspace = self._workspace(1)
         with self.SessionLocal() as db:
             with workspace.agent_session(db, guidance="compact") as shell:
-                self.assertEqual(shell.run("cat /workspace/files/demo.txt")["stdout"], "line1\nline2")
+                self.assertEqual(shell.run("cat /workspace/files/demo.txt")["stdout"], "line1\nline2\n")
                 shell.run("edit /workspace/files/demo.txt --find line1 --replace LINE1")
                 workspace.append(db, "/workspace/meeting/transcript.md", "one\n")
-                self.assertEqual(shell.run("tail -n 1 /workspace/meeting/transcript.md")["stdout"], "one")
+                self.assertEqual(shell.run("tail -n 1 /workspace/meeting/transcript.md")["stdout"], "one\n")
             self.assertEqual(workspace.read_file(db, "/workspace/files/demo.txt"), "LINE1\nline2\n")
             workspace.write(db, "/workspace/notes/a.md", "汉字")
             self.assertEqual(workspace.read_file(db, "/workspace/notes/a.md"), "汉字")
@@ -174,7 +174,7 @@ class RedisIntegrationTest(unittest.TestCase):
             for key in self._workspace_keys(5):
                 self.client.delete(key)
             self.assertEqual(workspace.read_file(db, "/workspace/notes/kept.md"), "kept")
-            self.assertEqual(workspace.run(db, "cat /workspace/files/demo.txt")["stdout"], "line1\nline2")
+            self.assertEqual(workspace.run(db, "cat /workspace/files/demo.txt")["stdout"], "line1\nline2\n")
             workspace.close(db)
 
     def test_write_after_the_lock_expired_is_refused(self) -> None:
