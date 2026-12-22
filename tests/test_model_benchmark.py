@@ -125,6 +125,10 @@ class ScoringTest(_BenchmarkCase):
             ("printf x", 127, "unsupported command: printf. Try: help", "syntax"),
             ("x", 2, "parse error: command substitution is not supported", "syntax"),
             ("echo x > a", 1, "redirect: file already exists: /workspace/a", "overwrite"),
+            ("cat /workspace/a.txt; rg -n word /workspace", 1, "", "no_match"),
+            ("help && diff /workspace/a /workspace/b", 1, "", "no_match"),
+            ("mv /workspace/a /workspace/b\nfind /workspace -name '*.txt'", 1, "", "no_match"),
+            ("grep word /workspace/a.txt && cp /workspace/a /workspace/b", 1, "", "other"),
         ]
         for command, exit_code, stderr, kind in cases:
             with self.subTest(command=command):

@@ -1,6 +1,7 @@
 """Run tasks against a provider and score them."""
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -56,8 +57,11 @@ def classify_failure(command: str, result: dict[str, Any]) -> str:
     """Why a command exited non-zero, in the terms the runtime's design cares about."""
     stderr = str(result.get("stderr") or "")
     lowered = stderr.lower()
-    words = command.split()
-    if not stderr.strip() and words and words[0] in ("grep", "rg", "diff", "false", "find") and int(result.get("exit_code") or 0) == 1:
+    # The exit code of a chain is that of its last command: `cat f; rg word f` with nothing found
+    # is a search that matched nothing, not a failure.
+    last = [part.split() for part in re.split(r"&&|\|\||[;|\n]", command) if part.strip()]
+    words = last[-1] if last else []
+    if not stderr.strip() and words and words[0] in ("grep", "rg", "diff", "false", "find", "test", "[") and int(result.get("exit_code") or 0) == 1:
         return "no_match"
     if "target text not found" in lowered:
         return "edit_miss"

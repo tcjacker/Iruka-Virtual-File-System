@@ -8,6 +8,8 @@
 - **Groups on one line:** `( a; b )` and `{ a; b; }` run their commands as one step, and may be followed by `| cmd`, `> file` or `>> file`. A `cd` inside `( ... )` does not outlive the group. Control flow inside a group is still refused before anything runs.
 - **`awk`**, in exactly these forms beyond `print`: `{gsub(/re/, "text"); print}` (and `sub`, `&` for the match), `{n[$3]++} END {for (k in n) print k, n[k]}` (or `n[$1] += $2`), and `{s += $2} END {print s}`. Keys come out in the order they were first seen.
 - **`find -printf`** with `%p`, `%P`, `%f`, `%h`, and **`find -type l`**, which matches nothing because the workspace has no links, so `-type f -o -type l` is the files.
+- **`test` and `[ ... ]`** with `-e`, `-f`, `-d`, `-s`, `-n`, `-z`, `=`, `!=` and a leading `!`: exit 0 or 1 and no output, for `test -f log && cat log || echo missing`.
+- **`mv -t DIR SOURCE...`** and `cp -t DIR SOURCE...`.
 
 ### Changed
 
@@ -19,6 +21,8 @@
 ### Fixed
 
 - **`patch --unified` and `edit --find` / `--replace` accept a value that starts with `--`.** The word after one of these options was taken for another option, so a unified diff written in the argument (its first line is `--- a/file`) was refused with "require either --unified …", and `edit f --find '--quiet' --replace '--verbose'` with "require --find and --replace".
+- **`mv` onto an existing file** said "redirect: file already exists … rerun the same command with >|", advice that does not apply to `mv`. It now says the target exists and to remove it or pick another name, and `mv a a` reports that the two are the same file.
+- The benchmark counted a chain that ends in a search with no match (`cat f; rg word f`, exit code 1, nothing on stderr) as a failed command.
 
 ## 0.3.0
 

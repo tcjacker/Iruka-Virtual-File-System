@@ -574,6 +574,45 @@ class ShellSyntaxTest(ShellCommandsTestBase):
         self.assertIn("unsupported command: python3. No script interpreter runs here", result["stderr"])
         self.assertIn("sed -i", result["stderr"])
 
+    def test_test_command_answers_with_its_exit_code(self) -> None:
+        with self.assertLogs("iruka_vfs", level="ERROR"):
+            results, tree = self._run_all(
+                [
+                    "test -f /workspace/a.txt && echo file",
+                    "[ -d /workspace/src ] && echo dir",
+                    "test -f /workspace/src || echo not-a-file",
+                    "[ ! -e /workspace/nope.txt ] && echo absent",
+                    "cd /workspace && (test -f nope.log && echo yes || echo no)",
+                    "test -s /workspace/a.txt && test -n text && [ a = a ] && [ a != b ] && echo all",
+                    "test -f /workspace/nope.txt",
+                    "[ -f /workspace/a.txt",
+                    "test -x /workspace/a.txt",
+                ]
+            )
+        self.assertEqual([r["stdout"] for r in results[:6]], ["file", "dir", "not-a-file", "absent", "no", "all"])
+        self.assertEqual([(r["exit_code"], r["stdout"]) for r in results[6:]], [(1, ""), (2, ""), (2, "")])
+        self.assertEqual(results[6]["stderr"], "")
+        self.assertIn("Supported: test", results[8]["stderr"])
+
+    def test_mv_takes_the_target_first_with_t_and_names_a_conflict(self) -> None:
+        with self.assertLogs("iruka_vfs", level="ERROR"):
+            results, tree = self._run_all(
+                [
+                    "mkdir /workspace/dest && mv -t /workspace/dest /workspace/a.txt /workspace/b.txt",
+                    "cp -t /workspace/dest /workspace/bare.txt",
+                    "mv /workspace/bare.txt /workspace/bare.txt",
+                    "mv /workspace/bare.txt /workspace/data.csv",
+                ]
+            )
+        self.assertEqual(results[0]["exit_code"], 0)
+        self.assertEqual(tree["/workspace/dest/a.txt"], "b\na\nb\nc\n")
+        self.assertEqual(tree["/workspace/dest/bare.txt"], "no newline")
+        self.assertNotIn("/workspace/a.txt", tree)
+        self.assertEqual((results[2]["exit_code"], results[2]["stderr"]), (1, "mv: '/workspace/bare.txt' and '/workspace/bare.txt' are the same file"))
+        self.assertIn("mv: target file already exists: /workspace/data.csv", results[3]["stderr"])
+        self.assertNotIn(">|", results[3]["stderr"])
+        self.assertEqual(tree["/workspace/bare.txt"], "no newline")
+
     def test_an_option_value_may_start_with_two_dashes(self) -> None:
         files = {"/workspace/app.cfg": "name=billing\nreplicas=2\nmode=--quiet\n"}
         diff = "--- a/app.cfg\n+++ b/app.cfg\n@@ -1,3 +1,3 @@\n name=billing\n-replicas=2\n+replicas=4\n mode=--quiet\n"

@@ -219,9 +219,11 @@ def _sources_and_target(name: str, targets: list[str], db: Session, session):
 def exec_mv(db: Session, session, args: list[str]) -> VirtualCommandResult:
     from iruka_vfs.runtime.fs_commands import mv_single
 
-    options, targets, error = _split_flags(args, known="fvn")
+    options, targets, error = _split_flags(args, valued="t", known="fvn")
     if error:
         return _fail("mv", f"{error}. Usage: mv SOURCE... TARGET")
+    if "t" in options:  # mv -t DIR SOURCE...: the target comes first
+        targets = [*targets, str(options["t"])]
     sources, target, failure = _sources_and_target("mv", targets, db, session)
     if failure:
         return failure
@@ -244,9 +246,11 @@ def exec_cp(db: Session, session, args: list[str]) -> VirtualCommandResult:
     from iruka_vfs import service
     from iruka_vfs.runtime.fs_commands import cp_single
 
-    options, targets, error = _split_flags(args, known="rRafvp")
+    options, targets, error = _split_flags(args, valued="t", known="rRafvp")
     if error:
         return _fail("cp", f"{error}. Usage: cp [-r] SOURCE... TARGET")
+    if "t" in options:  # cp -t DIR SOURCE...
+        targets = [*targets, str(options["t"])]
     recursive = bool(options.get("r") or options.get("R") or options.get("a"))
     sources, target, failure = _sources_and_target("cp", targets, db, session)
     if failure:

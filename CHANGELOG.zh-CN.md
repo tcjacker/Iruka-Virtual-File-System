@@ -8,6 +8,8 @@
 - **单行分组：** `( a; b )` 和 `{ a; b; }` 把里面的命令当作一步执行，后面可以接 `| cmd`、`> file` 或 `>> file`。`( ... )` 里的 `cd` 不会带到分组外面。分组里的控制流仍然会在执行任何命令之前被拒绝。
 - **`awk`** 在 `print` 之外只多支持这几种固定写法：`{gsub(/re/, "text"); print}`（以及 `sub`，`&` 表示匹配到的内容）、`{n[$3]++} END {for (k in n) print k, n[k]}`（或 `n[$1] += $2`）、`{s += $2} END {print s}`。键按第一次出现的顺序输出。
 - **`find -printf`** 支持 `%p`、`%P`、`%f`、`%h`；**`find -type l`** 不匹配任何东西（工作区里没有链接），所以 `-type f -o -type l` 就是文件。
+- **`test` 和 `[ ... ]`**：支持 `-e`、`-f`、`-d`、`-s`、`-n`、`-z`、`=`、`!=` 和前置的 `!`，只返回退出码 0 或 1、不输出内容，用于 `test -f log && cat log || echo missing` 这类写法。
+- **`mv -t DIR SOURCE...`** 和 `cp -t DIR SOURCE...`。
 
 ### 变更
 
@@ -19,6 +21,8 @@
 ### 修复
 
 - **`patch --unified` 和 `edit --find` / `--replace` 接受以 `--` 开头的值。** 以前这些选项后面的词会被当成另一个选项，所以直接写在参数里的 unified diff（第一行是 `--- a/file`）会被拒绝并提示 "require either --unified …"，`edit f --find '--quiet' --replace '--verbose'` 则提示 "require --find and --replace"。
+- **`mv` 到已存在的文件**时，提示是 "redirect: file already exists … rerun the same command with >|"，这个建议对 `mv` 不适用。现在会说明目标已存在、请先删除或换个名字；`mv a a` 会报两者是同一个文件。
+- 基准把以“搜索无匹配”结尾的命令链（`cat f; rg word f`，退出码 1、stderr 为空）算成了失败命令。
 
 ## 0.3.0
 

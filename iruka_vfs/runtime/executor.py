@@ -34,7 +34,7 @@ Supported commands:
 - mkdir [-p] <path>
 - touch <file>
 - cp [-r] <source...> <target>
-- mv <source...> <target>   (files and directories)
+- mv <source...> <target>   (files and directories; does not replace an existing file)
 - rm [-r] [-f] <path...>
 - rmdir <empty directory>
 - head [-n <count>] [file...]
@@ -60,6 +60,7 @@ Supported commands:
 - echo [-n] [-e] <text>
 - printf <format> [args...]   (%s %d %% and \\n \\t; prints no newline unless the format has one)
 - true, false
+- test [!] -e|-f|-d|-s <path>   (also [ -f <path> ]; prints nothing: use it before && or ||)
 - help
 
 Shell syntax:
@@ -216,6 +217,41 @@ def _run_group(db: Session, session, cmd: str, end: int) -> VirtualCommandResult
     return VirtualCommandResult(
         after.stdout, "\n".join(chunk for chunk in (stderr, after.stderr) if chunk), after.exit_code, artifacts
     )
+
+
+def _exec_test(db: Session, session, name: str, args: list[str]) -> VirtualCommandResult:
+    """`test -f path` / `[ -f path ]`: exit 0 or 1 and print nothing, for use before && and ||."""
+    from iruka_vfs import service
+
+    usage = "Supported: test [!] -e|-f|-d|-s <path>, test [!] -n|-z <text>, test <a> = <b>, test <a> != <b>; also written [ ... ]"
+    words = [str(word) for word in args]
+    if name == "[":
+        if not words or words[-1] != "]":
+            return VirtualCommandResult("", f"[: missing closing ]. {usage}", 2, {})
+        words = words[:-1]
+    negate = False
+    while words and words[0] == "!":
+        negate = not negate
+        words = words[1:]
+    if len(words) == 2 and words[0] in ("-e", "-f", "-d", "-s"):
+        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, words[1])
+        if words[0] == "-e":
+            holds = node is not None
+        elif words[0] == "-d":
+            holds = node is not None and node.node_type == "dir"
+        elif words[0] == "-f":
+            holds = node is not None and node.node_type == "file"
+        else:
+            holds = node is not None and node.node_type == "file" and service._get_node_content(db, node) != ""
+    elif len(words) == 2 and words[0] in ("-n", "-z"):
+        holds = (words[1] != "") == (words[0] == "-n")
+    elif len(words) == 3 and words[1] in ("=", "==", "!="):
+        holds = (words[0] == words[2]) == (words[1] != "!=")
+    elif len(words) == 1:
+        holds = words[0] != ""
+    else:
+        return VirtualCommandResult("", f"{name}: unsupported test. {usage}", 2, {})
+    return VirtualCommandResult("", "", 0 if holds != negate else 1, {"noop": True})
 
 
 def _join_chain_stdout(chunks: list[str], *, last_exact: bool) -> str:
@@ -471,6 +507,8 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
         return VirtualCommandResult("", "", 0, {"noop": True})
     if name == "false":
         return VirtualCommandResult("", "", 1, {"noop": True})
+    if name in ("test", "["):
+        return _exec_test(db, session, name, args)
     if name == "status":
         return _exec_status(db, session)
     if name == "verify":
@@ -544,6 +582,7 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
                     "printf",
                     "true",
                     "false",
+                    "test",
                     "help",
                 ],
                 "redirects": [">", ">|", ">>"],

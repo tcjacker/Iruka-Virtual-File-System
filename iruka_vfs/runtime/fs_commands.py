@@ -236,8 +236,12 @@ def mv_single(db: Session, session, args: list[str]) -> VirtualCommandResult:
             target = f"{service._node_path(db, target_node).rstrip('/')}/{source_node.name}"
             target_node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
         else:
-            conflict = build_overwrite_conflict(service._node_path(db, target_node), source="redirect")
-            return VirtualCommandResult("", format_overwrite_conflict_message(service._node_path(db, target_node), source="redirect"), 1, conflict)
+            existing = service._node_path(db, target_node)
+            if int(target_node.id) == int(source_node.id):
+                return VirtualCommandResult("", f"mv: '{source}' and '{target}' are the same file", 1, {"path": existing})
+            conflict = build_overwrite_conflict(existing, source="redirect")
+            message = f"mv: target file already exists: {existing}. Nothing was moved. Remove it first (rm {existing}) or move to another name."
+            return VirtualCommandResult("", message, 1, conflict)
     resolved_target = service._resolve_target_path_for_write(db, session, target, node=target_node)
     if not resolved_target:
         return VirtualCommandResult("", f"mv: cannot move to '{target}': invalid parent path", 1, {})

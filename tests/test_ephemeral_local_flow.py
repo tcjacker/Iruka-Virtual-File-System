@@ -947,6 +947,7 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                     "printf",
                     "true",
                     "false",
+                    "test",
                     "help",
                 ],
             )
