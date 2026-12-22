@@ -2,7 +2,7 @@
 
 [English](./api-upgrade-guide.md)
 
-本文说明如何把宿主集成迁移到收敛后的 `VirtualWorkspace` API。没有接口被删除。`write_file`、`tree`、`access_mode`、`create_workspace_handle`、`VirtualWorkspaceHandle` 行为不变，会发出 `DeprecationWarning`，计划在 `0.3` 移除。`enter_agent_mode`、`bash`、`enter_host_mode` 没有弃用，它们作为显式层保留，用于跨多个请求的 agent 回合。
+本文说明如何把宿主集成迁移到收敛后的 `VirtualWorkspace` API。`write_file`、`tree`、`access_mode`、`create_workspace_handle`、`VirtualWorkspaceHandle` 从 0.2.1 起发出 `DeprecationWarning`，已在 `0.3.0` 移除；现在调用会抛 `AttributeError`（导入则是 `ImportError`）。下面的对照表列出各自的替代写法。`enter_agent_mode`、`bash`、`enter_host_mode` 没有弃用，它们作为显式层保留，用于跨多个请求的 agent 回合。
 
 ## 推荐公开路径
 
@@ -30,7 +30,7 @@ from iruka_vfs import build_workspace_seed, create_workspace
 
 ## 新旧对照
 
-| 旧 API | 新 API | 说明 |
+| 旧 API（除另有说明外，已在 0.3.0 移除） | 新 API | 说明 |
 |---|---|---|
 | `iruka_vfs.create_workspace_handle(...)` | `iruka_vfs.create_workspace(...)` | 参数相同 |
 | `iruka_vfs.VirtualWorkspaceHandle` | `iruka_vfs.VirtualWorkspace` | 同一个类 |

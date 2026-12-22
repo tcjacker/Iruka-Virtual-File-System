@@ -410,7 +410,7 @@ with SessionLocal() as db:
 权限规则：
 
 - `workspace.bash(...)` 只能在 `agent` 模式执行
-- `workspace.write_file(...)` 只能在 `host` 模式执行
+- 宿主写入（`workspace.write(...)`、`workspace.edit(...)`）在 `host` 模式下进行；处于 `agent` 模式时会先切回 `host`，切换时落盘一次
 - `workspace.read_file(...)` 和 `workspace.read_directory(...)` 在 `host` / `agent` 两种模式都允许读取
 
 典型流程：
@@ -420,16 +420,17 @@ workspace.ensure(db)
 workspace.enter_agent_mode(db)
 workspace.bash(db, "cat /workspace/files/demo.md")
 workspace.enter_host_mode(db)
-conflict = workspace.write_file(db, "/workspace/files/demo.md", "host-side update")
-if conflict.get("conflict"):
-    workspace.write_file(db, "/workspace/files/demo.md", "host-side update", overwrite=True)
+try:
+    workspace.write(db, "/workspace/files/demo.md", "host-side update", overwrite=False)
+except FileExistsError:
+    workspace.write(db, "/workspace/files/demo.md", "host-side update")
 workspace.flush()
 ```
 
 覆盖确认规则：
 
-- `workspace.write_file(db, path, content, overwrite=False)` 默认不会覆盖已存在文件
-- 如果目标文件已存在，会返回结构化冲突 payload，其中包含 `reason="already_exists"` 和 `requires_confirmation=True`
+- `workspace.write(db, path, content)` 会覆盖已存在的文件；传 `overwrite=False` 则保留原文件
+- `overwrite=False` 且目标文件已存在时，原文件不动，并抛出 `FileExistsError`
 - shell redirect `>` 也遵循同样规则，遇到已存在文件时失败
 - shell redirect `>|` 才表示显式允许覆盖
 - 当前支持受限 heredoc，用于 stdin 风格的多行写入，例如 `cat <<'EOF' > /workspace/file ... EOF`

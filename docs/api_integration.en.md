@@ -349,7 +349,7 @@ Workspaces have two explicit access modes:
 Rules:
 
 - `workspace.bash(...)` requires `agent` mode
-- `workspace.write_file(...)` requires `host` mode
+- host writes (`workspace.write(...)`, `workspace.edit(...)`) happen in `host` mode; from `agent` mode they switch to `host`, flushing on the switch
 - `workspace.read_file(...)` and `workspace.read_directory(...)` are allowed in both modes
 
 Typical sequence:
@@ -359,16 +359,17 @@ workspace.ensure(db)
 workspace.enter_agent_mode(db)
 workspace.bash(db, "cat /workspace/files/demo.md")
 workspace.enter_host_mode(db)
-conflict = workspace.write_file(db, "/workspace/files/demo.md", "host-side update")
-if conflict.get("conflict"):
-    workspace.write_file(db, "/workspace/files/demo.md", "host-side update", overwrite=True)
+try:
+    workspace.write(db, "/workspace/files/demo.md", "host-side update", overwrite=False)
+except FileExistsError:
+    workspace.write(db, "/workspace/files/demo.md", "host-side update")
 workspace.flush()
 ```
 
 Overwrite confirmation rules:
 
-- `workspace.write_file(db, path, content, overwrite=False)` does not overwrite an existing file by default
-- if the file already exists, it returns a structured conflict payload with `reason="already_exists"` and `requires_confirmation=True`
+- `workspace.write(db, path, content)` replaces an existing file; pass `overwrite=False` to keep it
+- with `overwrite=False` an existing file is left alone and `FileExistsError` is raised
 - shell redirect `>` follows the same rule and fails on existing files
 - shell redirect `>|` is the explicit overwrite form
 - limited heredoc is supported for stdin-style multi-line writes such as `cat <<'EOF' > /workspace/file ... EOF`

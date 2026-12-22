@@ -2,6 +2,15 @@
 
 ## 未发布
 
+## 0.3.0
+
+### 从 0.2.x 升级
+
+- **按 0.2.1 的预告移除：** `workspace.access_mode()`、`workspace.write_file()`、`workspace.tree()`、`create_workspace_handle()` 和 `VirtualWorkspaceHandle`。调用会抛 `AttributeError`，导入会抛 `ImportError`。请改用 `workspace.write(db, path, content, overwrite=False)`（原来 `write_file` 返回冲突 payload 的地方，现在抛 `FileExistsError`）、`workspace.file_tree(db)` 或 `workspace.ensure(db, include_tree=True)["tree"]`、`create_workspace()` 和 `VirtualWorkspace`；`access_mode()` 没有替代。完整对照表见 `docs/api-upgrade-guide.zh-CN.md`。升级前可以先在 0.2.3 上用 `-W error::DeprecationWarning` 跑一遍自己的测试，找出还在用的地方。
+- **`cat`、`head`、`tail`、`sed`、`tr`、`tee` 的 `stdout` 保留文本结尾的换行。** 拿它和固定字符串做精确比较、或者按 `"\n"` 切分的代码会多看到一个 `\n`；`splitlines()` 不受影响。
+- **以前能执行的 agent 命令现在会被拒绝：** 单引号之外带 `$NAME` 的命令行，以及包含 `for`、`while`、`if` 等控制流关键字的命令。详见下面的“变更”。
+- 不带选项的 `wc FILE` 输出三个数字和路径，不再只输出行数。
+
 ### 新增
 
 - **模型评测**（`benchmarks/agent_tasks`，不属于安装包）：26 道由模型通过虚拟 shell 完成的文件任务，按通过率、干净通过率和失败命令的类别打分。支持 Anthropic（官方 SDK）、OpenAI、OpenRouter、DeepSeek 以及任何 OpenAI 兼容的接口；参考运行不需要模型。每道题的参考解法都由测试套件运行，题目不会落后于命令集。见 `docs/model-benchmark.zh-CN.md`。

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.3.0
+
+### Upgrading from 0.2.x
+
+- **Removed, as announced in 0.2.1:** `workspace.access_mode()`, `workspace.write_file()`, `workspace.tree()`, `create_workspace_handle()` and `VirtualWorkspaceHandle`. A call now raises `AttributeError`, an import `ImportError`. Use `workspace.write(db, path, content, overwrite=False)` (raises `FileExistsError` where `write_file` returned a conflict payload), `workspace.file_tree(db)` or `workspace.ensure(db, include_tree=True)["tree"]`, `create_workspace()` and `VirtualWorkspace`; `access_mode()` has no replacement. `docs/api-upgrade-guide.md` has the full table. Run your suite on 0.2.3 with `-W error::DeprecationWarning` first to find the calls.
+- **`stdout` of `cat`, `head`, `tail`, `sed`, `tr` and `tee` keeps the final newline of the text.** Code that compares it with an exact string, or splits it on `"\n"`, sees one more `\n`; `splitlines()` is unaffected.
+- **Agent commands that used to run are refused:** a line with `$NAME` outside single quotes, and any command containing `for`, `while`, `if` or another control word. See "Changed" below.
+- `wc FILE` without options prints three numbers and the path, not the line count alone.
+
 ### Added
 
 - **Model benchmark** (`benchmarks/agent_tasks`, not part of the package): 26 file tasks a model solves through the virtual shell, scored on pass rate, clean rate and the kinds of failed commands. Providers: Anthropic (official SDK), OpenAI, OpenRouter, DeepSeek and any OpenAI-compatible endpoint; a reference run needs no model. Every task's reference solution is run by the test suite, so the tasks cannot fall behind the command set. See `docs/model-benchmark.md`.

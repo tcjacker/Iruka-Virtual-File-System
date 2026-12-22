@@ -170,7 +170,7 @@ Stable host-facing entry points are:
 - explicit tier, for an agent turn that spans requests: `workspace.enter_agent_mode(db)`, `workspace.bash(db, "...")`, `workspace.enter_host_mode(db)`
 
 `workspace.write_file`, `workspace.tree`, `workspace.access_mode`, `create_workspace_handle` and
-`VirtualWorkspaceHandle` are deprecated and will be removed in 0.3.
+`VirtualWorkspaceHandle` were removed in 0.3.0; `docs/api-upgrade-guide.md` lists what replaces each.
 
 ## Call Flow
 
@@ -182,7 +182,7 @@ workspace handle.
 ```text
 iruka_vfs.create_workspace(...)
   -> iruka_vfs.workspace.create_workspace
-  -> iruka_vfs.sdk.workspace_factory.create_workspace_handle(...)
+  -> iruka_vfs.sdk.workspace_factory.create_workspace(...)
   -> returns iruka_vfs.sdk.workspace_handle.VirtualWorkspace
 ```
 

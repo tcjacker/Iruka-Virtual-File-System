@@ -1132,56 +1132,51 @@ class BulkBootstrapTest(ConvergedApiTestBase):
             db.rollback()
 
 
-class DeprecationTest(ConvergedApiTestBase):
-    def test_legacy_handle_methods_warn_but_keep_behaviour(self) -> None:
-        handle = self._handle(941)
-        with self.SessionLocal() as db:
-            handle.enter_agent_mode(db)
-            with self.assertWarnsRegex(DeprecationWarning, r"access_mode\(\) is deprecated"):
-                self.assertEqual(handle.access_mode(db), "agent")
-            handle.enter_host_mode(db)
-            with self.assertWarnsRegex(DeprecationWarning, r"write_file\(\) is deprecated"):
-                conflict = handle.write_file(db, "/workspace/files/demo.txt", "x")
-            self.assertFalse(conflict["ok"])
-            self.assertTrue(conflict["conflict"])
-            self.assertEqual(conflict["reason"], "already_exists")
-            self.assertTrue(conflict["requires_confirmation"])
-            with self.assertWarnsRegex(DeprecationWarning, r"tree\(\) is deprecated"):
-                self.assertIn("demo.txt", handle.tree(db))
+class RemovedApiTest(ConvergedApiTestBase):
+    """What was deprecated in 0.2.1 is gone in 0.3.0; the upgrade guide names the replacements."""
 
-    def test_converged_methods_do_not_warn(self) -> None:
+    def test_legacy_handle_methods_are_gone(self) -> None:
+        handle = self._handle(941)
+        for name in ("access_mode", "write_file", "tree"):
+            with self.subTest(name=name):
+                self.assertFalse(hasattr(handle, name))
+
+    def test_legacy_aliases_are_gone(self) -> None:
+        import iruka_vfs.sdk
+        import iruka_vfs.workspace
+
+        for module in (iruka_vfs, iruka_vfs.workspace, iruka_vfs.sdk):
+            for name in ("create_workspace_handle", "VirtualWorkspaceHandle"):
+                with self.subTest(module=module.__name__, name=name):
+                    self.assertFalse(hasattr(module, name))
+                    self.assertNotIn(name, module.__all__)
+
+    def test_replacements_cover_the_removed_calls(self) -> None:
         handle = self._handle(942)
         with self.SessionLocal() as db, warnings.catch_warnings():
-            warnings.filterwarnings("error", message=".*will be removed in 0.3.*", category=DeprecationWarning)
+            warnings.simplefilter("error", DeprecationWarning)
             handle.ensure(db, include_tree=False)
             handle.run(db, "pwd")
+            with self.assertRaises(FileExistsError):
+                handle.write(db, "/workspace/files/demo.txt", "x", overwrite=False)
             handle.write(db, "/workspace/n.md", "n")
             handle.edit(db, "/workspace/n.md", "n", "m")
-            handle.read_file(db, "/workspace/n.md")
+            self.assertEqual(handle.read_file(db, "/workspace/n.md"), "m")
             handle.read_directory(db, "/workspace")
             handle.file_tree(db)
+            self.assertIn("demo.txt", handle.ensure(db, include_tree=True)["tree"])
             with handle.agent_session(db) as shell:
                 shell.run("pwd")
 
-    def test_explicit_mode_tier_does_not_warn(self) -> None:
+    def test_explicit_mode_tier_is_kept(self) -> None:
         handle = self._handle(944)
         with self.SessionLocal() as db, warnings.catch_warnings():
-            warnings.filterwarnings("error", message=".*will be removed in 0.3.*", category=DeprecationWarning)
+            warnings.simplefilter("error", DeprecationWarning)
             self.assertEqual(handle.enter_agent_mode(db), "agent")
             self.assertEqual(handle.bash(db, "pwd")["stdout"], "/workspace")
             self.assertEqual(handle.bash(db, "pwd")["exit_code"], 0)
             self.assertEqual(self._mode(db, handle), "agent")
             self.assertEqual(handle.enter_host_mode(db), "host")
-
-    def test_legacy_aliases_warn(self) -> None:
-        with self.assertWarnsRegex(DeprecationWarning, "VirtualWorkspaceHandle is deprecated"):
-            self.assertIs(iruka_vfs.VirtualWorkspaceHandle, iruka_vfs.VirtualWorkspace)
-        workspace = VFSWorkspace(id=943, tenant_id="test-tenant", runtime_key="runtime:alias", metadata_json={})
-        with self.assertWarnsRegex(DeprecationWarning, r"create_workspace_handle\(\) is deprecated"):
-            handle = iruka_vfs.create_workspace_handle(workspace=workspace)
-        self.assertIsInstance(handle, iruka_vfs.VirtualWorkspace)
-        self.assertNotIn("create_workspace_handle", iruka_vfs.__all__)
-        self.assertNotIn("VirtualWorkspaceHandle", iruka_vfs.__all__)
 
 
 class RequestSessionStaysCleanTest(ConvergedApiTestBase):

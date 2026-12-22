@@ -2,7 +2,7 @@
 
 [中文说明](./api-upgrade-guide.zh-CN.md)
 
-This guide covers moving host integrations onto the converged `VirtualWorkspace` API. Nothing was removed. `write_file`, `tree`, `access_mode`, `create_workspace_handle`, and `VirtualWorkspaceHandle` keep their behaviour, emit `DeprecationWarning`, and are scheduled for removal in `0.3`. `enter_agent_mode`, `bash`, and `enter_host_mode` are not deprecated; they remain as the explicit tier for agent turns that span several requests.
+This guide covers moving host integrations onto the converged `VirtualWorkspace` API. `write_file`, `tree`, `access_mode`, `create_workspace_handle`, and `VirtualWorkspaceHandle` warned with `DeprecationWarning` from 0.2.1 and were removed in `0.3.0`; calling one now raises `AttributeError` (`ImportError` for an import). The table below lists what replaces each. `enter_agent_mode`, `bash`, and `enter_host_mode` are not deprecated; they remain as the explicit tier for agent turns that span several requests.
 
 ## Recommended Public Path
 
@@ -30,7 +30,7 @@ Methods on the returned handle:
 
 ## Old-To-New Mapping
 
-| Old API | New API | Notes |
+| Old API (removed in 0.3.0 unless noted) | New API | Notes |
 |---|---|---|
 | `iruka_vfs.create_workspace_handle(...)` | `iruka_vfs.create_workspace(...)` | Same arguments |
 | `iruka_vfs.VirtualWorkspaceHandle` | `iruka_vfs.VirtualWorkspace` | Same class |

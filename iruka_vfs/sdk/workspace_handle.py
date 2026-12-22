@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -13,14 +12,6 @@ from iruka_vfs.constants import VFS_ACCESS_MODE_AGENT, VFS_ACCESS_MODE_HOST, VFS
 from iruka_vfs.runtime_seed import WorkspaceSeed
 
 logger = logging.getLogger(__name__)
-
-
-def _warn_deprecated(name: str, replacement: str) -> None:
-    warnings.warn(
-        f"{name} is deprecated and will be removed in 0.3; use {replacement} instead",
-        DeprecationWarning,
-        stacklevel=3,
-    )
 
 
 def _append_recovery_note(
@@ -499,33 +490,6 @@ class VirtualWorkspace:
             flush=flush,
         )
 
-    def access_mode(self, db: Session) -> str:
-        _warn_deprecated("VirtualWorkspace.access_mode()", "the high-level VirtualWorkspace methods")
-        from iruka_vfs import service
-        self._assert_bound_db(db)
-
-        return service.get_workspace_access_mode(
-            db,
-            self.workspace,
-            workspace_seed=self.workspace_seed,
-            tenant_id=self.tenant_id,
-        )
-
-    def write_file(self, db: Session, path: str, content: str, *, overwrite: bool = False) -> dict[str, Any]:
-        _warn_deprecated("VirtualWorkspace.write_file()", "VirtualWorkspace.write()")
-        from iruka_vfs import service
-        self._assert_bound_db(db)
-
-        return service.write_workspace_file(
-            db,
-            self.workspace,
-            path,
-            content,
-            workspace_seed=self.workspace_seed,
-            tenant_id=self.tenant_id,
-            overwrite=overwrite,
-        )
-
     def read_file(self, db: Session, path: str) -> str:
         from iruka_vfs import service
         self._assert_bound_db(db)
@@ -550,12 +514,6 @@ class VirtualWorkspace:
             tenant_id=self.tenant_id,
             recursive=recursive,
         )
-
-    def tree(self, db: Session) -> str:
-        _warn_deprecated("VirtualWorkspace.tree()", "VirtualWorkspace.ensure(include_tree=True) or VirtualWorkspace.file_tree()")
-        self._assert_bound_db(db)
-        snapshot = self.ensure(db, include_tree=True)
-        return str(snapshot.get("tree") or "")
 
     @property
     def runtime_seed(self) -> WorkspaceSeed:
