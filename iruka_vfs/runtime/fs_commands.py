@@ -211,10 +211,9 @@ def cp_single(db: Session, session, args: list[str]) -> VirtualCommandResult:
     )
 
 
-def mv_single(db: Session, session, args: list[str]) -> VirtualCommandResult:
-    """Move or rename one file or one directory (with everything in it)."""
+def mv_single(db: Session, session, args: list[str], *, no_clobber: bool = False) -> VirtualCommandResult:
+    """Move or rename one file or one directory (with everything in it); an existing file is replaced."""
     from iruka_vfs import service
-    from iruka_vfs.write_conflicts import build_overwrite_conflict, format_overwrite_conflict_message
 
     if len(args) != 2:
         return VirtualCommandResult("", "mv: require <source> <target>", 1, {})
@@ -231,17 +230,35 @@ def mv_single(db: Session, session, args: list[str]) -> VirtualCommandResult:
         return VirtualCommandResult("", f"mv: {deny_reason}", 1, {"path": source_path})
     target = target.rstrip("/") or target
     target_node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+    if target_node and target_node.node_type == "dir":
+        target = f"{service._node_path(db, target_node).rstrip('/')}/{source_node.name}"
+        target_node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
     if target_node:
+        existing = service._node_path(db, target_node)
+        if int(target_node.id) == int(source_node.id):
+            return VirtualCommandResult("", f"mv: '{source}' and '{target}' are the same file", 1, {"path": existing})
         if target_node.node_type == "dir":
-            target = f"{service._node_path(db, target_node).rstrip('/')}/{source_node.name}"
-            target_node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
-        else:
-            existing = service._node_path(db, target_node)
-            if int(target_node.id) == int(source_node.id):
-                return VirtualCommandResult("", f"mv: '{source}' and '{target}' are the same file", 1, {"path": existing})
-            conflict = build_overwrite_conflict(existing, source="redirect")
-            message = f"mv: target file already exists: {existing}. Nothing was moved. Remove it first (rm {existing}) or move to another name."
-            return VirtualCommandResult("", message, 1, conflict)
+            return VirtualCommandResult("", f"mv: cannot move onto the directory {existing}: it already exists. Remove it first or move to another name.", 1, {"path": existing})
+        if is_dir:
+            return VirtualCommandResult("", f"mv: cannot overwrite the file {existing} with the directory {source_path}", 1, {"path": existing})
+        if no_clobber:
+            return VirtualCommandResult(f"not moved: {existing} exists (-n)", "", 0, {})
+        allowed, deny_reason = service._allow_write_path(db, session, existing)
+        if not allowed:
+            return VirtualCommandResult("", f"mv: {deny_reason}", 1, {"path": existing})
+        # Like a shell, mv replaces an existing file. The target node takes the content, so
+        # its earlier text stays in the file history, and then the source goes away.
+        try:
+            version_no = service._write_file(db, target_node, service._get_node_content(db, source_node), op="mv")
+        except ValueError as exc:
+            return VirtualCommandResult("", f"mv: {exc}", 1, {})
+        service.delete_node(db, source_node)
+        return VirtualCommandResult(
+            f"moved {source} -> {existing} (replaced, version {version_no})",
+            "",
+            0,
+            {"source": source, "target": existing, "version": version_no, "replaced": True},
+        )
     resolved_target = service._resolve_target_path_for_write(db, session, target, node=target_node)
     if not resolved_target:
         return VirtualCommandResult("", f"mv: cannot move to '{target}': invalid parent path", 1, {})

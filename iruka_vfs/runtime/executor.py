@@ -34,7 +34,7 @@ Supported commands:
 - mkdir [-p] <path>
 - touch <file>
 - cp [-r] <source...> <target>
-- mv <source...> <target>   (files and directories; does not replace an existing file)
+- mv <source...> <target>   (files and directories; replaces an existing file, -n keeps it)
 - rm [-r] [-f] <path...>
 - rmdir <empty directory>
 - head [-n <count>] [file...]

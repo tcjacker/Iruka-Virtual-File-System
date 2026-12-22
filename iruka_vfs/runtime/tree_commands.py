@@ -228,11 +228,11 @@ def exec_mv(db: Session, session, args: list[str]) -> VirtualCommandResult:
     if failure:
         return failure
     if len(sources) == 1:
-        return mv_single(db, session, [sources[0], target])
+        return mv_single(db, session, [sources[0], target], no_clobber="n" in options)
     report: list[str] = []
     written: list[str] = []
     for source in sources:
-        result = mv_single(db, session, [source, target])
+        result = mv_single(db, session, [source, target], no_clobber="n" in options)
         if result.exit_code != 0:
             done = f" ({len(report)} of {len(sources)} moved before this)" if report else ""
             return VirtualCommandResult("\n".join(report), result.stderr + done, result.exit_code, {"written_paths": written})

@@ -19,14 +19,16 @@
 - 宿主如果按 `unsupported_or_fallback` 这个解析错误做判断，普通的 `|| command` 不会再触发它。
 - 随着命令行改为只扫描一次：接受 `cmd > out 2>&1`；`cat a || cat <<EOF` 和 `cat <<EOF > a && echo ok`（heredoc 首行后面还有命令）按命令链执行；分组可以跨行；here-string 后面可以接管道（`grep x <<< 'text' | sort`）；`ls & pwd` 会以 `unsupported_background` 被拒绝，不再把 `&` 和 `pwd` 当成 `ls` 的参数；命令中间出现的 `( ... )` 会以 `unsupported_group_position` 被拒绝。
 - 双引号里的 `\$` 和 `` \` `` 现在得到 `$` 和反引号，和 shell 一致；以前反斜杠会留在文本里。
+- **`mv` 会替换已存在的文件**，和 shell 一致，所以 `sed ... f > f.tmp && mv f.tmp f` 可以直接用。被替换的内容保留在文件历史里（`workspace.history` / `restore`）。`mv -n` 保留已有文件。把目录移到文件上、或移到同名的已有目录上，仍然会被拒绝。`cp` 和 `>` 仍然不会替换文件。
 
 ### 修复
 
 - **`patch --unified` 和 `edit --find` / `--replace` 接受以 `--` 开头的值。** 以前这些选项后面的词会被当成另一个选项，所以直接写在参数里的 unified diff（第一行是 `--- a/file`）会被拒绝并提示 "require either --unified …"，`edit f --find '--quiet' --replace '--verbose'` 则提示 "require --find and --replace"。
-- **`mv` 到已存在的文件**时，提示是 "redirect: file already exists … rerun the same command with >|"，这个建议对 `mv` 不适用。现在会说明目标已存在、请先删除或换个名字；`mv a a` 会报两者是同一个文件。
+- **`mv a a`** 的提示是 "redirect: file already exists … rerun the same command with >|"，这个建议对 `mv` 不适用。现在会说明两者是同一个文件。
 - 基准把以“搜索无匹配”结尾的命令链（`cat f; rg word f`，退出码 1、stderr 为空）算成了失败命令。
 - **管道会在第一个退出码非 0 的命令处中断**，即使那只是一个状态：`diff a b | grep '^>'` 返回的是未过滤的整段 diff，`grep word f | wc -l` 返回空且退出码为 1，而 shell 会输出 `0`。现在只要该命令没有报错信息，管道后面的命令就继续执行，退出码由最后一个命令决定。带报错信息失败的命令（`cat missing | wc -l`）仍然会中断管道，并返回它的报错和退出码。
 - **带引号的运算符会被当成运算符**（当它是一个完整的参数时）：`grep '|' file` 被当成管道执行，`echo '>' x` 会创建文件 `x`，`echo '2>&1'` 会丢掉参数。引号里的文字还会被当成语法检查或改写：`grep 'a || b' f` 和 `grep '&>' f` 被拒绝，`echo 'a << b'` 报缺少 heredoc 结束符，`echo 'a 2>/dev/null b'` 丢了其中的文字，`echo 'x;y' && cat <<EOF` 在引号里的 `;` 处被切断。现在命令行只扫描一次、切成 token（`iruka_vfs/shell_lexer.py`），后面每一步都只处理 token。
+- **`mv file dir/` 而 `dir/file` 已存在**时，会报告成功，但已有文件的内容没有变。现在和其他移到文件上的 `mv` 一样，会替换它。
 
 ## 0.3.0
 

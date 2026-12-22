@@ -19,14 +19,16 @@
 - A host that matched on the `unsupported_or_fallback` parse error will no longer see it for an ordinary `|| command`.
 - Following from the single scan of the command line: `cmd > out 2>&1` is accepted; `cat a || cat <<EOF` and `cat <<EOF > a && echo ok` (commands after a heredoc on its first line) run as chains; a group may span lines; a here-string may be followed by a pipe (`grep x <<< 'text' | sort`); `ls & pwd` is refused as `unsupported_background` instead of passing `&` and `pwd` to `ls`; a `( ... )` in the middle of a command is refused as `unsupported_group_position`.
 - Inside double quotes `\$` and `` \` `` now give `$` and a backtick, as in a shell; the backslash used to stay in the text.
+- **`mv` replaces an existing file**, as a shell does, so `sed ... f > f.tmp && mv f.tmp f` works. The replaced text stays in the file history (`workspace.history` / `restore`). `mv -n` keeps the existing file. Moving a directory onto a file, or anything onto an existing directory of the same name, is still refused. `cp` and `>` still refuse to replace a file.
 
 ### Fixed
 
 - **`patch --unified` and `edit --find` / `--replace` accept a value that starts with `--`.** The word after one of these options was taken for another option, so a unified diff written in the argument (its first line is `--- a/file`) was refused with "require either --unified …", and `edit f --find '--quiet' --replace '--verbose'` with "require --find and --replace".
-- **`mv` onto an existing file** said "redirect: file already exists … rerun the same command with >|", advice that does not apply to `mv`. It now says the target exists and to remove it or pick another name, and `mv a a` reports that the two are the same file.
+- **`mv a a`** said "redirect: file already exists … rerun the same command with >|", advice that does not apply to `mv`. It now says the two are the same file.
 - The benchmark counted a chain that ends in a search with no match (`cat f; rg word f`, exit code 1, nothing on stderr) as a failed command.
 - **A pipe stopped at the first command that exited non-zero**, even when that was only a status: `diff a b | grep '^>'` returned the whole diff unfiltered, and `grep word f | wc -l` returned nothing with exit code 1 where a shell prints `0`. The rest of the pipe now runs when the command printed no error, and the last command decides the exit code. A command that fails with a message (`cat missing | wc -l`) still stops the pipe with that message and its exit code.
 - **A quoted operator was taken for an operator** when it was a whole argument: `grep '|' file` ran as a pipe, `echo '>' x` created the file `x`, and `echo '2>&1'` lost its argument. Quoted text was also checked as syntax or rewritten: `grep 'a || b' f` and `grep '&>' f` were refused, `echo 'a << b'` asked for a heredoc terminator, `echo 'a 2>/dev/null b'` lost those words, and `echo 'x;y' && cat <<EOF` was cut at the quoted `;`. The command line is now scanned once into tokens (`iruka_vfs/shell_lexer.py`) and every later step works on those.
+- **`mv file dir/` when `dir/file` already existed** reported success while the existing file kept its content. It now replaces the file like any other `mv` onto a file.
 
 ## 0.3.0
 

@@ -179,7 +179,7 @@ pwd, cd, ls, cat, nl, find, rg, grep, status, verify, wc, mkdir, touch, cp [-r],
 需要按文件统计匹配次数时，优先使用 `grep -c PATTERN 路径` 或 `rg -c PATTERN 路径`。
 需要带行号的匹配结果时，优先使用 `grep -n PATTERN 路径`。
 读长文件的一部分时，用 `sed -n 'START,ENDp' 文件`（闭区间行范围，不支持其他 sed 形式）；看最新的几行用 `tail -n 行数 文件`。
-文件管理类操作里，`cp` / `mv` 当前只支持文件，`rm` 一次只删一个文件，`sort` 适合简单文本排序。
+文件管理类操作里，`mv` 和 shell 一样会替换已存在的文件（`mv -n` 保留它；被替换的内容留在文件历史里），而 `cp` 和 `>` 不会替换已有文件（`>|` 才覆盖）。
 
 写入规则：
 - 只能写 /workspace 下的路径

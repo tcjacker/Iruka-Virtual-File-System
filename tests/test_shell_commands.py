@@ -639,9 +639,27 @@ class ShellSyntaxTest(ShellCommandsTestBase):
         self.assertEqual(tree["/workspace/dest/bare.txt"], "no newline")
         self.assertNotIn("/workspace/a.txt", tree)
         self.assertEqual((results[2]["exit_code"], results[2]["stderr"]), (1, "mv: '/workspace/bare.txt' and '/workspace/bare.txt' are the same file"))
-        self.assertIn("mv: target file already exists: /workspace/data.csv", results[3]["stderr"])
-        self.assertNotIn(">|", results[3]["stderr"])
-        self.assertEqual(tree["/workspace/bare.txt"], "no newline")
+        self.assertEqual((results[3]["exit_code"], results[3]["stderr"]), (0, ""))
+        self.assertEqual(tree["/workspace/data.csv"], "no newline")
+        self.assertNotIn("/workspace/bare.txt", tree)
+
+    def test_mv_replaces_an_existing_file_and_n_keeps_it(self) -> None:
+        with self.assertLogs("iruka_vfs", level="ERROR"):
+            results, tree = self._run_all(
+                [
+                    "sed 's/a/A/' /workspace/a.txt > /workspace/a.tmp && mv /workspace/a.tmp /workspace/a.txt",
+                    "mv -n /workspace/b.txt /workspace/a.txt",
+                    "mkdir /workspace/d && mv /workspace/d /workspace/a.txt",
+                    "mkdir /workspace/e && echo new > /workspace/e/b.txt && mv /workspace/e/b.txt /workspace",
+                ]
+            )
+        self.assertEqual([r["exit_code"] for r in results], [0, 0, 1, 0])
+        self.assertEqual(tree["/workspace/a.txt"], "b\nA\nb\nc\n")
+        self.assertNotIn("/workspace/a.tmp", tree)
+        self.assertIn("not moved", results[1]["stdout"])
+        self.assertIn("cannot overwrite the file /workspace/a.txt with the directory", results[2]["stderr"])
+        self.assertEqual(tree["/workspace/b.txt"], "new\n")
+        self.assertNotIn("/workspace/e/b.txt", tree)
 
     def test_an_option_value_may_start_with_two_dashes(self) -> None:
         files = {"/workspace/app.cfg": "name=billing\nreplicas=2\nmode=--quiet\n"}

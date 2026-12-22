@@ -176,7 +176,7 @@ When the path is unknown, prefer: `find /workspace -name <name>` -> `cat` -> `ed
 When you need per-file match counts, prefer `grep -c <pattern> <path>` or `rg -c <pattern> <path>`.
 When you need line-numbered matches, prefer `grep -n <pattern> <path>`.
 To read part of a long file, use `sed -n 'START,ENDp' <file>` (inclusive line range; no other sed forms), or `tail -n <count> <file>` for the newest lines.
-For file-management steps, `cp`/`mv` are file-only, `rm` removes one file at a time, and `sort` is available for simple line sorting.
+For file-management steps, `mv` replaces an existing file as a shell does (`mv -n` keeps it; the replaced text stays in the file history), while `cp` and `>` refuse to replace one (`>|` overwrites).
 
 Write rules:
 - stay under /workspace
