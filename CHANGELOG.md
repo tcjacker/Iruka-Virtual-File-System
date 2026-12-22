@@ -23,6 +23,7 @@
 - **`patch --unified` and `edit --find` / `--replace` accept a value that starts with `--`.** The word after one of these options was taken for another option, so a unified diff written in the argument (its first line is `--- a/file`) was refused with "require either --unified …", and `edit f --find '--quiet' --replace '--verbose'` with "require --find and --replace".
 - **`mv` onto an existing file** said "redirect: file already exists … rerun the same command with >|", advice that does not apply to `mv`. It now says the target exists and to remove it or pick another name, and `mv a a` reports that the two are the same file.
 - The benchmark counted a chain that ends in a search with no match (`cat f; rg word f`, exit code 1, nothing on stderr) as a failed command.
+- **A pipe stopped at the first command that exited non-zero**, even when that was only a status: `diff a b | grep '^>'` returned the whole diff unfiltered, and `grep word f | wc -l` returned nothing with exit code 1 where a shell prints `0`. The rest of the pipe now runs when the command printed no error, and the last command decides the exit code. A command that fails with a message (`cat missing | wc -l`) still stops the pipe with that message and its exit code.
 
 ## 0.3.0
 

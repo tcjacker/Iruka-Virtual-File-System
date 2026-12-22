@@ -574,6 +574,24 @@ class ShellSyntaxTest(ShellCommandsTestBase):
         self.assertIn("unsupported command: python3. No script interpreter runs here", result["stderr"])
         self.assertIn("sed -i", result["stderr"])
 
+    def test_a_pipe_goes_on_after_a_command_that_only_reports_a_status(self) -> None:
+        with self.assertLogs("iruka_vfs", level="ERROR"):
+            results, _ = self._run_all(
+                [
+                    "diff /workspace/a.txt /workspace/b.txt | grep -E '^[<>]' | cut -c 3- | sort -u",
+                    "grep zzz /workspace/a.txt | wc -l",
+                    "grep zzz /workspace/a.txt | grep yyy",
+                    "cat /workspace/missing.txt | wc -l",
+                    "false | echo ran",
+                ]
+            )
+        self.assertEqual((results[0]["exit_code"], results[0]["stdout"]), (0, "B1\na\nb\nc"))
+        self.assertEqual((results[1]["exit_code"], results[1]["stdout"]), (0, "0"))
+        self.assertEqual((results[2]["exit_code"], results[2]["stdout"], results[2]["stderr"]), (1, "", ""))
+        self.assertEqual(results[3]["exit_code"], 1)  # a real error still stops the pipe and is shown
+        self.assertIn("missing.txt", results[3]["stderr"])
+        self.assertEqual((results[4]["exit_code"], results[4]["stdout"]), (0, "ran"))
+
     def test_test_command_answers_with_its_exit_code(self) -> None:
         with self.assertLogs("iruka_vfs", level="ERROR"):
             results, tree = self._run_all(

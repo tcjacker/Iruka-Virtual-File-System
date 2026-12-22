@@ -23,6 +23,7 @@
 - **`patch --unified` 和 `edit --find` / `--replace` 接受以 `--` 开头的值。** 以前这些选项后面的词会被当成另一个选项，所以直接写在参数里的 unified diff（第一行是 `--- a/file`）会被拒绝并提示 "require either --unified …"，`edit f --find '--quiet' --replace '--verbose'` 则提示 "require --find and --replace"。
 - **`mv` 到已存在的文件**时，提示是 "redirect: file already exists … rerun the same command with >|"，这个建议对 `mv` 不适用。现在会说明目标已存在、请先删除或换个名字；`mv a a` 会报两者是同一个文件。
 - 基准把以“搜索无匹配”结尾的命令链（`cat f; rg word f`，退出码 1、stderr 为空）算成了失败命令。
+- **管道会在第一个退出码非 0 的命令处中断**，即使那只是一个状态：`diff a b | grep '^>'` 返回的是未过滤的整段 diff，`grep word f | wc -l` 返回空且退出码为 1，而 shell 会输出 `0`。现在只要该命令没有报错信息，管道后面的命令就继续执行，退出码由最后一个命令决定。带报错信息失败的命令（`cat missing | wc -l`）仍然会中断管道，并返回它的报错和退出码。
 
 ## 0.3.0
 

@@ -317,6 +317,12 @@ def _run_single_command(db: Session, session, cmd: str, *, stdin_text: str = "")
             merged = "\n".join(chunk for chunk in (last_result.stdout, last_result.stderr) if chunk)
             input_text = merged + ("\n" if merged and not merged.endswith("\n") else "")
             continue
+        if last_result.exit_code != 0 and not last_result.stderr and position < len(pipeline) - 1:
+            # A status, not an error: `diff a b` found differences, `grep` matched nothing. The
+            # rest of the pipe runs on what was printed and decides the exit code, as in a shell.
+            # A command that failed with a message still stops the pipe, so the message is seen.
+            input_text = _text_for_redirect([argv], last_result, last_result.stdout)
+            continue
         if last_result.exit_code != 0:
             stdout = last_result.stdout
             stderr = last_result.stderr
