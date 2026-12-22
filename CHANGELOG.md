@@ -2,9 +2,19 @@
 
 ## Unreleased
 
+### Added
+
+- **`cmd || other`** runs `other` only when `cmd` failed, and chains with `&&` and `;` as in a shell. It used to be a parse error except for `|| true`, `|| :`, `|| help` and `|| echo text`; those four keep their behaviour and artifacts.
+- **Groups on one line:** `( a; b )` and `{ a; b; }` run their commands as one step, and may be followed by `| cmd`, `> file` or `>> file`. A `cd` inside `( ... )` does not outlive the group. Control flow inside a group is still refused before anything runs.
+- **`awk`**, in exactly these forms beyond `print`: `{gsub(/re/, "text"); print}` (and `sub`, `&` for the match), `{n[$3]++} END {for (k in n) print k, n[k]}` (or `n[$1] += $2`), and `{s += $2} END {print s}`. Keys come out in the order they were first seen.
+- **`find -printf`** with `%p`, `%P`, `%f`, `%h`, and **`find -type l`**, which matches nothing because the workspace has no links, so `-type f -o -type l` is the files.
+
 ### Changed
 
 - **`find` prints paths the way the start was written**, as the real one does: `find src` gives `src/app.py`, `find .` (or no path) gives `./src/app.py`, and only an absolute start gives absolute paths. It always printed absolute paths, so `find chapters -name '*.md' | sed 's#^chapters/##'` changed nothing. `-path` is matched against the printed form. `find -delete` still reports the absolute paths it removed. A host that reads paths out of the stdout of a `find` with a relative start now gets relative ones.
+- `python`, `perl`, `sh`, `bash`, `node` and the like are refused with the commands to use instead, not just "Try: help".
+- Process substitution `<( ... )` is refused with its own parse error (`unsupported_process_substitution`); it used to be read as a file named `(sort`.
+- A host that matched on the `unsupported_or_fallback` parse error will no longer see it for an ordinary `|| command`.
 
 ### Fixed
 

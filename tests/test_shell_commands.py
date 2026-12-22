@@ -251,8 +251,9 @@ class TextProcessingTest(ShellCommandsTestBase):
         self.assertEqual(self._out("awk -F, 'NR > 1 && $3 >= 30 {print $1 \": \" $2}' /workspace/data.csv"), "1: ann\n3: cy")
         self.assertEqual(self._out("awk -F, '/bob/ {print $NF, NR}' /workspace/data.csv"), "7 3")
         self.assertEqual(self._out("awk 'END {print NR}' /workspace/a.txt"), "4")
+        self.assertEqual(self._out("awk -F, 'NR > 1 {sum += $3} END {print sum}' /workspace/data.csv"), "67")
         with self.assertLogs("iruka_vfs", level="ERROR"):
-            (result,), _ = self._run_all(["awk -F, '{sum += $3} END {print sum}' /workspace/data.csv"])
+            (result,), _ = self._run_all(["awk -F, '{x = $3; print x}' /workspace/data.csv"])
         self.assertEqual(result["exit_code"], 1)
         self.assertIn("awk: only", result["stderr"])
 
@@ -481,6 +482,97 @@ class ShellSyntaxTest(ShellCommandsTestBase):
             (result,), _ = self._run_all(["wc -l < /workspace/missing.txt"])
         self.assertEqual(result["exit_code"], 1)
         self.assertIn("missing.txt", result["stderr"])
+
+    def test_or_runs_the_next_command_only_after_a_failure(self) -> None:
+        with self.assertLogs("iruka_vfs", level="ERROR"):
+            results, _ = self._run_all(
+                [
+                    "cat /workspace/missing.txt 2>/dev/null || cat /workspace/bare.txt",
+                    "cat /workspace/bare.txt || cat /workspace/a.txt",
+                    "cat /workspace/missing.txt 2>/dev/null || cat /workspace/nope.txt 2>/dev/null || echo last",
+                    "false && echo skipped || echo recovered",
+                    "true || echo skipped && echo after",
+                    "cat /workspace/missing.txt || true",
+                    "cat /workspace/missing.txt 2>/dev/null || cat /workspace/nope.txt",
+                ]
+            )
+        self.assertEqual([r["stdout"] for r in results[:5]], ["no newline", "no newline", "last", "recovered", "after"])
+        self.assertEqual([r["exit_code"] for r in results], [0, 0, 0, 0, 0, 0, 1])
+        self.assertTrue(results[5]["artifacts"]["ignored_error"])
+        self.assertIn("nope.txt", results[6]["stderr"])
+
+    def test_groups_run_their_commands_as_one_step(self) -> None:
+        with self.assertLogs("iruka_vfs", level="ERROR"):
+            results, tree = self._run_all(
+                [
+                    "(echo one; echo two)",
+                    "cd /workspace && (echo head; cat b.txt) > /workspace/grouped.txt && cat /workspace/grouped.txt",
+                    "{ echo b; echo a; } | sort",
+                    "(cd /workspace/sub && ls) && ls /workspace/sub > /dev/null && cat b.txt",
+                    "false || (echo x && echo y)",
+                    "(cat /workspace/missing.txt || echo fallback) 2>/dev/null",
+                    "find /workspace -name b.txt -exec cat {} \\;",
+                    "(echo a; for f in x; do echo $f; done)",
+                    "(echo a) extra",
+                    "diff <(sort /workspace/a.txt) /workspace/a.txt",
+                ],
+                {**FILES, "/workspace/sub/inner.txt": "i\n"},
+            )
+        self.assertEqual(results[0]["stdout"], "one\ntwo")
+        self.assertEqual(tree["/workspace/grouped.txt"], "head\nB1\n")
+        self.assertEqual(results[2]["stdout"], "a\nb")
+        self.assertEqual(results[3]["stdout"], "inner.txt\nB1\n")  # the cd did not outlive the group
+        self.assertEqual(results[4]["stdout"], "x\ny")
+        self.assertEqual((results[5]["stdout"], results[5]["stderr"]), ("fallback", ""))
+        self.assertEqual(results[6]["stdout"], "B1")
+        self.assertEqual((results[7]["exit_code"], results[7]["stdout"]), (2, ""))
+        self.assertIn("control flow", results[7]["stderr"])
+        self.assertEqual(results[8]["artifacts"]["parse_error"]["kind"], "unsupported_after_group")
+        self.assertEqual(results[9]["artifacts"]["parse_error"]["kind"], "unsupported_process_substitution")
+
+    def test_find_type_l_and_printf(self) -> None:
+        results, _ = self._run_all(
+            [
+                "cd /workspace && find sub -type f -o -type l",
+                "find /workspace/sub -type l",
+                "cd /workspace && find sub -type f -printf '%f in %h (%P)\\n'",
+                "find /workspace/sub -printf '%s\\n'",
+            ],
+            {**FILES, "/workspace/sub/inner.txt": "i\n"},
+        )
+        self.assertEqual(results[0]["stdout"], "sub/inner.txt")
+        self.assertEqual(results[1]["stdout"], "")
+        self.assertEqual(results[2]["stdout"], "inner.txt in sub (inner.txt)")
+        self.assertIn("unsupported -printf directive %s", results[3]["stderr"])
+
+    def test_awk_substitution_and_counting_forms(self) -> None:
+        log = {"/workspace/access.log": "a GET 200 5\nb GET 404 7\nc POST 200 1\n"}
+        commands = [
+            """awk '{c[$3]++} END {for (s in c) print s, c[s]}' /workspace/access.log""",
+            """awk '{s[$3] += $4} END {for (k in s) {print k ": " s[k]}}' /workspace/access.log""",
+            """awk '{total += $4} END {print total}' /workspace/access.log""",
+            """awk '$3 == 200 {n++} END {print n}' /workspace/access.log""",
+            """awk '{gsub(/GET/, "FETCH"); print}' /workspace/access.log""",
+            """awk '/POST/ {sub(/[0-9]+/, "(&)"); print $0}' /workspace/access.log""",
+            """awk '{gsub(/ /, "\\t")}1' /workspace/access.log""",
+            """awk '{x = $1; print x}' /workspace/access.log""",
+        ]
+        with self.assertLogs("iruka_vfs", level="ERROR"):
+            results, _ = self._run_all(commands, log)
+        self.assertEqual(
+            [r["stdout"] for r in results[:7]],
+            ["200 2\n404 1", "200: 6\n404: 7", "13", "2", "a FETCH 200 5\nb FETCH 404 7\nc POST 200 1", "c POST (200) 1",
+             "a\tGET\t200\t5\nb\tGET\t404\t7\nc\tPOST\t200\t1"],
+        )
+        self.assertEqual(results[7]["exit_code"], 1)
+        self.assertIn("n[$3]++", results[7]["stderr"])
+
+    def test_an_interpreter_is_refused_with_what_to_use_instead(self) -> None:
+        with self.assertLogs("iruka_vfs", level="ERROR"):
+            (result,), _ = self._run_all(["python3 - <<'PY'\nprint(1)\nPY"])
+        self.assertEqual(result["exit_code"], 127)
+        self.assertIn("unsupported command: python3. No script interpreter runs here", result["stderr"])
+        self.assertIn("sed -i", result["stderr"])
 
     def test_an_option_value_may_start_with_two_dashes(self) -> None:
         files = {"/workspace/app.cfg": "name=billing\nreplicas=2\nmode=--quiet\n"}

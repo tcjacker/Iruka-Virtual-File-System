@@ -2,9 +2,19 @@
 
 ## 未发布
 
+### 新增
+
+- **`cmd || other`**：只在 `cmd` 失败时执行 `other`，可以和 `&&`、`;` 像在 shell 里一样连用。以前除了 `|| true`、`|| :`、`|| help`、`|| echo text` 之外都是解析错误；这四种写法的行为和 artifacts 不变。
+- **单行分组：** `( a; b )` 和 `{ a; b; }` 把里面的命令当作一步执行，后面可以接 `| cmd`、`> file` 或 `>> file`。`( ... )` 里的 `cd` 不会带到分组外面。分组里的控制流仍然会在执行任何命令之前被拒绝。
+- **`awk`** 在 `print` 之外只多支持这几种固定写法：`{gsub(/re/, "text"); print}`（以及 `sub`，`&` 表示匹配到的内容）、`{n[$3]++} END {for (k in n) print k, n[k]}`（或 `n[$1] += $2`）、`{s += $2} END {print s}`。键按第一次出现的顺序输出。
+- **`find -printf`** 支持 `%p`、`%P`、`%f`、`%h`；**`find -type l`** 不匹配任何东西（工作区里没有链接），所以 `-type f -o -type l` 就是文件。
+
 ### 变更
 
 - **`find` 按起点的写法输出路径**，和真实的 find 一致：`find src` 输出 `src/app.py`，`find .`（或不写路径）输出 `./src/app.py`，只有起点是绝对路径时才输出绝对路径。以前一律输出绝对路径，所以 `find chapters -name '*.md' | sed 's#^chapters/##'` 什么都没改。`-path` 按输出的形式匹配。`find -delete` 仍然报告它删掉的绝对路径。宿主如果从相对起点的 `find` 输出里读路径，现在拿到的是相对路径。
+- `python`、`perl`、`sh`、`bash`、`node` 等被拒绝时会给出该用哪些命令，不再只是 "Try: help"。
+- 进程替换 `<( ... )` 有了自己的解析错误（`unsupported_process_substitution`）；以前会被当成名为 `(sort` 的文件。
+- 宿主如果按 `unsupported_or_fallback` 这个解析错误做判断，普通的 `|| command` 不会再触发它。
 
 ### 修复
 

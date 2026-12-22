@@ -169,7 +169,7 @@ Recommended minimal agent prompt:
 You are in a virtual workspace, not a full OS shell.
 
 Use workspace.run(db, "...") with only these commands:
-pwd, cd, ls, cat, nl, find, rg, grep, status, verify, wc, mkdir, touch, cp [-r], mv, rm [-r] [-f], rmdir, head, tail, sort, uniq, cut, tr, sed, awk (print only), diff, tee, basename, dirname, edit, patch, tree, xargs, echo, printf, true, false, help
+pwd, cd, ls, cat, nl, find, rg, grep, status, verify, wc, mkdir, touch, cp [-r], mv, rm [-r] [-f], rmdir, head, tail, sort, uniq, cut, tr, sed, awk (print, plus gsub/sub, counting by key and a total), diff, tee, basename, dirname, edit, patch, tree, xargs, echo, printf, true, false, help
 Use `ls -l` when you need type/size/version/mtime.
 When you know a filename but not its exact path, start with `find /workspace -name <name>`.
 When the path is unknown, prefer: `find /workspace -name <name>` -> `cat` -> `edit` / `patch`.
@@ -186,7 +186,7 @@ Write rules:
 - for multi-line file creation, you may use: cat <<'EOF' > /workspace/file ... EOF
 - `edit` / `patch` also accept a single heredoc input
 - one raw command must not chain multiple heredoc write blocks; split them with `;` or `&&`
-- limited shell compatibility is available for `2>/dev/null` and restricted fallbacks `|| true`, `|| :`, `|| help`
+- `cmd || other`, `2>/dev/null`, and one-line groups `( a; b )` / `{ a; b; }` (optionally followed by `| cmd` or `> file`) are supported
 - do not generate real-shell extras such as: general `||`, <, <<<, 1>, general 2>, &>, $(...), `...`
 
 Before finishing a multi-file task:

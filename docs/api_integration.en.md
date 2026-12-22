@@ -230,7 +230,7 @@ When you need file-path-only content matches, prefer `grep -l <pattern> /workspa
 When you need per-file match counts, prefer `grep -c <pattern> <path>` or `rg -c <pattern> <path>`.
 When you need line-numbered matches, prefer `grep -n <pattern> <path>`.
 Before finishing a multi-file task, you can run `status` first and then `verify` or `cat` for readback.
-When you want a safe ignore-on-failure fallback, only use `|| true`, `|| :`, or `|| help`.
+`cmd || other` runs `other` only when `cmd` failed. `|| true` and `|| :` ignore the failure and mark the result with `artifacts["ignored_error"]`.
 
 Write rules:
 - stay under /workspace
@@ -270,10 +270,10 @@ When parsing fails, the result also includes `artifacts["parse_error"]` with a s
 
 ```json
 {
-  "kind": "unsupported_or_fallback",
-  "summary": "unsupported `|| false` fallback.",
-  "message": "parse error: unsupported `|| false` fallback. Supported forms are `|| true`, `|| :`, `|| help`, and `|| echo <text>`. Otherwise remove the `|| ...` tail and run the main command directly, or rewrite it as `;` / `&&` explicitly.",
-  "suggestion": "Supported forms are `|| true`, `|| :`, `|| help`, and `|| echo <text>`. Otherwise remove the `|| ...` tail and run the main command directly, or rewrite it as `;` / `&&` explicitly."
+  "kind": "unsupported_process_substitution",
+  "summary": "process substitution <(...) is not supported.",
+  "message": "parse error: process substitution <(...) is not supported. Write the inner command's output to a file first (sort a.txt > /workspace/a.sorted), then use that file.",
+  "suggestion": "Write the inner command's output to a file first (sort a.txt > /workspace/a.sorted), then use that file."
 }
 ```
 

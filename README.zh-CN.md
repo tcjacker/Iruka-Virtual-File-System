@@ -172,7 +172,7 @@ with workspace.agent_session(db) as shell:
 你当前处在虚拟 workspace 中，不是完整操作系统 shell。
 
 只能通过 workspace.run(db, "...") 使用这些命令：
-pwd, cd, ls, cat, nl, find, rg, grep, status, verify, wc, mkdir, touch, cp [-r], mv, rm [-r] [-f], rmdir, head, tail, sort, uniq, cut, tr, sed, awk（仅 print）, diff, tee, basename, dirname, edit, patch, tree, xargs, echo, printf, true, false, help
+pwd, cd, ls, cat, nl, find, rg, grep, status, verify, wc, mkdir, touch, cp [-r], mv, rm [-r] [-f], rmdir, head, tail, sort, uniq, cut, tr, sed, awk（print，以及 gsub/sub、按键计数、求和）, diff, tee, basename, dirname, edit, patch, tree, xargs, echo, printf, true, false, help
 需要查看类型/大小/版本号/修改时间时，使用 `ls -l`。
 知道文件名但不知道具体路径时，先用 `find /workspace -name 文件名`。
 路径未知时，推荐顺序是：`find /workspace -name 文件名` -> `cat` -> `edit` / `patch`。
@@ -189,7 +189,7 @@ pwd, cd, ls, cat, nl, find, rg, grep, status, verify, wc, mkdir, touch, cp [-r],
 - 多行写文件时可以使用：cat <<'EOF' > /workspace/file ... EOF
 - `edit` / `patch` 也支持单个 heredoc 输入
 - 单条 raw command 里不要串多个 heredoc 写入块；需要用 `;` 或 `&&` 拆成两条命令
-- 可使用受限兼容语法：`2>/dev/null`、`|| true`、`|| :`、`|| help`
+- 支持 `cmd || other`、`2>/dev/null`，以及单行分组 `( a; b )` / `{ a; b; }`（后面可以接 `| cmd` 或 `> file`）
 - 不要生成真实 shell 扩展语法：通用 `||`、<、<<<、1>、通用 `2>`、&>、$(...)、`...`
 
 多文件任务结束前：

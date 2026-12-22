@@ -894,7 +894,7 @@ class EphemeralLocalFlowTest(unittest.TestCase):
             self.assertEqual(result["exit_code"], 0)
             self.assertIn("Supported commands:", result["stdout"])
             self.assertIn("- help", result["stdout"])
-            self.assertIn("- find [path] [-maxdepth <n>] [-mindepth <n>] [-type f|d] [-name|-iname|-path <glob>] [-not ...] [-delete]", result["stdout"])
+            self.assertIn("- find [path] [-maxdepth <n>] [-mindepth <n>] [-type f|d] [-name|-iname|-path <glob>] [-not ...] [-printf <format>] [-delete]", result["stdout"])
             self.assertIn("- grep [-i] [-l|-c|-v|-n] <pattern> [path...]", result["stdout"])
             self.assertIn("- status", result["stdout"])
             self.assertIn("- verify [path...]", result["stdout"])
@@ -906,7 +906,7 @@ class EphemeralLocalFlowTest(unittest.TestCase):
             self.assertIn("- sort [-r] [-n] [-u] [-k <n>] [-t <sep>] [file...]", result["stdout"])
             self.assertIn(">| overwrites an existing file explicitly", result["stdout"])
             self.assertIn("find /workspace -name <file> -> cat -> edit/patch", result["stdout"])
-            self.assertIn("2>/dev/null and restricted || fallbacks (true, :, help)", result["stdout"])
+            self.assertIn("cmd || other runs other only when cmd failed", result["stdout"])
             self.assertEqual(
                 result["artifacts"]["supported_commands"],
                 [
@@ -2045,7 +2045,7 @@ class EphemeralLocalFlowTest(unittest.TestCase):
             self.assertIn("Supported commands:", result["stdout"])
             self.assertEqual(result["artifacts"]["or_fallback"], ["help"])
 
-    def test_parse_error_for_other_or_or_forms_is_actionable(self) -> None:
+    def test_other_or_forms_run_the_second_command_only_after_a_failure(self) -> None:
         with self.SessionLocal() as db:
             workspace, runtime_seed = self._prepare_agent_workspace(db, 3103)
             result = self.file_api.run_virtual_bash(
@@ -2055,15 +2055,8 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                 workspace_seed=runtime_seed,
                 tenant_id="test-tenant",
             )
-            self.assertEqual(result["exit_code"], 2)
-            self.assertEqual(
-                result["stderr"],
-                "parse error: unsupported `|| false` fallback. "
-                "Supported forms are `|| true`, `|| :`, `|| help`, and `|| echo <text>`. "
-                "Otherwise remove the `|| ...` tail and run the main command directly, or rewrite it as `;` / `&&` explicitly.",
-            )
-            self.assertEqual(result["artifacts"]["parse_error"]["kind"], "unsupported_or_fallback")
-            self.assertIn("Supported forms are `|| true`, `|| :`, `|| help`, and `|| echo <text>`", result["artifacts"]["parse_error"]["suggestion"])
+            self.assertEqual((result["exit_code"], result["stderr"]), (0, ""))
+            self.assertIn("/workspace/", result["stdout"])
 
     def test_redirect_fails_when_target_is_directory(self) -> None:
         with self.SessionLocal() as db:

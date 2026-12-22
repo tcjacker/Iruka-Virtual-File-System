@@ -291,7 +291,7 @@ pwd, cd, ls, cat, find, rg, grep, status, verify, wc -l, mkdir, touch, edit, pat
 需要按文件统计匹配次数时，优先使用 `grep -c PATTERN 路径` 或 `rg -c PATTERN 路径`。
 需要带行号的匹配结果时，优先使用 `grep -n PATTERN 路径`。
 多文件任务收尾前，可以先执行 `status`，再用 `verify` 或 `cat` 做 readback。
-需要安全地忽略失败时，只使用受限 fallback：`|| true`、`|| :`、`|| help`。
+`cmd || other` 只在 `cmd` 失败时执行 `other`。`|| true` 和 `|| :` 忽略失败，并在结果里标记 `artifacts["ignored_error"]`。
 
 写入规则：
 - 只能写 /workspace 下的路径
@@ -331,10 +331,10 @@ pwd, cd, ls, cat, find, rg, grep, status, verify, wc -l, mkdir, touch, edit, pat
 
 ```json
 {
-  "kind": "unsupported_or_fallback",
-  "summary": "unsupported `|| false` fallback.",
-  "message": "parse error: unsupported `|| false` fallback. Supported forms are `|| true`, `|| :`, `|| help`, and `|| echo <text>`. Otherwise remove the `|| ...` tail and run the main command directly, or rewrite it as `;` / `&&` explicitly.",
-  "suggestion": "Supported forms are `|| true`, `|| :`, `|| help`, and `|| echo <text>`. Otherwise remove the `|| ...` tail and run the main command directly, or rewrite it as `;` / `&&` explicitly."
+  "kind": "unsupported_process_substitution",
+  "summary": "process substitution <(...) is not supported.",
+  "message": "parse error: process substitution <(...) is not supported. Write the inner command's output to a file first (sort a.txt > /workspace/a.sorted), then use that file.",
+  "suggestion": "Write the inner command's output to a file first (sort a.txt > /workspace/a.sorted), then use that file."
 }
 ```
 

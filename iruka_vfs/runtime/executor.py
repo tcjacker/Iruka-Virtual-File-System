@@ -7,7 +7,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from iruka_vfs.command_parser import parse_pipeline_and_redirect_detailed, split_chain
+from iruka_vfs.command_parser import group_end, parse_pipeline_and_redirect_detailed, split_chain
 from iruka_vfs.models import VirtualCommandResult
 from iruka_vfs.parse_errors import make_parse_error
 from iruka_vfs.limits import WorkspaceLimitError, search_time_budget
@@ -23,7 +23,7 @@ Supported commands:
   ls -l / ls -la also work and show type, size, version, and mtime
 - cat [-n] [-A] <file...>   (-A marks each line end with $, to see whether a file ends in a newline)
 - nl [-ba] <file>
-- find [path] [-maxdepth <n>] [-mindepth <n>] [-type f|d] [-name|-iname|-path <glob>] [-not ...] [-delete]
+- find [path] [-maxdepth <n>] [-mindepth <n>] [-type f|d] [-name|-iname|-path <glob>] [-not ...] [-printf <format>] [-delete]
 - rg [-i] [-l|-c|-n] <pattern> [path...]   (directories are searched recursively)
   also: -w -o -F -e <pattern> -m <n> -A/-B/-C <n> -g <glob> -t <type> --files
 - grep [-i] [-l|-c|-v|-n] <pattern> [path...]   (recursive too; -r is accepted)
@@ -45,7 +45,8 @@ Supported commands:
 - uniq [-c] [-d] [-u] [file]
 - cut -d <delim> -f <list> [file...]   (or -c <list>)
 - tr <set1> <set2> | tr -d <set> | tr -s <set>   (reads piped input or < file)
-- awk [-F <sep>] '[condition] {print $1, $2}' [file...]   (fields, NR, NF, comparisons, /re/; no variables or loops)
+- awk [-F <sep>] '[condition] {print $1, $2}' [file...]   (fields, NR, NF, comparisons, /re/)
+    also '{gsub(/re/, "text"); print}', '{n[$3]++} END {for (k in n) print k, n[k]}', '{s += $2} END {print s}'; nothing else
 - diff [-u] <file1> <file2>   (only the differing lines; -u adds context; exit code 1 means the files differ)
 - tee [-a] <file>
 - basename <path> [suffix]
@@ -65,7 +66,8 @@ Shell syntax:
 - Several commands: one per line, or joined with ; or &&
 - Pipes: cmd | cmd.  Input from a file: cmd < file
 - An unquoted * or ? in an argument is expanded to the matching paths (** crosses directories)
-- 2>/dev/null and 2>&1 are accepted; || only as || true, || :, || help or || echo <text>
+- cmd || other runs other only when cmd failed; 2>/dev/null and 2>&1 are accepted
+- ( a; b ) and { a; b; } group commands on one line, and may be followed by | cmd or > file
 - Not supported: variables ($NAME), $(...), backticks, for/while/if, functions, python, git
 
 Discovery tips:
@@ -76,7 +78,6 @@ Discovery tips:
 - Use tree when you need the top-level directory layout
 - Each bash result also includes workspace_outline, workspace_bootstrap, and unique_filename_index for path discovery
 - Use status to inspect tracked changed paths / pending verification, and verify to read back pending files
-- Limited shell-compat tails are supported: 2>/dev/null and restricted || fallbacks (true, :, help)
 
 Write rules:
 - All writes must stay under /workspace
@@ -93,11 +94,50 @@ Write rules:
 """
 
 
+_INTERPRETERS = {"python", "python3", "perl", "ruby", "node", "sh", "bash", "zsh", "php"}
+_NO_INTERPRETER_HINT = (
+    "No script interpreter runs here, only the commands listed by help. "
+    "To change a file: edit <path> --find <old> --replace <new>, sed -i 's/old/new/g' <path>, "
+    "or cat <<'EOF' >| <path> to rewrite it. "
+    "To work on text: grep, cut, sort, uniq -c, tr, sed, awk '{print $2, $1}'."
+)
 _CONTROL_WORDS = {"for", "while", "until", "if", "case", "function", "do", "done", "then", "else", "elif", "fi", "esac"}
 
 
 def run_command_chain(db: Session, session, raw_cmd: str) -> VirtualCommandResult:
     pieces = split_chain(raw_cmd)
+    refused = _control_flow_error(pieces)
+    if refused:
+        # Refused as a whole: run piece by piece, `do rm ...` would fail while what follows still ran.
+        return VirtualCommandResult("", refused.render(), 2, {"parse_error": refused.as_artifact(), "results": []})
+    return _run_pieces(db, session, pieces)
+
+
+def _control_flow_error(pieces: list[dict[str, str]]):
+    for item in pieces:
+        cmd = item["cmd"]
+        end = group_end(cmd, 0)
+        if end is not None:
+            inner = _control_flow_error(split_chain(_group_body(cmd, end)))
+            if inner:
+                return inner
+            continue
+        words = cmd.split(None, 1)
+        if words and words[0] in _CONTROL_WORDS:
+            return make_parse_error(
+                "unsupported_control_flow",
+                f"`{words[0]}` is shell control flow, which is not supported; nothing was run.",
+                suggestion="For many files use a glob (rm /workspace/tmp/*.log, sed -i 's/a/b/' /workspace/src/*.py) "
+                "or find <dir> -name <glob> -exec <command> {} \\; and send one command per step otherwise.",
+            )
+    return None
+
+
+def _group_body(cmd: str, end: int) -> str:
+    return cmd[1:end].strip().rstrip(";")
+
+
+def _run_pieces(db: Session, session, pieces: list[dict[str, str]]) -> VirtualCommandResult:
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
     artifacts: dict[str, Any] = {"results": []}
@@ -105,30 +145,25 @@ def run_command_chain(db: Session, session, raw_cmd: str) -> VirtualCommandResul
     last_stdout_exact = False
 
     for item in pieces:
-        words = item["cmd"].split(None, 1)
-        if words and words[0] in _CONTROL_WORDS:
-            # Refused as a whole: run piece by piece, `do rm ...` would fail while what follows still ran.
-            error = make_parse_error(
-                "unsupported_control_flow",
-                f"`{words[0]}` is shell control flow, which is not supported; nothing was run.",
-                suggestion="For many files use a glob (rm /workspace/tmp/*.log, sed -i 's/a/b/' /workspace/src/*.py) "
-                "or find <dir> -name <glob> -exec <command> {} \\; and send one command per step otherwise.",
-            )
-            return VirtualCommandResult("", error.render(), 2, {"parse_error": error.as_artifact(), "results": []})
-
-    for item in pieces:
         op = item["op"]
         cmd = item["cmd"]
-        if op == "&&" and last_exit != 0:
+        if (op == "&&" and last_exit != 0) or (op == "||" and last_exit == 0):
             continue
-        result = run_single_command(db, session, cmd)
+        end = group_end(cmd, 0)
+        if end is not None:
+            result = _run_group(db, session, cmd, end)
+            inner = dict(result.artifacts or {})
+            artifacts["results"].extend(inner.pop("results", []))
+            result = VirtualCommandResult(result.stdout, result.stderr, result.exit_code, inner)
+        else:
+            result = run_single_command(db, session, cmd)
+            artifacts["results"].append({"cmd": cmd, "exit_code": result.exit_code, "artifacts": result.artifacts})
         last_exit = result.exit_code
         if result.stdout:
             stdout_chunks.append(result.stdout)
             last_stdout_exact = bool(isinstance(result.artifacts, dict) and result.artifacts.get("no_trailing_newline"))
         if result.stderr:
             stderr_chunks.append(result.stderr)
-        artifacts["results"].append({"cmd": cmd, "exit_code": result.exit_code, "artifacts": result.artifacts})
         if isinstance(result.artifacts, dict):
             artifacts.update(result.artifacts)
 
@@ -137,6 +172,49 @@ def run_command_chain(db: Session, session, raw_cmd: str) -> VirtualCommandResul
         stderr="\n".join(chunk for chunk in stderr_chunks if chunk).strip(),
         exit_code=last_exit,
         artifacts=artifacts,
+    )
+
+
+def _run_group(db: Session, session, cmd: str, end: int) -> VirtualCommandResult:
+    """`( a; b )` or `{ a; b; }`, optionally followed by `| command` or a redirect.
+
+    The commands run in turn, as one step of the chain. After `( ... )` the working directory
+    is what it was before, as after a subshell; `{ ... }` keeps a `cd`.
+    """
+    from iruka_vfs import service
+
+    tail = cmd[end + 1 :].strip()
+    discard_stderr = False
+    if tail.endswith("2>/dev/null"):
+        tail = tail[: -len("2>/dev/null")].strip()
+        discard_stderr = True
+    if tail and not (tail.startswith("|") or tail.startswith(">")):
+        error = make_parse_error(
+            "unsupported_after_group",
+            f"unsupported text after the group: {tail}",
+            suggestion="A group may be followed by `| command`, `> file`, `>> file`, `&&`, `||` or `;`.",
+        )
+        return VirtualCommandResult("", error.render(), 2, {"parse_error": error.as_artifact()})
+
+    cwd_before = session.cwd_node_id
+    result = _run_pieces(db, session, split_chain(_group_body(cmd, end)))
+    if cmd.startswith("(") and session.cwd_node_id != cwd_before:
+        exec_argv(db, session, ["cd", service._node_path(db, service._must_get_node(db, cwd_before))], input_text="")
+    stderr = "" if discard_stderr else result.stderr
+    if not tail:
+        return VirtualCommandResult(result.stdout, stderr, result.exit_code, result.artifacts)
+
+    text = result.stdout + ("\n" if result.stdout and not result.stdout.endswith("\n") else "")
+    follow = tail[1:].strip() if tail.startswith("|") else f"cat {tail}"
+    after = run_single_command(db, session, follow, stdin_text=text)
+    artifacts = dict(result.artifacts or {})
+    artifacts["results"] = list(artifacts.get("results", [])) + [
+        {"cmd": follow, "exit_code": after.exit_code, "artifacts": after.artifacts}
+    ]
+    if isinstance(after.artifacts, dict):
+        artifacts.update({key: value for key, value in after.artifacts.items() if key != "results"})
+    return VirtualCommandResult(
+        after.stdout, "\n".join(chunk for chunk in (stderr, after.stderr) if chunk), after.exit_code, artifacts
     )
 
 
@@ -157,15 +235,15 @@ def _join_chain_stdout(chunks: list[str], *, last_exact: bool) -> str:
     return f"{earlier}\n{chunks[-1]}" if earlier else chunks[-1]
 
 
-def run_single_command(db: Session, session, cmd: str) -> VirtualCommandResult:
+def run_single_command(db: Session, session, cmd: str, *, stdin_text: str = "") -> VirtualCommandResult:
     try:
         with search_time_budget():
-            return _run_single_command(db, session, cmd)
+            return _run_single_command(db, session, cmd, stdin_text=stdin_text)
     except WorkspaceLimitError as exc:
         return VirtualCommandResult("", str(exc), 1, {"limit_error": str(exc)})
 
 
-def _run_single_command(db: Session, session, cmd: str) -> VirtualCommandResult:
+def _run_single_command(db: Session, session, cmd: str, *, stdin_text: str = "") -> VirtualCommandResult:
     from iruka_vfs import service
 
     parsed, parse_error = parse_pipeline_and_redirect_detailed(cmd)
@@ -178,7 +256,7 @@ def _run_single_command(db: Session, session, cmd: str) -> VirtualCommandResult:
     discard_stderr = bool(parsed.get("discard_stderr"))
     ignore_error = bool(parsed.get("ignore_error"))
     or_fallback = list(parsed.get("or_fallback") or [])
-    input_text = str(parsed.get("stdin_text") or "")
+    input_text = str(parsed.get("stdin_text") or "") or stdin_text
     pipeline_artifacts: list[dict[str, Any]] = []
     last_result = VirtualCommandResult("", "", 0, {})
 
@@ -477,6 +555,8 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
     if name == "touch":
         return service._exec_touch(db, session, args)
 
+    if name in _INTERPRETERS:
+        return VirtualCommandResult("", f"unsupported command: {name}. {_NO_INTERPRETER_HINT}", 127, {})
     return VirtualCommandResult("", f"unsupported command: {name}. Try: help", 127, {})
 
 

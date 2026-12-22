@@ -100,7 +100,8 @@ def exec_find(db: Session, session, args: list[str]) -> VirtualCommandResult:
 
     target = "."
     name_patterns: list[str] = []
-    type_filter: str | None = None
+    types: set[str] | None = None
+    printf_format: str | None = None
     exec_tokens: list[str] | None = None
     exec_batch = False
     max_depth: int | None = None
@@ -151,10 +152,24 @@ def exec_find(db: Session, session, args: list[str]) -> VirtualCommandResult:
         if token == "-type":
             if idx + 1 >= len(args):
                 return VirtualCommandResult("", "find: missing type after -type", 1, {})
-            raw_type = args[idx + 1]
-            if raw_type not in {"f", "d"}:
+            raw_type = str(args[idx + 1])
+            wanted = set(raw_type.split(","))
+            if not wanted <= set("fdlpsbc"):
                 return VirtualCommandResult("", f"find: unsupported -type value: {raw_type}", 1, {})
-            type_filter = "file" if raw_type == "f" else "dir"
+            # The workspace holds files and directories only: l (and p, s, b, c) match nothing,
+            # so `-type f -o -type l` is the files.
+            types = (types or set()) | {"file" for kind in wanted if kind == "f"} | {"dir" for kind in wanted if kind == "d"}
+            idx += 2
+            continue
+        if token == "-printf":
+            if idx + 1 >= len(args):
+                return VirtualCommandResult("", "find: missing format after -printf", 1, {})
+            printf_format = str(args[idx + 1])
+            unknown = [found for found in re.findall(r"%(.?)", printf_format) if found not in {"p", "f", "P", "h", "%"}]
+            if unknown:
+                return VirtualCommandResult(
+                    "", f"find: unsupported -printf directive %{unknown[0]}. Supported: %p (path), %P (path below the start), %f (name), %h (directory)", 1, {}
+                )
             idx += 2
             continue
         if token == "-maxdepth":
@@ -204,7 +219,8 @@ def exec_find(db: Session, session, args: list[str]) -> VirtualCommandResult:
         return VirtualCommandResult("", format_missing_path_error("find", target, directory_style=True, db=db, session=session), 1, {})
 
     root_path = service._node_path(db, node)
-    matches = find_paths(db, session.workspace_id, node, node_type=type_filter, max_depth=max_depth)
+    type_filter = next(iter(types)) if types is not None and len(types) == 1 else None
+    matches = [] if types == set() else find_paths(db, session.workspace_id, node, node_type=type_filter, max_depth=max_depth)
 
     def fits(kind: str, pattern: str, path: str) -> bool:
         name = path.rstrip("/").rsplit("/", 1)[-1] or "/"
@@ -252,6 +268,23 @@ def exec_find(db: Session, session, args: list[str]) -> VirtualCommandResult:
         # By absolute path: the checks that protect the workspace root compare against it.
         return _run_find_delete(db, session, [path for path, _ in found])
     matches = [text for _, text in found]
+    if printf_format is not None and exec_tokens is None:
+        start = target.rstrip("/") or target
+
+        def formatted(text: str) -> str:
+            values = {
+                "p": text,
+                "f": text.rstrip("/").rsplit("/", 1)[-1] or text,
+                "P": text[len(start) :].lstrip("/") if text != start else "",
+                "h": text.rsplit("/", 1)[0] if "/" in text.rstrip("/") else ".",
+                "%": "%",
+            }
+            line = re.sub(r"%(.)", lambda found: values[found.group(1)], printf_format)
+            return line.replace("\\n", "\n").replace("\\t", "\t")
+
+        return VirtualCommandResult(
+            "".join(formatted(text) for text in matches).rstrip("\n"), "", 0, {"path": root_path, "match_count": len(matches)}
+        )
     if exec_tokens is not None and exec_batch:
         if "{}" not in exec_tokens:
             return VirtualCommandResult("", "find: -exec command must include {}", 1, {})

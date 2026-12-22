@@ -541,7 +541,8 @@ def apply_sed(text: str, ops: list[_SedOp], *, quiet: bool = False) -> str:
 _AWK_HELP = (
     "Supported: awk [-F sep] '[condition] {print items}' with $1..$N, $NF, $0, NR, NF, \"text\" and numbers; "
     "conditions /re/, !/re/, $N ~ /re/, comparisons (== != < <= > >=) joined by && or ||; and END {print NR}. "
-    "For counts use: cut -d' ' -f3 FILE | sort | uniq -c"
+    "Also, in exactly these forms: '{gsub(/re/, \"text\"); print}' (or sub), '{n[$3]++} END {for (k in n) print k, n[k]}' "
+    "(or n[$1] += $2), and '{s += $2} END {print s}'. No other variables, loops or functions."
 )
 _AWK_TOKEN = re.compile(
     r"""\s*(?:(?P<string>"(?:[^"\\]|\\.)*")|(?P<regex>/(?:[^/\\]|\\.)*/)|(?P<field>\$(?:NF|\d+|\(NF-\d+\)))"""
@@ -644,8 +645,113 @@ def _awk_format(value) -> str:
     return str(value)
 
 
+def _awk_fields(line: str, separator: str | None) -> list[str]:
+    if separator is None or separator == " ":
+        return line.split()
+    if len(separator) == 1:
+        return line.split(separator)
+    return re.split(separator, line)
+
+
+_AWK_SUBSTITUTE = re.compile(r"""\s*(g?sub)\(\s*/((?:[^/\\]|\\.)*)/\s*,\s*"((?:[^"\\]|\\.)*)"\s*\)\s*""")
+_AWK_KEY = r"(\$(?:NF|\d+)|\$0)"
+_AWK_AMOUNT = r"(?:\+\+|\+=\s*(\$(?:NF|\d+)|\d+(?:\.\d+)?))"
+_AWK_COUNT = re.compile(
+    r"(?s)(?P<condition>[^{}]*)\{\s*(?P<name>[A-Za-z_]\w*)\[\s*" + _AWK_KEY + r"\s*\]\s*" + _AWK_AMOUNT + r"\s*;?\s*\}\s*"
+    r"END\s*\{\s*for\s*\(\s*(?P<key>[A-Za-z_]\w*)\s+in\s+(?P=name)\s*\)\s*\{?\s*print\s+(?P<items>[^{}]*?);?\s*\}?\s*\}"
+)
+_AWK_TOTAL = re.compile(
+    r"(?s)(?P<condition>[^{}]*)\{\s*(?P<name>[A-Za-z_]\w*)\s*" + _AWK_AMOUNT + r"\s*;?\s*\}\s*END\s*\{\s*print\s+(?P=name)\s*;?\s*\}"
+)
+
+
+def _awk_idiom(source: str, lines: list[str], separator: str | None) -> str | None:
+    """The few whole-program forms supported beyond print: gsub/sub, counting by key, a total."""
+
+    def holds(condition_source: str, fields: list[str], line: str, number: int) -> bool:
+        condition = _awk_tokens(condition_source) if condition_source.strip() else []
+        return not condition or _awk_condition(condition, fields, line, number)
+
+    def amount(found: re.Match[str], group: int, fields: list[str], line: str, number: int) -> float:
+        text = found.group(group)
+        if text is None:
+            return 1
+        value = _awk_value(("field", text), fields, line, number) if text.startswith("$") else text
+        return _awk_number(value) or 0
+
+    found = re.fullmatch(r"(?s)(?P<condition>[^{}]*)\{(?P<body>[^{}]*)\}\s*;?\s*(?P<one>1?)", source)
+    if found and re.search(r"\bg?sub\(", found.group("body")):
+        body = found.group("body").strip().rstrip(";")
+        edits: list[tuple[str, str, str]] = []
+        while True:
+            step = _AWK_SUBSTITUTE.match(body)
+            if not step:
+                break
+            edits.append((step.group(1), step.group(2), step.group(3)))
+            body = body[step.end() :].lstrip(";").strip()
+        printed = body in ("print", "print $0") or (body == "" and found.group("one") == "1")
+        if not edits or not printed:
+            raise ToolUsageError(f"unsupported awk program. {_AWK_HELP}")
+        out: list[str] = []
+        for number, line in enumerate(lines, start=1):
+            matched = holds(found.group("condition"), _awk_fields(line, separator), line, number)
+            if matched:
+                for kind, pattern, replacement in edits:
+                    text = re.sub(r"\\(.)|&", lambda m: {"t": "\t", "n": "\n"}.get(m.group(1), m.group(1)) if m.group(1) else "\0", replacement)
+                    try:
+                        line = re.sub(pattern, lambda m, text=text: text.replace("\0", m.group(0)), line, count=0 if kind == "gsub" else 1)
+                    except re.error as exc:
+                        raise ToolUsageError(f"invalid regular expression in awk {kind}: {exc}") from None
+            if matched or found.group("one") == "1":
+                out.append(line)
+        return "\n".join(out)
+
+    found = _AWK_COUNT.fullmatch(source)
+    if found:
+        counts: dict[str, float] = {}
+        for number, line in enumerate(lines, start=1):
+            fields = _awk_fields(line, separator)
+            if holds(found.group("condition"), fields, line, number):
+                key = str(_awk_value(("field", found.group(3)), fields, line, number))
+                counts[key] = counts.get(key, 0) + amount(found, 4, fields, line, number)
+        name, key_name = found.group("name"), found.group("key")
+        item = re.compile(rf'\s*(?:(?P<string>"(?:[^"\\]|\\.)*")|(?P<count>{name}\[\s*{key_name}\s*\])|(?P<key>{key_name}\b))')
+        rows: list[str] = []
+        for key, count in counts.items():
+            parts: list[str] = []
+            for piece in found.group("items").split(","):
+                index, text = 0, ""
+                while piece[index:].strip():
+                    token = item.match(piece, index)
+                    if not token:
+                        raise ToolUsageError(f"unsupported expression in awk print. {_AWK_HELP}")
+                    if token.lastgroup == "string":
+                        text += _awk_value(("string", token.group("string")), [], "", 0)
+                    else:
+                        text += key if token.lastgroup == "key" else _awk_format(count)
+                    index = token.end()
+                parts.append(text)
+            rows.append(" ".join(parts))
+        return "\n".join(rows)
+
+    found = _AWK_TOTAL.fullmatch(source)
+    if found:
+        total = 0.0
+        for number, line in enumerate(lines, start=1):
+            fields = _awk_fields(line, separator)
+            if holds(found.group("condition"), fields, line, number):
+                total += amount(found, 3, fields, line, number)
+        return _awk_format(total)
+    return None
+
+
 def run_awk(program: str, text: str, *, separator: str | None = None) -> str:
     source = program.strip()
+    if separator in ("\\t", "\t"):
+        separator = "\t"
+    special = _awk_idiom(source, text.splitlines(), separator)
+    if special is not None:
+        return special
     end_action: str | None = None
     found = re.search(r"END\s*\{([^{}]*)\}\s*$", source)
     if found:

@@ -128,12 +128,19 @@ def _split_one_line(raw_cmd: str) -> list[dict[str, str]]:
             idx += 1
             continue
         if not in_single and not in_double:
-            if stripped.startswith("&&", idx):
+            if not "".join(current_chars).strip():
+                end = group_end(stripped, idx)
+                if end is not None:
+                    # `( a; b )` and `{ a; b; }` stay one piece; run_command_chain runs what is inside.
+                    current_chars.append(stripped[idx : end + 1])
+                    idx = end + 1
+                    continue
+            if stripped.startswith("&&", idx) or stripped.startswith("||", idx):
                 segment = "".join(current_chars).strip()
                 if segment:
                     pieces.append({"op": current_op, "cmd": segment})
                 current_chars = []
-                current_op = "&&"
+                current_op = stripped[idx : idx + 2]
                 idx += 2
                 continue
             if token == ";":
@@ -150,7 +157,64 @@ def _split_one_line(raw_cmd: str) -> list[dict[str, str]]:
     segment = "".join(current_chars).strip()
     if segment:
         pieces.append({"op": current_op, "cmd": segment})
-    return pieces or [{"op": ";", "cmd": stripped}]
+    return _with_compatible_or_tails(pieces) or [{"op": ";", "cmd": stripped}]
+
+
+def _with_compatible_or_tails(pieces: list[dict[str, str]]) -> list[dict[str, str]]:
+    """`cmd || true`, `|| :`, `|| help` and `|| echo text` stay part of the command they follow.
+
+    They are handled inside the command (`_extract_compatible_shell_tails`), which keeps the
+    artifacts hosts already read; any other `|| command` is a step of the chain.
+    """
+    merged: list[dict[str, str]] = []
+    for piece in pieces:
+        # Only after a command that starts a list: in `a && b || true` the tail covers `a && b`.
+        alone = bool(merged) and merged[-1]["op"] == ";" and group_end(merged[-1]["cmd"], 0) is None
+        if piece["op"] == "||" and alone and _is_compatible_or_tail(piece["cmd"]):
+            merged[-1] = {"op": merged[-1]["op"], "cmd": f"{merged[-1]['cmd']} || {piece['cmd']}"}
+            continue
+        merged.append(piece)
+    return merged
+
+
+def _is_compatible_or_tail(text: str) -> bool:
+    name = text.strip()
+    if name in {"true", ":", "help"}:
+        return True
+    return bool(re.match(r"echo(\s|$)", name)) and not re.search(r"[|;&<>$`]", name)
+
+
+def group_end(text: str, start: int) -> int | None:
+    """Where the group that opens at ``start`` closes: `( ... )`, or `{ ...; }`. None if there is none."""
+    opener = text[start : start + 1]
+    if opener == "{" and not text[start + 1 : start + 2].isspace():
+        return None  # `{}` of find -exec, or a word
+    if opener not in {"(", "{"}:
+        return None
+    depth = 0
+    in_single = in_double = False
+    idx = start
+    while idx < len(text):
+        char = text[idx]
+        if char == "\\" and not in_single:
+            idx += 2
+            continue
+        if char == "'" and not in_double:
+            in_single = not in_single
+        elif char == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if opener == "(":
+                if char == "(":
+                    depth += 1
+                elif char == ")":
+                    depth -= 1
+                    if depth == 0:
+                        return idx
+            elif char == "}" and idx > start and (text[idx - 1].isspace() or text[idx - 1] == ";"):
+                return idx
+        idx += 1
+    return None
 
 
 def parse_pipeline_and_redirect(cmd: str) -> tuple[dict[str, Any], str | None]:
@@ -531,6 +595,12 @@ def _detect_unsupported_shell_syntax(cmd: str) -> ParseErrorDetail | None:
             "unsupported_variable",
             f"shell variables are not supported: {variable.group(0)} would be passed as that literal text.",
             suggestion="Write the value itself, or put the argument in single quotes if the text is meant literally.",
+        )
+    if re.search(r"[<>]\(", expandable):
+        return make_parse_error(
+            "unsupported_process_substitution",
+            "process substitution <(...) is not supported.",
+            suggestion="Write the inner command's output to a file first (sort a.txt > /workspace/a.sorted), then use that file.",
         )
     if "<<<" in stripped:
         return make_parse_error(
