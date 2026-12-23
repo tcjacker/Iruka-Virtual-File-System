@@ -395,7 +395,7 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
                 }
                 self.assertEqual(files, {"demo.txt": "hello", "log.txt": "0\n1\n2\n3\n4\n", "n.md": "note"})
                 stored = db.get(VFSWorkspace, workspace_id)
-                self.assertEqual(stored.metadata_json["virtual_access_mode"], "host")
+                self.assertNotIn("virtual_access_mode", stored.metadata_json or {})
 
         self._run_bounded(body)
 
