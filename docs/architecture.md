@@ -53,6 +53,7 @@ iruka_vfs/
   shell_lexer.py
   command_parser.py
   parse_errors.py
+  errors.py                  # WorkspaceNotCommittedError, WorkspaceRowsMissing
   limits.py                  # size, count, output and search limits
   file_history.py            # previous versions kept in the mirror
   change_events.py           # listeners and Redis pub/sub channel
@@ -170,6 +171,11 @@ Stable host-facing entry points are:
 - `iruka_vfs.add_change_listener(...)`, `iruka_vfs.list_dead_letter_workspaces()`, `iruka_vfs.retry_dead_letter_workspace(...)`
 - explicit tier, for an agent turn that spans requests: `workspace.bash(db, "...")` per command, `workspace.flush()` at the end
 - `agent="name"` on `run`, `bash` and `agent_session` when several agents share the workspace
+
+Setup (`ensure`, `bootstrap_snapshot`, and the first call that needs the workspace) writes and
+commits the workspace's rows on a session of the library's own, then publishes the mirror. A mirror
+in the state store therefore always has committed rows behind it; the caller's `db` is never written
+to, and the workspace row has to be committed before the call.
 
 `workspace.write_file`, `workspace.tree`, `workspace.access_mode`, `create_workspace_handle` and
 `VirtualWorkspaceHandle` were removed in 0.3.0; `docs/api-upgrade-guide.md` lists what replaces each.

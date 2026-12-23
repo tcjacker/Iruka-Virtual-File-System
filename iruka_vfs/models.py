@@ -44,10 +44,6 @@ class WorkspaceMirror:
     dirty_session: bool = False
     dirty_workspace_metadata: bool = False
     next_temp_id: int = -1
-    # The process that built this mirror, until a checkpoint has seen the rows it created in
-    # the database. If that process dies before its transaction commits, the rows are gone
-    # and the checkpoint puts them back (see _restore_missing_rows).
-    bootstrap_owner: str = ""
     # Named agents sharing this workspace: name -> {"cwd": node id, "guidance": state}. Each has
     # its own working directory; the unnamed caller uses cwd_node_id. Kept in the store with
     # the mirror and never written to the repository, so a rebuilt mirror starts them at /workspace.

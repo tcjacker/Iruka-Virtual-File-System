@@ -369,9 +369,10 @@ stop()
 
 落盘（checkpoint）用自己的数据库连接写库，后台线程和 `flush()` 都是如此。所以请求会话和落盘不能同时占着同一批行。
 
-- **`ensure()` / `bootstrap_snapshot()` 之后、执行第一条命令之前，请提交请求会话**。初始化是通过你的会话插入 workspace 的行的；在你提交之前，落盘看不到这些行（它会记录 `checkpoint postponed` 并重试；在 PostgreSQL 上，这类重试要过了 `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS`（默认 10 分钟）才开始计入死信次数）。引用 shell 会话的命令日志会留在内存里等提交，最长 `VFS_COMMAND_LOG_RETRY_SECONDS`（默认 120 秒），超过后丢弃并记一条 WARNING。
-- 在那之后，库不再通过你的会话写任何东西：文件变更、当前目录、workspace 元数据都由落盘负责持久化。一个执行很多条命令的长请求不需要中途提交。
-- 在 PostgreSQL 上，落盘等待其他事务持有的行锁最多 `VFS_CHECKPOINT_DB_LOCK_TIMEOUT_MS`（默认 3000，`0` 表示不限）。超时后它会在 `iruka_vfs.mirror.checkpoint` 记录一条 `checkpoint postponed` 并稍后重试，而不是卡住整个 workspace。看到这条日志，说明有请求占着这个 workspace 的行还没提交。
+- **调用 `ensure()` / `bootstrap_snapshot()` 之前，先提交 workspace 那一行。** 初始化在库自己的数据库连接上进行：目录、种子文件和 shell 会话在那条连接上插入并提交，之后 workspace 才可用。那条连接看不到你的会话已添加但还没提交的行，这时 `ensure()` 会抛 `iruka_vfs.WorkspaceNotCommittedError`。`ensure()` 写入的内容不会随你的请求回滚而消失；之后再次 `ensure()` 会找到它们，不会重复写入。
+- 无论初始化时还是之后，库都不通过你的会话写任何东西：文件变更、当前目录、workspace 元数据都由落盘负责持久化。一个执行很多条命令的长请求不需要中途提交。
+- 在 PostgreSQL 上，初始化和每次落盘等待其他事务持有的行锁最多 `VFS_CHECKPOINT_DB_LOCK_TIMEOUT_MS`（默认 3000，`0` 表示不限）。超时后，落盘会在 `iruka_vfs.mirror.checkpoint` 记录一条 `checkpoint postponed` 并稍后重试，而不是卡住整个 workspace；`ensure()` 则抛出数据库的锁超时错误。两种情况都说明有请求修改了 workspace 那一行（或对它 `FOR UPDATE`）还没提交。
+- 在使用数据库文件的 SQLite 上，请求只要写过东西且没提交，初始化用的连接就会被挡住，直到 SQLite 的 busy timeout：请在 `ensure()` 之前提交。
 - 一次写入会把落盘排在 `VFS_CHECKPOINT_DEBOUNCE_SECONDS`（默认 0.2）之后，这个窗口内的后续写入并入同一次落盘。一阵连续写入只落盘一次，持续不断的写入也仍然每 0.2 秒落盘一次。`flush()` 立即落盘。
 
 ### 每次操作的开销
@@ -400,7 +401,7 @@ stop()
 
 后台落盘连续失败 `VFS_CHECKPOINT_MAX_FAILURES` 次（默认 5，按默认间隔约 4 秒）的 workspace 会进入死信：它的修改留在运行时镜像里，没有写进仓储，这期间它的 Redis 键不会过期。之后后台线程每 `VFS_CHECKPOINT_DEAD_LETTER_RETRY_SECONDS`（默认 60 秒）再试一次，成功后它就离开死信列表，所以会自行结束的故障不需要人工处理。设为 `0` 关闭自动重试。
 
-在 PostgreSQL 上，如果落盘失败只是因为被另一个未结束的事务挡住（请求还没提交的行，或它持有的行锁），这次失败不计数：在 `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS`（默认 600 秒）内每隔几秒重试一次，超过这段时间后的失败才开始计入上限。设为 `0` 则从第一次起就计数。
+在 PostgreSQL 上，如果落盘失败只是因为被另一个未结束事务的行锁挡住，这次失败不计数：在 `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS`（默认 600 秒）内每隔几秒重试一次，超过这段时间后的失败才开始计入上限。设为 `0` 则从第一次起就计数。
 
 其他失败按递增的间隔重试（`VFS_CHECKPOINT_RETRY_BASE_SECONDS` 到 `VFS_CHECKPOINT_RETRY_MAX_SECONDS`）并计数。
 
@@ -427,8 +428,8 @@ for entry in iruka_vfs.list_dead_letter_workspaces():
 
 - 进程第一次遇到某个 workspace 时，直接使用 Redis 里正在用的镜像，不会用数据库内容重建它。
 - 多个进程同时初始化同一个新 workspace 时只会建一次：第一个进程持有 workspace 锁构建镜像，其余进程等待（最长 `VFS_BOOTSTRAP_LOCK_WAIT_SECONDS`，默认 120 秒）后直接使用。
-- 如果初始化 workspace 的进程在提交前崩溃，它写的行会被回滚，而镜像还在。等该进程不再报到（`VFS_PROCESS_HEARTBEAT_SECONDS`，默认 10 秒，连续三次未报到）之后，下一次落盘会按镜像内容把这些行重新写入。在此之前 `flush()` 返回 `False`。
-- 如果初始化 workspace 的事务被回滚而进程继续运行，这些行缺失超过 `VFS_SETUP_COMMIT_GRACE_SECONDS`（默认 60 秒）后会被重新写入。行缺失期间（包括正常情况下提交之前）`flush()` 返回 `False`：请在 `ensure()` 之后先提交，再落盘。
+- workspace 的行提交之后，它才对其他进程可见。进程在初始化途中崩溃，留下的要么是什么都没有，要么是完整的行；下一次 `ensure()` 从现有内容接着做。
+- 如果正在使用的 workspace 背后的行消失了（宿主删掉了它们，或者数据库被恢复、切换到一个还没有这些行的副本），不会被报告为已保存：`flush()` 返回 `False`，落盘记录一条指明该 workspace 的 ERROR，随后它进入死信。`refresh()` 按数据库现有内容重建 workspace；`close()` 丢弃它。
 - 进程崩溃后，它还没保存的修改由别的进程保存。落盘逾期超过 `VFS_CHECKPOINT_ORPHAN_SECONDS`（默认 15 秒）的 workspace 会被任意一个后台线程放回队列；设为 `0` 关闭这项检查。
 - 解释器正常退出时，后台线程最多有 `VFS_CHECKPOINT_EXIT_WAIT_SECONDS`（默认 5 秒）写完手头的落盘，不会把 workspace 锁留到过期。被强杀的进程做不到这一点，它的锁要等 `VFS_REDIS_LOCK_TIMEOUT_SECONDS` 过期。
 - `flush()` 通过调用方所在进程自己的数据库连接写入。还没有用该数据库的会话做过任何 workspace 调用的进程需要传入会话：`workspace.flush(db)`。不会通过 `db` 写入任何内容，它只用来确定是哪个数据库。不传时 `flush()` 在这种进程里返回 `False`，并在日志里说明原因。

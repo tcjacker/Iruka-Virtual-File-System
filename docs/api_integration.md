@@ -213,6 +213,7 @@ with SessionLocal() as db:
 
 host 持久化说明：
 
+- 调用 `ensure(db)` 之前先提交 workspace 行：初始化在库自己的连接上进行，只能看到已提交的行，未提交时抛 `iruka_vfs.WorkspaceNotCommittedError`。库不会通过 `db` 写任何东西
 - `ensure(db)` 会初始化后续 `workspace.flush()` 所需的 checkpoint 持久化前置条件
 - 正常走过一次 `ensure(db)` 后，host 路径不需要再手工准备 checkpoint worker 状态
 - 第一次使用真实 DB session 成功执行后，同一个 workspace handle 会绑定这份持久层目标，之后不应再复用到另一套数据库

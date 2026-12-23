@@ -14,6 +14,10 @@
 
 ### 变更
 
+- **破坏性变更：调用 `ensure()` / `bootstrap_snapshot()` 之前先提交 workspace 行。** 初始化不再通过你传入的会话写入。目录、种子文件和 shell 会话在库自己的连接上插入并提交，提交之后才发布 workspace。那条连接看不到 workspace 行时抛 `iruka_vfs.WorkspaceNotCommittedError`。因此初始化不再随请求回滚，`ensure()` 之后 `flush()` 立即可用。见升级指南的"初始化在自己的连接上提交"。
+- 这样一来，运行中的 workspace 背后一定有已提交的行，为相反情况准备的机制随之移除：等待请求提交（`VFS_SETUP_COMMIT_GRACE_SECONDS`）、状态存储里的进程心跳（`VFS_PROCESS_HEARTBEAT_SECONDS`）、按运行中的 workspace 重新写入丢失的行（不再调用 `restore_nodes` / `restore_session`）、命令日志等待 shell 会话（`VFS_COMMAND_LOG_RETRY_SECONDS`）。
+- **运行中的 workspace 背后的行消失，按错误处理。** `flush()` 返回 `False`，落盘记录 ERROR（`WorkspaceRowsMissing`），workspace 进入死信。以前在第一次落盘之后，这种情况会被报告为已保存。
+- 在 PostgreSQL 上，落盘遇到外键错误（23503）现在计为失败；只有行锁超时（55P03）仍然不计数地重试。
 - **访问模式已移除。** workspace 不再有 `host` / `agent` 模式，也不会再因为模式不对抛 `PermissionError`：`bash` 之前不需要 `enter_agent_mode`，`write`、`edit`、`restore` 在 agent 工作期间也能执行，排在两条命令之间。`enter_agent_mode`、`enter_host_mode`、`set_workspace_access_mode`、`get_workspace_access_mode` 作为已弃用的调用保留，会发出警告；前三个会保存（除非 `flush=False`），最后一个恒返回 `"host"`。`virtual_access_mode` 不再写入 workspace 元数据，旧值在下一次 `ensure` 时移除。
 - **`run` 和 `agent_session` 只在结束时保存一次**，`write` / `edit` / `restore` 自己不再保存（以前需要离开 `agent` 模式时会保存）。以前切到 `agent` 模式时也会保存，所以第一条命令执行前宿主的写入已经在数据库里。保存抛异常时：如果代码块本身也抛了异常，抛出代码块的异常并把保存的异常附为备注；代码块成功时抛出保存的异常。日志内容是 `saving the workspace after <action> failed`，取代原来的 `workspace mode recovery failed`。
 - `workspace.run` 不再付两次模式切换的开销：一条没有内容要保存的命令在本地内存上约 0.12 毫秒（原 0.44），在 Redis 上约 4.5 毫秒（原 27）。

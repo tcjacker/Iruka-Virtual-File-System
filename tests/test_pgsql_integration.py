@@ -399,43 +399,32 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
 
         self._run_bounded(body)
 
-    def test_uncommitted_bootstrap_postpones_the_checkpoint(self) -> None:
+    def test_ensure_refuses_a_workspace_row_that_is_not_committed(self) -> None:
+        # The workspace is set up on a connection of the library's own, which cannot see a row
+        # the request has only added. Said at once, instead of a mirror with nothing behind it.
+        import iruka_vfs
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+
         def body() -> None:
             with self.SessionLocal() as db:
-                workspace = self._converged_workspace(db, "runtime:uncommitted")
-                workspace.ensure(db, include_tree=False)  # not committed: other connections cannot see the rows
-                with self.assertLogs("iruka_vfs.mirror.checkpoint", level="WARNING") as logs:
-                    self.assertEqual(workspace.run(db, "echo hi > /workspace/files/new.txt")["exit_code"], 0)
-                    self.assertFalse(workspace.flush())
-                self.assertTrue(any("checkpoint postponed" in line for line in logs.output))
-                self.assertEqual(workspace.read_file(db, "/workspace/files/new.txt"), "hi\n")
+                workspace = self._converged_workspace(db, "runtime:uncommitted", commit_row=False)
+                db.flush()
+                workspace_id = int(workspace.workspace.id)
+                for setup in (workspace.ensure, workspace.bootstrap_snapshot):
+                    with self.assertRaisesRegex(iruka_vfs.WorkspaceNotCommittedError, "commit the transaction"):
+                        setup(db, include_tree=False)
+                self.assertIsNone(get_workspace_state_store().peek_workspace(workspace_id, tenant_key=self.test_tenant))
+                self.assertEqual(self._stored_files(workspace_id), {})
                 db.commit()
-                self.assertTrue(workspace.flush())
-                self.assertEqual(self._stored_files(int(workspace.workspace.id)), {"demo.txt": "hello", "new.txt": "hi\n"})
-
-        self._run_bounded(body)
-
-    def test_a_change_to_an_existing_file_before_the_commit_is_not_reported_saved(self) -> None:
-        # No new node, so no foreign key fails: the checkpoint only updates rows that other
-        # connections cannot see yet. That changes nothing and raises nothing, and used to
-        # pass for a save, leaving the database with the seed content for good.
-        def body() -> None:
-            with self.SessionLocal() as db:
-                workspace = self._converged_workspace(db, "runtime:uncommitted-update")
                 workspace.ensure(db, include_tree=False)
-                workspace.write(db, "/workspace/files/demo.txt", "changed")
-                with self.assertLogs("iruka_vfs", level="WARNING") as logs:
-                    self.assertFalse(workspace.flush())
-                self.assertTrue(any("has not been committed" in line for line in logs.output))
-                db.commit()
-                self.assertTrue(workspace.flush())
-                self.assertEqual(self._stored_files(int(workspace.workspace.id)), {"demo.txt": "changed"})
+                self.assertEqual(self._stored_files(workspace_id), {"demo.txt": "hello"})
+                workspace.flush()
 
         self._run_bounded(body)
 
-    def test_commands_run_before_the_commit_are_logged_once_it_is_made(self) -> None:
-        # The log row points at the shell session, which other connections cannot see until
-        # the request commits. The log worker used to drop such a log on the foreign key.
+    def test_setup_is_in_the_database_before_the_request_commits(self) -> None:
+        # ensure() has committed the rows itself, so a save and a command log made before the
+        # request's own commit find them. Neither has to wait for that commit or guess at it.
         import time
 
         def logged(workspace_id: int) -> list[str]:
@@ -451,27 +440,23 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
 
         def body() -> None:
             with self.SessionLocal() as db:
-                workspace = self._converged_workspace(db, "runtime:log-before-commit")
+                workspace = self._converged_workspace(db, "runtime:committed-setup")
                 workspace_id = int(workspace.workspace.id)
                 workspace.ensure(db, include_tree=False)
-                with self.assertLogs("iruka_vfs", level="WARNING"):  # the mode switch cannot save yet
-                    workspace.run(db, "cat /workspace/files/demo.txt")
-                time.sleep(2.5)  # the worker has tried, and failed on the foreign key
-                self.assertEqual(logged(workspace_id), [])
-                db.commit()
+                self.assertEqual((list(db.new), list(db.dirty)), ([], []))  # nothing pending on the request
+                self.assertEqual(self._stored_files(workspace_id), {"demo.txt": "hello"})
+                self.assertEqual(workspace.run(db, "echo hi > /workspace/files/new.txt")["exit_code"], 0)
+                workspace.write(db, "/workspace/files/demo.txt", "changed")
+                self.assertTrue(workspace.flush())
+                self.assertEqual(self._stored_files(workspace_id), {"demo.txt": "changed", "new.txt": "hi\n"})
                 deadline = time.time() + 10
                 while time.time() < deadline and not logged(workspace_id):
                     time.sleep(0.2)
-                self.assertEqual(logged(workspace_id), ["cat /workspace/files/demo.txt"])
-                workspace.flush()
+                self.assertEqual(logged(workspace_id), ["echo hi > /workspace/files/new.txt"])
 
         self._run_bounded(body)
 
-    def test_setup_rolled_back_by_a_live_process_is_written_again_after_the_grace_period(self) -> None:
-        from unittest.mock import patch
-
-        from iruka_vfs import constants
-
+    def test_setup_outlives_a_rollback_of_the_request(self) -> None:
         def body() -> None:
             with self.SessionLocal() as db:
                 workspace = self._converged_workspace(db, "runtime:rolled-back")
@@ -479,14 +464,50 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
                 workspace.ensure(db, include_tree=False)
                 workspace.write(db, "/workspace/files/demo.txt", "changed")
                 db.rollback()  # the request failed; the process and its mirror live on
-                with self.assertLogs("iruka_vfs", level="WARNING"):
-                    self.assertFalse(workspace.flush())
-                self.assertEqual(self._stored_files(workspace_id), {})
-                with patch.object(constants, "VFS_SETUP_COMMIT_GRACE_SECONDS", 0.0):
-                    with self.assertLogs("iruka_vfs.mirror.checkpoint", level="WARNING") as logs:
-                        self.assertTrue(workspace.flush())
-                self.assertTrue(any("rolled back" in line for line in logs.output))
+                self.assertTrue(workspace.flush())
                 self.assertEqual(self._stored_files(workspace_id), {"demo.txt": "changed"})
+
+        self._run_bounded(body)
+
+    def test_a_mirror_whose_rows_were_deleted_is_not_reported_as_saved(self) -> None:
+        def body() -> None:
+            with self.SessionLocal() as db:
+                workspace = self._converged_workspace(db, "runtime:rows-deleted")
+                workspace_id = int(workspace.workspace.id)
+                workspace.ensure(db, include_tree=False)
+                workspace.write(db, "/workspace/files/demo.txt", "changed")
+                db.execute(delete(VFSShellSession).where(VFSShellSession.workspace_id == workspace_id))
+                db.execute(delete(VFSFileNode).where(VFSFileNode.workspace_id == workspace_id))
+                db.commit()
+                with self.assertLogs("iruka_vfs.mirror.checkpoint", level="ERROR") as logs:
+                    self.assertFalse(workspace.flush())
+                self.assertTrue(any("neither its shell session nor its root directory" in line for line in logs.output))
+                self.assertEqual(self._stored_files(workspace_id), {})
+
+        self._run_bounded(body)
+
+    def test_setup_gives_up_on_a_workspace_row_the_request_holds_locked(self) -> None:
+        from unittest.mock import patch
+
+        from sqlalchemy.exc import OperationalError
+
+        from iruka_vfs import constants
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+
+        def body() -> None:
+            with self.SessionLocal() as db, patch.object(constants, "VFS_CHECKPOINT_DB_LOCK_TIMEOUT_MS", 200):
+                workspace = self._converged_workspace(db, "runtime:locked-row")
+                workspace_id = int(workspace.workspace.id)
+                db.execute(select(VFSWorkspace.id).where(VFSWorkspace.id == workspace_id).with_for_update())
+                with self.assertRaises(OperationalError) as raised:
+                    workspace.ensure(db, include_tree=False)
+                self.assertTrue(any("locked by another transaction" in note for note in raised.exception.__notes__))
+                self.assertIsNone(get_workspace_state_store().peek_workspace(workspace_id, tenant_key=self.test_tenant))
+                self.assertEqual(self._stored_files(workspace_id), {})
+                db.commit()
+                workspace.ensure(db, include_tree=False)
+                self.assertEqual(self._stored_files(workspace_id), {"demo.txt": "hello"})
+                workspace.flush()
 
         self._run_bounded(body)
 

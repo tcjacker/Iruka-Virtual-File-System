@@ -42,18 +42,6 @@ VFS_CHECKPOINT_ORPHAN_SECONDS = float(os.getenv("VFS_CHECKPOINT_ORPHAN_SECONDS",
 # How long ensure() / bootstrap_snapshot() wait for another caller that is setting up the
 # same workspace before giving up with TimeoutError.
 VFS_BOOTSTRAP_LOCK_WAIT_SECONDS = float(os.getenv("VFS_BOOTSTRAP_LOCK_WAIT_SECONDS", "120"))
-# A process tells the state store it is alive this often; it counts as gone after three
-# missed beats. Used to tell a workspace whose creator crashed before committing from one
-# whose creator is still working.
-VFS_PROCESS_HEARTBEAT_SECONDS = float(os.getenv("VFS_PROCESS_HEARTBEAT_SECONDS", "10"))
-# A workspace whose setup rows are still not in the database this long after a checkpoint
-# first missed them is taken to have been rolled back, even if the process that set it up is
-# still running: the rows are then written again from the mirror. Until then the checkpoint
-# is postponed, because the request that set the workspace up may simply not have committed.
-VFS_SETUP_COMMIT_GRACE_SECONDS = float(os.getenv("VFS_SETUP_COMMIT_GRACE_SECONDS", "60"))
-# A command log whose shell session is not in the database yet (the request that set the
-# workspace up has not committed) is kept in memory and tried again for this long. 0 = dropped at once.
-VFS_COMMAND_LOG_RETRY_SECONDS = float(os.getenv("VFS_COMMAND_LOG_RETRY_SECONDS", "120"))
 # A dead-lettered workspace is tried again this often by the background worker, and leaves
 # the dead-letter list when the write succeeds. 0 = only retry_dead_letter_workspace() does.
 VFS_CHECKPOINT_DEAD_LETTER_RETRY_SECONDS = float(os.getenv("VFS_CHECKPOINT_DEAD_LETTER_RETRY_SECONDS", "60"))

@@ -23,6 +23,24 @@ workspace 不再有 `host` / `agent` 模式。命令和宿主写入可以随时�
 - 以前 agent 回合期间的宿主写入会被拒绝。如果你的流程靠这次拒绝来挡住宿主，现在需要自己把这些调用串行化。
 - 多个 agent 可以共用一个 workspace：给 `run`、`bash`、`agent_session` 传 `agent="名字"`，每个名字有自己的当前目录和任务引导。不传名字的调用和以前一样共用一个。
 
+## 初始化在自己的连接上提交（未发布）
+
+`ensure()` 和 `bootstrap_snapshot()` 不再通过你传入的会话插入 workspace 的行。它们在库自己的连接上写入并提交，提交之后才发布 workspace。
+
+| 以前 | 现在 |
+|---|---|
+| 添加 workspace 行，`ensure(db)`，然后 `db.commit()` | 添加 workspace 行，`db.commit()`，然后 `ensure(db)` |
+| 初始化随请求一起回滚 | 初始化保留；下一次 `ensure()` 会找到它，不重复写入 |
+| 请求提交之前 `flush()` 返回 `False` | `ensure()` 之后 `flush()` 立即可用 |
+| 初始化被回滚丢掉的行，会按运行中的 workspace 重新写入 | 不会再发生；之后才消失的行按错误处理（见下） |
+
+- workspace 行没提交时，`ensure()` 抛 `iruka_vfs.WorkspaceNotCommittedError`。workspace 行在请求开始之前就已存在的宿主不需要改动。
+- 创建 workspace 行和初始化 workspace 不再是同一个事务。如果请求在 `ensure()` 之后失败，目录和种子文件会留在数据库里，挂在已提交的 workspace 行下。
+- 绑定在单条连接上的会话（把一切包进一个外层事务的测试夹具）不再和库共用这条连接：workspace 行必须真正提交。
+- `VFS_SETUP_COMMIT_GRACE_SECONDS`、`VFS_PROCESS_HEARTBEAT_SECONDS`、`VFS_COMMAND_LOG_RETRY_SECONDS` 连同它们配置的等待一起移除。自定义仓储上的 `restore_nodes` / `restore_session` 不再被调用。
+- 如果运行中的 workspace 背后的行不见了，`flush()` 返回 `False`，落盘记录一条 ERROR（错误信息里是 `WorkspaceRowsMissing`），workspace 进入死信。以前在第一次落盘之后遇到这种情况会被报告为保存成功。
+- 自定义的 `WorkspaceRepository` 必须能在一个新会话上通过 `get_workspace` 返回该行；`ensure()` 用它确认这一行已经提交。
+
 ## 推荐公开路径
 
 ```python
@@ -175,7 +193,7 @@ with workspace.agent_session(db) as shell:
 
 ### 请求事务与落盘（0.2）
 
-- `ensure()` / `bootstrap_snapshot()` 之后请提交请求会话。后台落盘要看到 workspace 的行，一直都需要这一步；现在写进了文档，而且在 PostgreSQL 上，未提交的初始化只会让落盘延后（日志里有 `checkpoint postponed`），不再永久卡住 workspace。
+- （在 0.3.0 之后的那个版本之前，`ensure()` / `bootstrap_snapshot()` 之后必须提交请求会话，因为初始化是通过它写入的。现在初始化在自己的连接上提交，改为要求调用之前先提交 workspace 行：见靠近开头的那一节。）
 - （访问模式存在到 0.3.0 之后的那个版本为止。）切换访问模式不再通过请求会话写 workspace 行。在默认的 `sessionmaker`（`autoflush=True`）下，那次写入会变成请求事务里的一个行锁，随后落盘和请求互相等待。现在访问模式和其他变更一样由落盘持久化。如果你直接从数据库读 `metadata_json["virtual_access_mode"]`，它在 `flush()` 之后才是最新的。
 - 写入后的落盘排在 0.2 秒之后（`VFS_CHECKPOINT_DEBOUNCE_SECONDS`），不再立即执行。依赖"几毫秒内后台就存好"的代码应调用 `flush()`。
 
@@ -229,7 +247,7 @@ stop()
 
 后台落盘连续失败 `VFS_CHECKPOINT_MAX_FAILURES` 次（默认 5，按默认间隔约 4 秒）的 workspace 会进入死信：它的修改留在运行时镜像里，没有写进仓储，这期间它的 Redis 键不会过期。之后后台线程每 `VFS_CHECKPOINT_DEAD_LETTER_RETRY_SECONDS`（默认 60 秒）再试一次，成功后它就离开死信列表，所以会自行结束的故障不需要人工处理。设为 `0` 关闭自动重试。
 
-在 PostgreSQL 上，如果落盘失败只是因为被另一个未结束的事务挡住（请求还没提交的行，或它持有的行锁），这次失败不计数：在 `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS`（默认 600 秒）内每隔几秒重试一次，超过这段时间后的失败才开始计入上限。设为 `0` 则从第一次起就计数。
+在 PostgreSQL 上，如果落盘失败只是因为被另一个未结束事务的行锁挡住，这次失败不计数：在 `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS`（默认 600 秒）内每隔几秒重试一次，超过这段时间后的失败才开始计入上限。设为 `0` 则从第一次起就计数。
 
 ```python
 import iruka_vfs
@@ -275,4 +293,4 @@ for entry in iruka_vfs.list_dead_letter_workspaces():
 
 `NodeRepository` 新增 `bulk_create_nodes(db, *, tenant_key, workspace_id, payloads)`。内置的 SQLAlchemy、PostgreSQL 和内存仓储都已实现。宿主自带的仓储没有这个方法也能工作：`bootstrap_snapshot` 会退回到逐个调用 `create_node`。
 
-`NodeRepository` 可以提供 `restore_nodes(db, *, tenant_key, workspace_id, payloads)`，`SessionRepository` 可以提供 `restore_session(db, *, session_id, tenant_key, workspace_id, cwd_node_id)`。两者都按给定的 id 插入行（每个 payload 里的 `node_id`），父节点所在的调用先于子节点。它们用于把初始化被回滚、或创建者在提交前退出的 workspace 重新写入数据库（见 README 的"多个进程"）。SQLAlchemy 和 PostgreSQL 仓储已实现；仓储没有这两个方法时，这类 workspace 无法保存：`flush()` 返回 `False` 并在日志里说明原因。
+`NodeRepository` 的 `restore_nodes` 和 `SessionRepository` 的 `restore_session` 在 0.2.2 到 0.3.0 之间是可选方法，现在不再被调用：workspace 只在它的行提交之后才发布，没有需要重新写入的情况。

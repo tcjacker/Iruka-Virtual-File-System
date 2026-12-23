@@ -4,6 +4,7 @@ import json
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -12,6 +13,7 @@ from iruka_vfs.constants import (
     VFS_ACCESS_MODE_HOST,
     VFS_ROOT,
 )
+from iruka_vfs.errors import WorkspaceNotCommittedError
 from iruka_vfs.memory_cache import get_node_content, get_node_version
 from iruka_vfs.pathing import path_is_under, resolve_path
 from iruka_vfs.runtime.filesystem import (
@@ -76,14 +78,95 @@ def _assert_workspace_persistence_binding(db: Session | None, workspace: Any) ->
     return current_binding
 
 
+def _engine_of(db: Session | None):
+    """The engine behind the caller's session, or None when there is no database to talk to."""
+    if db is None or not hasattr(db, "get_bind"):
+        return None
+    bind = db.get_bind()
+    # A session bound to one connection: go to its engine, for a connection of our own.
+    return getattr(bind, "engine", bind)
+
+
 def _ensure_checkpoint_worker_for_db(db: Session | None) -> None:
     from iruka_vfs.mirror.checkpoint import ensure_workspace_checkpoint_worker
 
-    if db is None:
+    engine = _engine_of(db)
+    if engine is not None:
+        ensure_workspace_checkpoint_worker(engine, workspace_scope_for_db(db))
+
+
+@contextmanager
+def _setup_session(db: Session | None):
+    """A database session of the library's own for setting a workspace up.
+
+    The rows a mirror is built from are written and committed here, never through the
+    caller's session: a mirror must not exist before its rows are in the database for
+    everyone. Otherwise the background save, which has its own connection, would be writing
+    to rows it cannot see, and could not tell "not committed yet" from "rolled back" or
+    "the process is gone".
+
+    Yields the caller's session unchanged when there is no engine to connect to (the
+    repositories in use then keep nothing in a database). Rolls back if the block raises;
+    the block commits through ``_commit_setup``.
+    """
+    from iruka_vfs.mirror.checkpoint import _apply_db_lock_timeout, _blocked_by_open_transaction
+
+    engine = _engine_of(db)
+    if engine is None:
+        yield db
         return
-    bind = db.get_bind()
-    if bind is not None:
-        ensure_workspace_checkpoint_worker(bind, workspace_scope_for_db(db))
+    own = Session(bind=engine, expire_on_commit=False)
+    try:
+        # Bounded waits: a row the caller holds locked gives an error, not a hang with the
+        # workspace lock held.
+        _apply_db_lock_timeout(own)
+        yield own
+    except BaseException as exc:
+        own.rollback()
+        if _blocked_by_open_transaction(exc):
+            exc.add_note(
+                "a row of this workspace is locked by another transaction, most likely the request's own "
+                "(the workspace row was changed or selected FOR UPDATE and not committed). Commit before "
+                "ensure() / bootstrap_snapshot(); the wait is bounded by VFS_CHECKPOINT_DB_LOCK_TIMEOUT_MS"
+            )
+        raise
+    finally:
+        own.close()
+
+
+def _commit_setup(own, db) -> None:
+    if own is not db:
+        own.commit()
+
+
+def _require_committed_workspace(own, db, workspace: Any, tenant_key: str) -> None:
+    """Raise WorkspaceNotCommittedError when our own connection cannot see the workspace row."""
+    if own is db:
+        return
+    repository = _repositories().workspace
+    if getattr(repository, "creates_missing_workspace", False):
+        return  # these repositories keep the row themselves and add it on first use
+    if repository.get_workspace(own, int(workspace.id), tenant_key) is not None:
+        return
+    raise WorkspaceNotCommittedError(
+        f"workspace {int(workspace.id)} (tenant {tenant_key}) is not in the database yet: commit the "
+        "transaction that created the workspace row before ensure() / bootstrap_snapshot(). The "
+        "workspace is set up on a separate connection, which only sees committed rows"
+    )
+
+
+def _set_loaded_value(row: Any, name: str, value: Any) -> None:
+    """Give the caller's row object a value that is already in the database.
+
+    Through set_committed_value for an ORM object, so the caller's session does not write
+    the row again (and take a lock on it) at its next flush.
+    """
+    try:
+        from sqlalchemy.orm.attributes import set_committed_value
+
+        set_committed_value(row, name, value)
+    except Exception:
+        setattr(row, name, value)
 
 
 def ensure_virtual_workspace(
@@ -113,29 +196,32 @@ def ensure_virtual_workspace(
             if live is not None:
                 return live
 
-            root = get_or_create_root(db, workspace.id)
-            get_or_create_child_dir(db, workspace.id, root.id, "workspace")
+            with _setup_session(db) as own:
+                _require_committed_workspace(own, db, workspace, tenant_key)
+                root = get_or_create_root(own, workspace.id)
+                get_or_create_child_dir(own, workspace.id, root.id, "workspace")
 
-            for path, content in workspace_seed.workspace_files.items():
-                seed_workspace_file(
+                for path, content in workspace_seed.workspace_files.items():
+                    seed_workspace_file(
+                        own,
+                        workspace.id,
+                        path,
+                        content,
+                        op="sync_from_workspace_files",
+                        overwrite_existing=False,
+                    )
+                    _keep_bootstrap_lock(int(workspace.id), tenant_key, scope_key)
+
+                return _finalize_workspace_bootstrap(
+                    own,
                     db,
-                    workspace.id,
-                    path,
-                    content,
-                    op="sync_from_workspace_files",
-                    overwrite_existing=False,
+                    workspace,
+                    workspace_seed,
+                    tenant_key=tenant_key,
+                    scope_key=scope_key,
+                    persistence_binding=persistence_binding,
+                    include_tree=include_tree,
                 )
-                _keep_bootstrap_lock(int(workspace.id), tenant_key, scope_key)
-
-            return _finalize_workspace_bootstrap(
-                db,
-                workspace,
-                workspace_seed,
-                tenant_key=tenant_key,
-                scope_key=scope_key,
-                persistence_binding=persistence_binding,
-                include_tree=include_tree,
-            )
     finally:
         set_active_workspace_tenant(None)
         set_active_workspace_scope(None)
@@ -152,51 +238,14 @@ def _use_live_mirror(
         # The mirror is live in the state store but this process has not seen it: another
         # process created it, or this one restarted. The store is the source of truth and
         # may hold changes the repository does not have yet, so use it as it is. Building
-        # a new mirror from the repository here would overwrite those changes and the
-        # access mode.
+        # a new mirror from the repository here would overwrite those changes.
         cached = {"workspace_id": workspace.id, "session_id": int(mirror.session_id)}
         set_cached_workspace_state(scope_key, workspace.id, cached)
-        _queue_restore_if_rows_lost(db, mirror)
     if not (cached and mirror):
         return None
     if include_tree:
         cached["tree"] = render_virtual_tree(db, workspace.id)
     return cached
-
-
-def _name_bootstrap_owner(mirror) -> None:
-    """Record which process built the mirror, while its rows may still be uncommitted."""
-    from iruka_vfs import runtime_state
-    from iruka_vfs.mirror.checkpoint import announce_process_alive
-
-    mirror.bootstrap_owner = runtime_state.process_id
-    announce_process_alive()
-
-
-def _queue_restore_if_rows_lost(db: Session, peek) -> None:
-    """A mirror whose creator died before committing has nothing behind it in the database.
-
-    With changes pending, the next checkpoint finds that out and writes the rows again.
-    Without any, no checkpoint would ever run, so mark the mirror as having work to do.
-    """
-    from iruka_vfs.mirror.checkpoint import bootstrap_rows_lost
-    from iruka_vfs.mirror.mutation import mutate_workspace_mirror
-    from iruka_vfs.service_ops.state import get_workspace_state_store
-
-    if peek.dirty or not bootstrap_rows_lost(db, _repositories(), get_workspace_state_store(), peek):
-        return
-
-    def mark(mirror):
-        mirror.dirty_workspace_metadata = True
-        return None, True
-
-    mutate_workspace_mirror(
-        int(peek.ref.workspace_id),
-        tenant_key=peek.ref.tenant_key,
-        scope_key=peek.ref.scope_key,
-        mutate=mark,
-        metadata_only=True,
-    )
 
 
 def _bootstrap_ref_key(workspace_id: int, tenant_key: str, scope_key: str):
@@ -257,7 +306,8 @@ def _keep_bootstrap_lock(workspace_id: int, tenant_key: str, scope_key: str) -> 
 
 
 def _finalize_workspace_bootstrap(
-    db: Session,
+    own: Session,
+    db: Session | None,
     workspace: Any,
     workspace_seed: WorkspaceSeed,
     *,
@@ -266,7 +316,12 @@ def _finalize_workspace_bootstrap(
     persistence_binding: str,
     include_tree: bool,
 ) -> dict[str, Any]:
-    """Persist workspace metadata, open the shell session, and publish the mirror."""
+    """Write the metadata and the shell session, commit, and only then publish the mirror.
+
+    ``own`` is the session of ``_setup_session``; ``db`` is the caller's and is not written
+    to. A crash between the commit and the publish leaves rows without a mirror, which the
+    next ensure() builds from them. The other order would leave a mirror without rows.
+    """
     metadata = dict(workspace.metadata_json or {})
     metadata["tenant_id"] = tenant_key
     metadata["virtual_writable_roots"] = [VFS_ROOT]
@@ -281,27 +336,29 @@ def _finalize_workspace_bootstrap(
     metadata.update(workspace_seed.metadata)
     if workspace.metadata_json != metadata or str(getattr(workspace, "tenant_id", "") or "") != tenant_key:
         _repositories().workspace.update_workspace_metadata(
-            db,
+            own,
             workspace_id=int(workspace.id),
             tenant_key=tenant_key,
             metadata_json=metadata,
         )
-        workspace.metadata_json = dict(metadata)
-        if hasattr(workspace, "tenant_id"):
-            workspace.tenant_id = tenant_key
 
-    session = get_or_create_session(db, workspace.id)
-    mirror = build_workspace_mirror(db, workspace, session=session)
+    session = get_or_create_session(own, workspace.id)
+    mirror = build_workspace_mirror(own, workspace, session=session)
+    mirror.scope_key = scope_key
+    session_id = int(session.id)
+    _commit_setup(own, db)
+    _set_loaded_value(workspace, "metadata_json", dict(metadata))
+    if hasattr(workspace, "tenant_id"):
+        _set_loaded_value(workspace, "tenant_id", tenant_key)
     _keep_bootstrap_lock(int(workspace.id), tenant_key, scope_key)
-    _name_bootstrap_owner(mirror)
     set_workspace_mirror(mirror)
     snapshot = {
         "workspace_id": workspace.id,
-        "session_id": session.id,
+        "session_id": session_id,
     }
     set_cached_workspace_state(scope_key, workspace.id, snapshot)
     if include_tree:
-        snapshot["tree"] = render_virtual_tree(db, workspace.id)
+        snapshot["tree"] = render_virtual_tree(own, workspace.id)
     return snapshot
 
 
@@ -439,16 +496,17 @@ def bootstrap_workspace_snapshot(
     set_active_workspace_tenant(tenant_key)
     set_active_workspace_scope(scope_key)
     try:
-        def has_nodes() -> bool:
+        def has_nodes(session) -> bool:
             if peek_workspace(workspace.id, tenant_key=tenant_key, scope_key=scope_key) is not None:
                 return True
-            return _repositories().node.get_root(db, int(workspace.id), tenant_key) is not None
+            return _repositories().node.get_root(session, int(workspace.id), tenant_key) is not None
 
-        if not has_nodes():
-            with _workspace_bootstrap_lock(int(workspace.id), tenant_key, scope_key):
-                if not has_nodes():  # nobody built it while this caller waited for the lock
+        if not has_nodes(db):
+            with _workspace_bootstrap_lock(int(workspace.id), tenant_key, scope_key), _setup_session(db) as own:
+                _require_committed_workspace(own, db, workspace, tenant_key)
+                if not has_nodes(own):  # nobody built it while this caller waited for the lock
                     _bulk_insert_bootstrap_nodes(
-                        db,
+                        own,
                         workspace_id=int(workspace.id),
                         tenant_key=tenant_key,
                         plan=plan_workspace_snapshot(workspace_seed),
@@ -456,6 +514,7 @@ def bootstrap_workspace_snapshot(
                         after_batch=lambda: _keep_bootstrap_lock(int(workspace.id), tenant_key, scope_key),
                     )
                     return _finalize_workspace_bootstrap(
+                        own,
                         db,
                         workspace,
                         workspace_seed,
@@ -505,8 +564,15 @@ def refresh_virtual_workspace(
                 scope_key=scope_key,
             )
             clear_cached_workspace_state(scope_key, int(workspace.id))
-            session = get_or_create_session(db, int(workspace.id))
-            mirror = build_workspace_mirror(db, workspace, session=session)
+            # Rows first, mirror second, as in ensure(): the session row is committed on a
+            # connection of our own before a mirror names it.
+            with _setup_session(db) as own:
+                _require_committed_workspace(own, db, workspace, tenant_key)
+                session = get_or_create_session(own, int(workspace.id))
+                mirror = build_workspace_mirror(own, workspace, session=session)
+                mirror.scope_key = scope_key
+                session = SimpleNamespace(id=int(session.id))
+                _commit_setup(own, db)
             set_workspace_mirror(mirror)
         else:
             mirror = build_workspace_mirror(db, workspace, session=session)

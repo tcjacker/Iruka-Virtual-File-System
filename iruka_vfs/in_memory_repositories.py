@@ -60,6 +60,8 @@ class _InMemoryRepoState:
 class InMemoryWorkspaceRepository:
     AgentWorkspace: type[Any]
     state: _InMemoryRepoState
+    # There is no workspace row a host has to commit first: update_workspace_metadata adds it.
+    creates_missing_workspace = True
 
     def get_workspace(self, db, workspace_id: int, tenant_key: str) -> Any | None:
         return self.state.workspaces.get((tenant_key, int(workspace_id)))

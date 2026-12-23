@@ -67,35 +67,6 @@ class SQLAlchemyNodeRepository:
         db.flush()
         return node
 
-    def restore_nodes(
-        self,
-        db: Session,
-        *,
-        tenant_key: str,
-        workspace_id: int,
-        payloads: list[dict[str, Any]],
-    ) -> None:
-        """Insert nodes under the ids they already have (``node_id`` in each payload).
-
-        For a workspace whose rows were lost with an uncommitted transaction while its
-        mirror lived on. Parents must be in the table, or earlier in ``payloads`` of an
-        earlier call.
-        """
-        db.add_all(
-            self.VirtualFileNode(
-                id=int(payload["node_id"]),
-                tenant_id=tenant_key,
-                workspace_id=workspace_id,
-                parent_id=payload["parent_id"],
-                name=payload["name"],
-                node_type=payload["node_type"],
-                content_text=payload["content_text"],
-                version_no=payload["version_no"],
-            )
-            for payload in payloads
-        )
-        db.flush()
-
     def bulk_create_nodes(
         self,
         db: Session,

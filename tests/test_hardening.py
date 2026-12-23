@@ -151,11 +151,11 @@ class BlockedCheckpointTest(_converged.ConvergedApiTestBase):
 
     def _blocked_error(self):
         class _Driver(Exception):
-            sqlstate = "23503"  # the parent row is not visible yet: its transaction has not committed
+            sqlstate = "55P03"  # a request holds a lock on the row and the wait ran out
 
-        from sqlalchemy.exc import IntegrityError
+        from sqlalchemy.exc import OperationalError
 
-        return IntegrityError("INSERT INTO virtual_file_nodes ...", {}, _Driver("not present in table"))
+        return OperationalError("UPDATE virtual_file_nodes ...", {}, _Driver("lock timeout"))
 
     def _failing_flush(self, handle, error):
         from iruka_vfs.mirror import checkpoint
@@ -528,8 +528,8 @@ class TwoDatabasesTest(unittest.TestCase):
             second.close(second_db)
 
 
-class SetupLostBeforeCommitTest(unittest.TestCase):
-    """A workspace whose creator ended before committing, and a process that only saves."""
+class SetupIsCommittedTest(unittest.TestCase):
+    """A mirror is published only after its rows are committed on a connection of our own."""
 
     def setUp(self) -> None:
         _persistent_harness.WorkspaceRefreshTest.setUp(self)
@@ -537,32 +537,16 @@ class SetupLostBeforeCommitTest(unittest.TestCase):
     def tearDown(self) -> None:
         _persistent_harness.WorkspaceRefreshTest.tearDown(self)
 
-    def _uncommitted_workspace(self, db, workspace_id: int):
+    def _workspace(self, db, workspace_id: int):
         from iruka_vfs.service_ops.state import get_workspace_state_store
 
         row = VFSWorkspace(
-            id=workspace_id, tenant_id="test-tenant", runtime_key=f"runtime:lost-{workspace_id}", metadata_json={}
+            id=workspace_id, tenant_id="test-tenant", runtime_key=f"runtime:setup-{workspace_id}", metadata_json={}
         )
         db.add(row)
         db.commit()
         handle = _handle(workspace_id, {"/workspace/files/demo.txt": "hello", "/workspace/docs/a.md": "a"}, row=row)
-        handle.ensure(db, include_tree=False)
-        return handle, get_workspace_state_store()
-
-    def _creator_is_gone(self, store) -> None:
-        patcher = patch.object(type(store), "process_alive", lambda self, process_id: False)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    @staticmethod
-    def _owned_by_another_process(workspace_id: int) -> None:
-        from iruka_vfs.mirror.mutation import mutate_workspace_mirror
-
-        def rename(mirror):
-            mirror.bootstrap_owner = "another-process"
-            return None, True
-
-        mutate_workspace_mirror(workspace_id, tenant_key="test-tenant", mutate=rename, metadata_only=True)
+        return handle, row, get_workspace_state_store()
 
     def _rows(self, db, workspace_id: int):
         db.rollback()
@@ -570,171 +554,161 @@ class SetupLostBeforeCommitTest(unittest.TestCase):
         files = {row.name: row.content_text for row in rows if row.node_type == "file"}
         return files, [row for row in rows if row.parent_id is None]
 
-    def test_rows_lost_with_their_creator_are_written_again(self) -> None:
-        from iruka_vfs import runtime_state
+    def test_setup_outlives_a_rollback_of_the_request(self) -> None:
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+        with self.SessionLocal() as db:
+            handle, _row, _store = self._workspace(db, 31)
+            handle.ensure(db, include_tree=False)
+            db.rollback()  # the request fails after setting the workspace up
+            files, roots = self._rows(db, 31)
+            self.assertEqual(files, {"demo.txt": "hello", "a.md": "a"})
+            self.assertEqual(len(roots), 1)
+            handle.write(db, "/workspace/files/demo.txt", "changed")
+            self.assertTrue(handle.flush())
+            self.assertEqual(self._rows(db, 31)[0]["demo.txt"], "changed")
+
+    def test_setup_does_not_touch_the_request_session(self) -> None:
+        with self.SessionLocal() as db:
+            handle, row, _store = self._workspace(db, 32)
+            handle.ensure(db, include_tree=False)
+            # The row object knows the metadata, and the session has nothing to write for it:
+            # a pending UPDATE here would become a row lock in the request's transaction.
+            self.assertTrue(row.metadata_json["virtual_workspace_ready"])
+            self.assertEqual((list(db.new), list(db.dirty)), ([], []))
+
+    def test_a_crash_between_commit_and_publish_leaves_rows_the_next_ensure_builds_on(self) -> None:
+        from iruka_vfs.service_ops import bootstrap
+        from iruka_vfs.sqlalchemy_models import VFSShellSession
+
+        with self.SessionLocal() as db:
+            handle, _row, store = self._workspace(db, 33)
+            with patch.object(bootstrap, "set_workspace_mirror", side_effect=RuntimeError("process killed")):
+                with self.assertRaisesRegex(RuntimeError, "process killed"):
+                    handle.ensure(db, include_tree=False)
+            self.assertIsNone(store.peek_workspace(33, tenant_key="test-tenant"))
+            self.assertEqual(len(self._rows(db, 33)[1]), 1)  # committed before the publish was tried
+
+            handle.ensure(db, include_tree=False)
+            files, roots = self._rows(db, 33)
+            self.assertEqual((files, len(roots)), ({"demo.txt": "hello", "a.md": "a"}, 1))
+            sessions = list(db.scalars(select(VFSShellSession).where(VFSShellSession.workspace_id == 33)))
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(store.peek_workspace(33, tenant_key="test-tenant").session_id, sessions[0].id)
+
+    def test_a_failed_setup_leaves_nothing_behind(self) -> None:
+        from iruka_vfs.service_ops import bootstrap
+
+        with self.SessionLocal() as db:
+            handle, _row, store = self._workspace(db, 34)
+            with patch.object(bootstrap, "get_or_create_session", side_effect=RuntimeError("no session")):
+                with self.assertRaisesRegex(RuntimeError, "no session"):
+                    handle.ensure(db, include_tree=False)
+            self.assertIsNone(store.peek_workspace(34, tenant_key="test-tenant"))
+            self.assertEqual(self._rows(db, 34), ({}, []))
+
+    def test_a_mirror_whose_rows_were_deleted_is_not_reported_as_saved(self) -> None:
+        from sqlalchemy import delete
+
         from iruka_vfs.sqlalchemy_models import VFSShellSession
 
         stack = without_background_checkpoints(self.SessionLocal)
         self.addCleanup(stack.close)
         with self.SessionLocal() as db:
-            handle, store = self._uncommitted_workspace(db, 31)
+            handle, _row, store = self._workspace(db, 35)
+            handle.ensure(db, include_tree=False)
             handle.write(db, "/workspace/files/demo.txt", "changed")
-            handle.write(db, "/workspace/files/new.txt", "new")
-            before = store.peek_workspace(31, tenant_key="test-tenant")
-            self.assertEqual(before.bootstrap_owner, runtime_state.process_id)
-            db.rollback()  # the request that set the workspace up never committed
-            self.assertEqual(self._rows(db, 31), ({}, []))
-
-            self._owned_by_another_process(31)
-            self._creator_is_gone(store)
-            with self.assertLogs("iruka_vfs.mirror.checkpoint", level="WARNING") as logs:
-                self.assertTrue(handle.flush())
-            self.assertIn("ended before committing", logs.output[0])
-            files, roots = self._rows(db, 31)
-            self.assertEqual(files, {"demo.txt": "changed", "a.md": "a", "new.txt": "new"})
-            self.assertEqual(len(roots), 1)
-            sessions = [row.id for row in db.scalars(select(VFSShellSession).where(VFSShellSession.workspace_id == 31))]
-            self.assertEqual(sessions, [before.session_id])  # the id every process already uses
-            after = store.peek_workspace(31, tenant_key="test-tenant")
-            self.assertEqual((after.bootstrap_owner, after.dirty), ("", False))
-            # From here on it is an ordinary workspace.
-            handle.write(db, "/workspace/files/demo.txt", "later")
-            self.assertTrue(handle.flush())
-            self.assertEqual(self._rows(db, 31)[0]["demo.txt"], "later")
-
-    def test_a_creator_that_is_alive_keeps_its_rows_to_itself(self) -> None:
-        from iruka_vfs.mirror import checkpoint
-
-        with self.SessionLocal() as db:
-            handle, store = self._uncommitted_workspace(db, 32)
-            mirror = store.get_workspace_mirror(32, tenant_key="test-tenant")
-            repositories = checkpoint.resolve_vfs_repositories()
-            db.rollback()
-            # Built by this process: it may still commit, so nothing is inserted behind its back.
-            with self.assertRaises(checkpoint.SetupNotCommitted):
-                checkpoint._restore_missing_rows(db, repositories, store, mirror)
-            # Built by another process that still reports in: the same.
-            mirror.bootstrap_owner = "another-process"
-            with self.assertRaises(checkpoint.SetupNotCommitted):
-                checkpoint._restore_missing_rows(db, repositories, store, mirror)
-            self.assertEqual(self._rows(db, 32), ({}, []))
-            handle.close(db)
-
-    def test_a_save_is_not_reported_while_the_setup_rows_are_missing(self) -> None:
-        """The creator is alive but its transaction was rolled back.
-
-        Updating rows that are not there changes nothing and raises nothing, so the flush
-        used to return True and mark the mirror clean with an empty database behind it.
-        """
-        from iruka_vfs import constants
-
-        stack = without_background_checkpoints(self.SessionLocal)
-        self.addCleanup(stack.close)
-        with self.SessionLocal() as db:
-            handle, store = self._uncommitted_workspace(db, 36)
-            handle.write(db, "/workspace/files/demo.txt", "changed")  # an existing file: UPDATE only
-            db.rollback()  # the request failed; this process lives on
-
-            with self.assertLogs("iruka_vfs", level="WARNING") as logs:
-                self.assertFalse(handle.flush())
-            self.assertIn("has not been committed", "\n".join(logs.output))
-            self.assertTrue(store.peek_workspace(36, tenant_key="test-tenant").dirty)
-            self.assertEqual(self._rows(db, 36), ({}, []))
-            self.assertFalse(handle.flush())  # still within the grace period
-            self.assertEqual(iruka_vfs.list_dead_letter_workspaces(), [])
-
-            # Once the rows have been missing for longer than a request can take, they are
-            # written again, whether or not the process that made them is still running.
-            with patch.object(constants, "VFS_SETUP_COMMIT_GRACE_SECONDS", 0.0):
-                with self.assertLogs("iruka_vfs.mirror.checkpoint", level="WARNING") as logs:
-                    self.assertTrue(handle.flush())
-            self.assertIn("rolled back", logs.output[0])
-            files, roots = self._rows(db, 36)
-            self.assertEqual(files, {"demo.txt": "changed", "a.md": "a"})
-            self.assertEqual(len(roots), 1)
-            after = store.peek_workspace(36, tenant_key="test-tenant")
-            self.assertEqual((after.bootstrap_owner, after.dirty), ("", False))
-            handle.write(db, "/workspace/files/demo.txt", "later")
-            self.assertTrue(handle.flush())
-            self.assertEqual(self._rows(db, 36)[0]["demo.txt"], "later")
-
-    def test_repositories_that_cannot_restore_do_not_report_a_save_either(self) -> None:
-        from iruka_vfs.mirror import checkpoint
-
-        stack = without_background_checkpoints(self.SessionLocal)
-        self.addCleanup(stack.close)
-        with self.SessionLocal() as db:
-            handle, store = self._uncommitted_workspace(db, 37)
-            handle.write(db, "/workspace/files/demo.txt", "changed")
-            db.rollback()
-            repositories = checkpoint.resolve_vfs_repositories()
-            with patch.object(type(repositories.node), "restore_nodes", None):
-                with self.assertLogs("iruka_vfs", level="WARNING"):
-                    self.assertFalse(handle.flush())
-            self.assertTrue(store.peek_workspace(37, tenant_key="test-tenant").dirty)
-
-    def test_setup_that_was_committed_is_confirmed_by_the_first_checkpoint(self) -> None:
-        stack = without_background_checkpoints(self.SessionLocal)
-        self.addCleanup(stack.close)
-        with self.SessionLocal() as db:
-            handle, store = self._uncommitted_workspace(db, 33)
+            db.execute(delete(VFSShellCommand))
+            db.execute(delete(VFSShellSession).where(VFSShellSession.workspace_id == 35))
+            db.execute(delete(VFSFileNode).where(VFSFileNode.workspace_id == 35, VFSFileNode.node_type == "file"))
+            db.execute(delete(VFSFileNode).where(VFSFileNode.workspace_id == 35, VFSFileNode.name != ""))
+            db.execute(delete(VFSFileNode).where(VFSFileNode.workspace_id == 35))
             db.commit()
-            self._owned_by_another_process(33)
-            self._creator_is_gone(store)
-            handle.write(db, "/workspace/files/demo.txt", "changed")
-            self.assertTrue(handle.flush())
-            files, roots = self._rows(db, 33)
-            self.assertEqual((files, len(roots)), ({"demo.txt": "changed", "a.md": "a"}, 1))
-            self.assertEqual(store.peek_workspace(33, tenant_key="test-tenant").bootstrap_owner, "")
 
-    def test_taking_over_an_unchanged_workspace_whose_rows_were_lost_saves_it(self) -> None:
-        from iruka_vfs.service_ops import state
+            with self.assertLogs("iruka_vfs.mirror.checkpoint", level="ERROR") as logs:
+                self.assertFalse(handle.flush())
+            self.assertIn("neither its shell session nor its root directory", logs.output[0])
+            peek = store.peek_workspace(35, tenant_key="test-tenant")
+            self.assertTrue(peek.dirty)
+            self.assertEqual(store.get_error_payload(peek.ref)["error_type"], "WorkspaceRowsMissing")
+            self.assertEqual(self._rows(db, 35), ({}, []))  # and nothing half-written
+
+
+class UncommittedWorkspaceRowTest(unittest.TestCase):
+    """Two real connections (a SQLite file): the setup connection cannot see an uncommitted row."""
+
+    def setUp(self) -> None:
+        _persistent_harness.WorkspaceRefreshTest.setUp(self)
+        self.engine.dispose()
+        self._directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self._directory.cleanup)
+        self.engine = create_engine(f"sqlite+pysqlite:///{self._directory.name}/vfs.db", future=True)
+        enforce_foreign_keys(self.engine)
+        Base.metadata.create_all(bind=self.engine)
+        self.SessionLocal = sessionmaker(bind=self.engine, autoflush=False, autocommit=False, class_=Session)
+
+    def tearDown(self) -> None:
+        _persistent_harness.WorkspaceRefreshTest.tearDown(self)
+
+    def test_ensure_refuses_a_workspace_row_that_is_not_committed(self) -> None:
+        from iruka_vfs.service_ops.state import get_workspace_state_store
 
         stack = without_background_checkpoints(self.SessionLocal)
         self.addCleanup(stack.close)
         with self.SessionLocal() as db:
-            handle, store = self._uncommitted_workspace(db, 34)
-            db.rollback()
-            self._owned_by_another_process(34)
-            self._creator_is_gone(store)
-            # Nothing is unsaved in the mirror, so no checkpoint would ever look at it.
-            self.assertFalse(store.peek_workspace(34, tenant_key="test-tenant").dirty)
-            with state._workspace_cache_lock:
-                state._workspace_cache.clear()
-            other = _handle(34, {"/workspace/files/demo.txt": "hello", "/workspace/docs/a.md": "a"}, row=handle.workspace)
-            other.ensure(db, include_tree=False)
-            self.assertTrue(store.peek_workspace(34, tenant_key="test-tenant").dirty)
-            with self.assertLogs("iruka_vfs.mirror.checkpoint", level="WARNING"):
-                self.assertTrue(other.flush())
-            self.assertEqual(self._rows(db, 34)[0], {"demo.txt": "hello", "a.md": "a"})
+            row = VFSWorkspace(id=41, tenant_id="test-tenant", runtime_key="runtime:uncommitted-41", metadata_json={})
+            db.add(row)
+            db.flush()
+            handle = _handle(41, row=row)
+            for setup in (handle.ensure, handle.bootstrap_snapshot):
+                with self.assertRaisesRegex(iruka_vfs.WorkspaceNotCommittedError, "commit the transaction"):
+                    setup(db, include_tree=False)
+            self.assertIsNone(get_workspace_state_store().peek_workspace(41, tenant_key="test-tenant"))
 
-    def test_flush_takes_the_session_in_a_process_that_never_called_ensure(self) -> None:
-        from iruka_vfs import runtime_state
-
-        with self.SessionLocal() as db:
-            handle, store = self._uncommitted_workspace(db, 35)
             db.commit()
+            handle.ensure(db, include_tree=False)
+            db.rollback()
+            self.assertEqual(handle.read_file(db, "/workspace/files/demo.txt"), "hello")
+            handle.write(db, "/workspace/files/demo.txt", "changed")
             self.assertTrue(handle.flush())
-            handle.write(db, "/workspace/files/demo.txt", "unsaved")
-            # What a process that only saves looks like: no database registered for any scope
-            # (every call that takes a session registers its database).
-            makers = dict(runtime_state.workspace_checkpoint_session_makers)
-            default = runtime_state.workspace_checkpoint_session_maker
-            runtime_state.workspace_checkpoint_session_makers.clear()
-            runtime_state.workspace_checkpoint_session_maker = None
+        with self.SessionLocal() as other:
+            names = {row.name: row.content_text for row in other.scalars(select(VFSFileNode))}
+            self.assertEqual(names["demo.txt"], "changed")
 
-            def restore() -> None:
-                runtime_state.workspace_checkpoint_session_makers.update(makers)
-                runtime_state.workspace_checkpoint_session_maker = default
 
-            self.addCleanup(restore)
-            with self.assertLogs("iruka_vfs.service_ops.file_api", level="WARNING") as logs:
-                self.assertFalse(handle.flush())
-            self.assertIn("workspace.flush(db)", logs.output[0])
-            self.assertEqual(self._rows(db, 35)[0]["demo.txt"], "hello")
-            self.assertTrue(handle.flush(db))
-            self.assertEqual(self._rows(db, 35)[0]["demo.txt"], "unsaved")
-            handle.close(db)
+    def test_callers_that_set_one_workspace_up_at_once_do_it_once(self) -> None:
+        import threading
+
+        from iruka_vfs.sqlalchemy_models import VFSShellSession
+
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+        with self.SessionLocal() as db:
+            db.add(VFSWorkspace(id=42, tenant_id="test-tenant", runtime_key="runtime:hardening-42", metadata_json={}))
+            db.commit()
+        failures: list[BaseException] = []
+        start = threading.Barrier(4)
+
+        def caller() -> None:
+            try:
+                with self.SessionLocal() as db:
+                    handle = _handle(42, row=db.get(VFSWorkspace, 42))
+                    db.rollback()  # no transaction of this request is open while it waits
+                    start.wait(5)
+                    handle.ensure(db, include_tree=False)
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                failures.append(exc)
+
+        threads = [threading.Thread(target=caller) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(failures, [])
+        with self.SessionLocal() as db:
+            nodes = list(db.scalars(select(VFSFileNode).where(VFSFileNode.workspace_id == 42)))
+            self.assertEqual(sorted(node.name for node in nodes), ["", "demo.txt", "files", "workspace"])
+            self.assertEqual(len(list(db.scalars(select(VFSShellSession).where(VFSShellSession.workspace_id == 42)))), 1)
 
 
 class TreeCycleTest(_converged.ConvergedApiTestBase):
@@ -802,19 +776,12 @@ class CommandLogWorkerTest(_converged.ConvergedApiTestBase):
         self.assertEqual(len(log_workers()), 1)
 
 
-class _FailingOnMissingSession:
-    """A command-log repository that fails like PostgreSQL on a session nobody committed."""
-
-    def __init__(self, missing: set[int]) -> None:
-        self.missing = missing
-        self.written: list[dict] = []
+class _RecordingLogs:
+    def __init__(self) -> None:
+        self.written: list = []
         self.command_log = self
 
     def bulk_insert_command_logs(self, db, payloads) -> None:
-        if any(payload["session_id"] in self.missing for payload in payloads):
-            error = RuntimeError("violates foreign key constraint")
-            error.orig = type("Orig", (), {"sqlstate": "23503"})()
-            raise error
         self.written.extend(payloads)
 
 
@@ -826,8 +793,8 @@ class _NoSession:
         pass
 
 
-class CommandLogBeforeCommitTest(unittest.TestCase):
-    """Logs of commands run before the setup commit wait for the session row."""
+class CommandLogFailureTest(unittest.TestCase):
+    """A batch of command logs that cannot be written is dropped; the worker goes on."""
 
     def _start_worker(self, repositories):
         import queue
@@ -867,45 +834,22 @@ class CommandLogBeforeCommitTest(unittest.TestCase):
             time.sleep(0.01)
         return condition()
 
-    def test_a_log_waits_for_its_session_and_the_others_are_written(self) -> None:
-        repositories = _FailingOnMissingSession({7})
-        log_queue = self._start_worker(repositories)
-        log_queue.put(("", {"session_id": 7, "raw_cmd": "early"}))
-        log_queue.put(("", {"session_id": 8, "raw_cmd": "other"}))
-        self.assertTrue(self._wait_for(lambda: len(repositories.written) == 1))
-        self.assertEqual(repositories.written[0]["raw_cmd"], "other")
-        time.sleep(0.1)  # several more tries, all failing
-        self.assertEqual(len(repositories.written), 1)
-
-        repositories.missing.clear()  # the request committed
-        self.assertTrue(self._wait_for(lambda: len(repositories.written) == 2))
-        self.assertEqual(repositories.written[1]["raw_cmd"], "early")
-
-    def test_a_log_whose_session_never_arrives_is_dropped_with_a_warning(self) -> None:
-        repositories = _FailingOnMissingSession({7})
-        with patch.object(constants, "VFS_COMMAND_LOG_RETRY_SECONDS", 0.1):
-            with self.assertLogs("iruka_vfs.service_ops.state", level="WARNING") as logs:
-                log_queue = self._start_worker(repositories)
-                log_queue.put(("", {"session_id": 7, "raw_cmd": "early"}))
-                self.assertTrue(self._wait_for(lambda: bool(logs.output)))
-        self.assertIn("shell session is not in the database", logs.output[0])
-        repositories.missing.clear()
-        time.sleep(0.1)
-        self.assertEqual(repositories.written, [])
-
-    def test_another_failure_is_not_retried(self) -> None:
-        class Broken(_FailingOnMissingSession):
+    def test_a_failed_batch_is_dropped_and_the_next_one_is_written(self) -> None:
+        class Broken(_RecordingLogs):
             def bulk_insert_command_logs(self, db, payloads) -> None:
                 self.written.append("tried")
-                raise RuntimeError("disk full")
+                if len(self.written) == 1:
+                    raise RuntimeError("disk full")
 
-        repositories = Broken(set())
+        repositories = Broken()
         with self.assertLogs("iruka_vfs.service_ops.state", level="WARNING") as logs:
             log_queue = self._start_worker(repositories)
             log_queue.put(("", {"session_id": 7, "raw_cmd": "x"}))
             self.assertTrue(self._wait_for(lambda: bool(logs.output)))
             time.sleep(0.1)
-        self.assertEqual(repositories.written, ["tried"])
+            self.assertEqual(repositories.written, ["tried"])
+            log_queue.put(("", {"session_id": 7, "raw_cmd": "y"}))
+            self.assertTrue(self._wait_for(lambda: len(repositories.written) == 2))
         self.assertIn("disk full", logs.output[0])
 
 

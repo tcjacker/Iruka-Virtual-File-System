@@ -43,28 +43,6 @@ class SQLAlchemySessionRepository:
         db.flush()
         return session
 
-    def restore_session(
-        self,
-        db: Session,
-        *,
-        session_id: int,
-        tenant_key: str,
-        workspace_id: int,
-        cwd_node_id: int,
-    ) -> Any:
-        """Insert the shell session under the id it already has (see restore_nodes)."""
-        session = self.VirtualShellSession(
-            id=int(session_id),
-            tenant_id=tenant_key,
-            workspace_id=workspace_id,
-            cwd_node_id=cwd_node_id,
-            env_json={"PWD": "/workspace"},
-            status="active",
-        )
-        db.add(session)
-        db.flush()
-        return session
-
     def update_session_cwd(
         self,
         db: Session,

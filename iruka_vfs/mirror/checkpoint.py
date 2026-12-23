@@ -19,6 +19,7 @@ from iruka_vfs.constants import (
     VFS_CHECKPOINT_RETRY_MAX_SECONDS,
 )
 from iruka_vfs.dependency_resolution import resolve_vfs_repositories
+from iruka_vfs.errors import WorkspaceRowsMissing
 from iruka_vfs.limits import shorten_for_log
 from iruka_vfs.models import WorkspaceMirror
 from iruka_vfs.service_ops.state import get_workspace_state_store
@@ -99,8 +100,8 @@ def _record_checkpoint_failure(workspace_ref, *, reason: str, error_payload: dic
 def _blocked_retry_delay_seconds(error_payload: dict[str, object] | None) -> float | None:
     """Delay before retrying a checkpoint that another open transaction blocked, or None.
 
-    A request that has not committed its bootstrap yet, or that holds a row lock, is not a
-    fault of the workspace: it clears as soon as that request commits. Such failures are
+    A request that holds a lock on one of the rows is not a fault of the workspace: it
+    clears as soon as that request commits. Such failures are
     retried without counting towards the dead-letter limit, for a bounded time, so that a
     transaction that never ends is still reported.
     """
@@ -301,145 +302,19 @@ def _confirm_flushed_snapshot_locked(
     current.nodes_snapshot_stale = True
 
 
-def announce_process_alive(store=None) -> None:
-    """Tell the state store this process is alive (see WorkspaceMirror.bootstrap_owner)."""
-    from iruka_vfs import constants
-
-    touch = getattr(store or get_workspace_state_store(), "touch_process", None)
-    if touch is None:
-        return
-    try:
-        touch(runtime_state.process_id, max(float(constants.VFS_PROCESS_HEARTBEAT_SECONDS), 1.0) * 3)
-    except Exception:
-        logger.exception("could not record that this process is alive")
-
-
-class SetupNotCommitted(RuntimeError):
-    """The rows a mirror was built from are not in the database (yet).
-
-    Nothing can be written for such a workspace: an UPDATE of a row that is not there changes
-    nothing and reports no error, which would pass for a successful save.
-    """
-
-
-def _setup_rows_missing(db, repositories, mirror) -> bool:
-    tenant_key = str(getattr(mirror, "tenant_key", None) or mirror.ref.tenant_key)
-    workspace_id = int(getattr(mirror, "workspace_id", None) or mirror.ref.workspace_id)
-    if repositories.session.get_active_session(db, workspace_id, tenant_key) is not None:
-        return False
-    return repositories.node.get_root(db, workspace_id, tenant_key) is None
-
-
-def bootstrap_rows_lost(db, repositories, store, mirror, *, missing_since: float | None = None) -> bool:
-    """True if the rows this mirror was built from are gone for good.
-
-    ``mirror`` needs workspace_id, tenant_key, session_id and bootstrap_owner (a peek will
-    do). The rows count as lost when they are missing and either the process that made them
-    no longer reports in, or they have been missing since ``missing_since`` for longer than
-    VFS_SETUP_COMMIT_GRACE_SECONDS: that process is alive, but its transaction was rolled
-    back. Before that, a creator that is alive may simply not have committed yet.
-    """
-    from iruka_vfs import constants
-
-    owner = str(getattr(mirror, "bootstrap_owner", "") or "")
-    if not owner:
-        return False
-    waited_out = (
-        missing_since is not None
-        and time.time() - float(missing_since) >= float(constants.VFS_SETUP_COMMIT_GRACE_SECONDS)
-    )
-    if not waited_out:
-        if owner == runtime_state.process_id:
-            return False
-        alive = getattr(store, "process_alive", None)
-        if alive is None or alive(owner):
-            return False
-    return _setup_rows_missing(db, repositories, mirror)
-
-
-def _restore_missing_rows(
-    db, repositories, store, mirror: WorkspaceMirror, *, missing_since: float | None = None
-) -> str:
-    """Deal with a mirror that still names the process that built it.
-
-    Returns "confirmed" when the rows are in the database (the creator committed),
-    "restored" when they were lost and have been inserted again, and "" when the mirror
-    names no creator or the database holds rows this function cannot judge. Raises
-    SetupNotCommitted while the rows are missing and may still arrive: the creator is alive
-    and the grace period (counted from ``missing_since``) has not passed.
-
-    The rows go back under the ids the mirror already uses, so nothing in the mirror has
-    to change and every process keeps the session id it knows. Should the creator still
-    hold them in an open transaction, its uncommitted rows have the same primary keys: the
-    insert then waits and fails, nothing is duplicated, and the next checkpoint looks again.
-    """
-    if not str(getattr(mirror, "bootstrap_owner", "") or ""):
-        return ""
+def _require_setup_rows(db, repositories, mirror) -> None:
     tenant_key = str(mirror.tenant_key)
     workspace_id = int(mirror.workspace_id)
-    session = repositories.session.get_active_session(db, workspace_id, tenant_key)
-    if session is not None:
-        return "confirmed" if int(session.id) == int(mirror.session_id) else ""
+    if repositories.session.get_active_session(db, workspace_id, tenant_key) is not None:
+        return
     if repositories.node.get_root(db, workspace_id, tenant_key) is not None:
-        return ""
-    restore_nodes = getattr(repositories.node, "restore_nodes", None)
-    restore_session = getattr(repositories.session, "restore_session", None)
-    if restore_nodes is None or restore_session is None:
-        raise SetupNotCommitted(
-            f"workspace {workspace_id} was set up in a transaction that is not in the database, and "
-            "these repositories cannot write its rows again (no restore_nodes / restore_session)"
-        )
-    if not bootstrap_rows_lost(db, repositories, store, mirror, missing_since=missing_since):
-        raise SetupNotCommitted(
-            f"workspace {workspace_id} was set up in a transaction that has not been committed; "
-            "nothing can be saved until it is. Commit the request session after ensure()"
-        )
-
-    saved = {int(node_id): node for node_id, node in mirror.nodes.items() if int(node_id) > 0}
-
-    def depth(node_id: int) -> int:
-        steps = 0
-        current = saved.get(node_id)
-        while current is not None and current.parent_id is not None and int(current.parent_id) in saved:
-            steps += 1
-            if steps > len(saved):
-                raise ValueError(f"parent loop in workspace {workspace_id}")
-            current = saved[int(current.parent_id)]
-        return steps
-
-    levels: dict[int, list[dict[str, object]]] = {}
-    for node_id, node in saved.items():
-        parent_id = int(node.parent_id) if node.parent_id is not None else None
-        levels.setdefault(depth(node_id), []).append(
-            {
-                "node_id": node_id,
-                # A parent that was never saved gets its id later; the node is dirty and
-                # the write that follows moves it there.
-                "parent_id": parent_id if parent_id in saved else None,
-                "name": str(node.name or ""),
-                "node_type": str(node.node_type or "file"),
-                "content_text": str(node.content_text or ""),
-                "version_no": int(node.version_no or 1),
-            }
-        )
-    for level in sorted(levels):  # parents before children
-        restore_nodes(db, tenant_key=tenant_key, workspace_id=workspace_id, payloads=levels[level])
-    cwd_node_id = int(mirror.cwd_node_id) if int(mirror.cwd_node_id) in saved else int(mirror.root_id)
-    restore_session(
-        db,
-        session_id=int(mirror.session_id),
-        tenant_key=tenant_key,
-        workspace_id=workspace_id,
-        cwd_node_id=cwd_node_id,
+        return
+    raise WorkspaceRowsMissing(
+        f"workspace {workspace_id} (tenant {tenant_key}) has a live mirror but neither its shell session "
+        "nor its root directory is in the database; its changes cannot be saved. If the rows were "
+        "deleted on purpose, close() the workspace; otherwise read what you need from it, then "
+        "refresh() rebuilds it from the database"
     )
-    logger.warning(
-        "workspace %s (tenant %s) was set up in a transaction that was rolled back or ended before committing; "
-        "its %s files and directories were written to the database again from the live mirror",
-        workspace_id,
-        tenant_key,
-        len(saved),
-    )
-    return "restored"
 
 
 def _checkpoint_session_maker_for(scope_key: str | None):
@@ -531,11 +406,7 @@ def workspace_checkpoint_worker(generation: int | None = None) -> None:
 
     store = get_workspace_state_store()
     next_orphan_check = 0.0
-    next_beat = 0.0
     while not superseded():
-        if time.time() >= next_beat:
-            announce_process_alive(store)
-            next_beat = time.time() + max(float(constants.VFS_PROCESS_HEARTBEAT_SECONDS), 1.0)
         if time.time() >= next_orphan_check:
             next_orphan_check = time.time() + min(
                 _requeue_orphaned_checkpoints(store), _retry_dead_letters(store, superseded)
@@ -829,9 +700,8 @@ def _apply_db_lock_timeout(db: Session) -> None:
 
 
 def _blocked_by_open_transaction(exc: BaseException) -> bool:
-    """PostgreSQL: a row-lock wait that timed out (55P03), or a parent row that is not visible
-    yet because the transaction that inserted it has not committed (23503)."""
-    return str(getattr(getattr(exc, "orig", None), "sqlstate", "") or "") in {"55P03", "23503"}
+    """PostgreSQL: a row-lock wait that timed out (55P03)."""
+    return str(getattr(getattr(exc, "orig", None), "sqlstate", "") or "") == "55P03"
 
 
 def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None, only_if_due: bool = False) -> bool:
@@ -868,8 +738,7 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
         try:
             _apply_db_lock_timeout(db)
             repositories = resolve_vfs_repositories()
-            missing_since = (store.get_error_payload(resolved_ref) or {}).get("setup_missing_since")
-            rows_state = _restore_missing_rows(db, repositories, store, mirror, missing_since=missing_since)
+            _require_setup_rows(db, repositories, mirror)
             remapped_ids: list[tuple[int, int]] = []
             pending_payloads = [dict(item) for item in list(snapshot["dirty_payloads"])]
             while pending_payloads:
@@ -938,25 +807,18 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
             db.rollback()
             cache_metric_inc("flush_error")
             blocked_since = None
-            setup_missing_since = None
             previous = store.get_error_payload(resolved_ref) or {}
-            if isinstance(exc, SetupNotCommitted):
-                # Not a fault of the workspace either: retried like a blocked checkpoint.
-                first_time = not previous.get("setup_missing_since")
-                setup_missing_since = previous.get("setup_missing_since") or time.time()
-                blocked_since = previous.get("blocked_since") or setup_missing_since
-                # Retried every second or so until the commit arrives: say it once.
-                logger.log(logging.WARNING if first_time else logging.DEBUG, "checkpoint postponed: %s", exc)
-            elif _blocked_by_open_transaction(exc):
-                setup_missing_since = previous.get("setup_missing_since")
+            if _blocked_by_open_transaction(exc):
                 blocked_since = previous.get("blocked_since") or time.time()
                 logger.warning(
-                    "checkpoint postponed: rows of workspace %s (tenant %s) are locked by, or not yet "
-                    "committed by, another transaction. Commit the request session after ensure() "
-                    "and before long-running work.",
+                    "checkpoint postponed: a row of workspace %s (tenant %s) is locked by another "
+                    "transaction, most likely a request that changed the workspace row and has not "
+                    "committed yet.",
                     resolved_ref.workspace_id,
                     resolved_ref.tenant_key,
                 )
+            elif isinstance(exc, WorkspaceRowsMissing):
+                logger.error("checkpoint failed: %s", exc)
             store.set_error_payload(
                 resolved_ref,
                 {
@@ -967,7 +829,6 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
                     "error_message": str(exc),
                     "traceback": traceback.format_exc(limit=20),
                     **({"blocked_since": blocked_since} if blocked_since is not None else {}),
-                    **({"setup_missing_since": setup_missing_since} if setup_missing_since is not None else {}),
                     # Written while the workspace lock is still held: a worker that was
                     # waiting for the lock sees it and does not try again back to back.
                     "retry_not_before": time.time()
@@ -999,8 +860,6 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
                 return True
             with current.lock:
                 _confirm_flushed_snapshot_locked(current, snapshot=snapshot, remapped_ids=remapped_ids)
-                if rows_state:
-                    current.bootstrap_owner = ""  # its rows are in the database for good
                 mirror_api.set_workspace_mirror(current)
                 store.clear_error_payload(resolved_ref)
                 _clear_checkpoint_failure_state(resolved_ref)

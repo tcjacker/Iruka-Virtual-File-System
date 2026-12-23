@@ -53,7 +53,6 @@ def serialize_workspace_mirror(mirror: WorkspaceMirror) -> str:
         "dirty_session": bool(mirror.dirty_session),
         "dirty_workspace_metadata": bool(mirror.dirty_workspace_metadata),
         "next_temp_id": int(mirror.next_temp_id),
-        "bootstrap_owner": str(getattr(mirror, "bootstrap_owner", "") or ""),
         "agents": {str(name): dict(state) for name, state in (getattr(mirror, "agents", None) or {}).items()},
         "nodes": {
             str(node_id): _serialize_node_payload(node)
@@ -84,7 +83,6 @@ def serialize_workspace_mirror_meta(mirror: WorkspaceMirror) -> str:
         "dirty_session": bool(mirror.dirty_session),
         "dirty_workspace_metadata": bool(mirror.dirty_workspace_metadata),
         "next_temp_id": int(mirror.next_temp_id),
-        "bootstrap_owner": str(getattr(mirror, "bootstrap_owner", "") or ""),
         "agents": {str(name): dict(state) for name, state in (getattr(mirror, "agents", None) or {}).items()},
     }
     return json.dumps(payload, ensure_ascii=False)
@@ -161,7 +159,6 @@ def deserialize_workspace_mirror(
         dirty_session=bool(payload.get("dirty_session")),
         dirty_workspace_metadata=bool(payload.get("dirty_workspace_metadata")),
         next_temp_id=int(payload.get("next_temp_id") or -1),
-        bootstrap_owner=str(payload.get("bootstrap_owner") or ""),
         agents={str(name): dict(state) for name, state in dict(payload.get("agents") or {}).items()},
     )
 
@@ -199,7 +196,6 @@ def _deserialize_legacy_workspace_mirror(payload: dict[str, object]) -> Workspac
         dirty_session=bool(payload.get("dirty_session")),
         dirty_workspace_metadata=bool(payload.get("dirty_workspace_metadata")),
         next_temp_id=int(payload.get("next_temp_id") or -1),
-        bootstrap_owner=str(payload.get("bootstrap_owner") or ""),
         agents={str(name): dict(state) for name, state in dict(payload.get("agents") or {}).items()},
     )
 

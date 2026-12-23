@@ -23,6 +23,24 @@ What changes for a host that relied on the old behaviour:
 - A host write during an agent turn used to be refused. If your flow counted on that refusal to keep the host out, serialize those calls yourself.
 - Several agents can share a workspace: pass `agent="name"` to `run`, `bash` or `agent_session` and each name gets its own working directory and task guidance. Calls without a name share one, as before.
 
+## Setup commits on its own connection (unreleased)
+
+`ensure()` and `bootstrap_snapshot()` no longer insert the workspace's rows through the session you pass. They write and commit them on a connection of the library's own, and publish the workspace only after that commit.
+
+| Before | Now |
+|---|---|
+| add the workspace row, `ensure(db)`, then `db.commit()` | add the workspace row, `db.commit()`, then `ensure(db)` |
+| setup rolled back together with the request | setup stays; the next `ensure()` finds it and adds nothing |
+| `flush()` returned `False` until the request committed | `flush()` works right after `ensure()` |
+| rows lost with a rolled-back setup were written again from the live workspace | cannot happen; rows that disappear later are an error (see below) |
+
+- A workspace row that is not committed gives `iruka_vfs.WorkspaceNotCommittedError` from `ensure()`. A host whose workspace rows exist before the request starts needs no change.
+- Creating the workspace row and setting the workspace up are no longer one transaction. If the request fails after `ensure()`, the directories and seed files stay in the database, attached to the committed workspace row.
+- A session bound to a single connection (a test fixture that wraps everything in one outer transaction) no longer shares that connection with the library: the row has to be committed for real.
+- `VFS_SETUP_COMMIT_GRACE_SECONDS`, `VFS_PROCESS_HEARTBEAT_SECONDS` and `VFS_COMMAND_LOG_RETRY_SECONDS` are gone, with the waiting they configured. `restore_nodes` / `restore_session` on a custom repository are no longer called.
+- If the rows behind a live workspace are gone, `flush()` returns `False`, the checkpoint logs an error (`WorkspaceRowsMissing` in the error payload) and the workspace is dead-lettered. It used to report a save in that case once the first checkpoint had run.
+- A custom `WorkspaceRepository` must return the row from `get_workspace` on a fresh session; `ensure()` uses it to check that the row is committed.
+
 ## Recommended Public Path
 
 ```python
@@ -175,7 +193,7 @@ With a Redis state store, a workspace's mirror keys expire after `VFS_REDIS_MIRR
 
 ### Request transactions and checkpoints (0.2)
 
-- Commit the request session after `ensure()` / `bootstrap_snapshot()`. This was always needed for background checkpoints to see the workspace's rows; it is now documented, and on PostgreSQL an uncommitted bootstrap delays the checkpoint (`checkpoint postponed` in the log) instead of blocking the workspace for ever.
+- (Until the release after 0.3.0 the request session had to be committed after `ensure()` / `bootstrap_snapshot()`, because setup wrote through it. Setup now commits on its own connection, and the workspace row has to be committed before the call instead: see the section near the top.)
 - (Access modes existed until the release after 0.3.0.) Switching the access mode no longer writes the workspace row through the request session. With a default `sessionmaker` (`autoflush=True`) that write became a row lock in the open request transaction, and the next checkpoint and the request then waited on each other. The mode is now persisted by the checkpoint like every other change. If you read `metadata_json["virtual_access_mode"]` straight from the database, it is current after `flush()`.
 - A write schedules its checkpoint 0.2 s ahead (`VFS_CHECKPOINT_DEBOUNCE_SECONDS`) instead of at once. Code that relied on a background save within milliseconds should call `flush()`.
 
@@ -229,7 +247,7 @@ stop()
 
 A workspace whose background checkpoint fails `VFS_CHECKPOINT_MAX_FAILURES` times (default 5, about 4 seconds with the default delays) is dead-lettered: its changes stay in the live mirror without reaching the repository, and its Redis keys do not expire while that is so. The worker then tries it again every `VFS_CHECKPOINT_DEAD_LETTER_RETRY_SECONDS` (default 60), and it leaves the list once a try succeeds, so an outage that ends needs no action. `0` switches the automatic retry off.
 
-On PostgreSQL, a checkpoint that failed only because another open transaction was in its way (rows the request has not committed yet, or a row lock it holds) is not counted: it is retried every few seconds for `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS` (default 600), and only after that do its failures count towards the limit. `0` counts them from the first one.
+On PostgreSQL, a checkpoint that failed only because a row lock of another open transaction was in its way is not counted: it is retried every few seconds for `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS` (default 600), and only after that do its failures count towards the limit. `0` counts them from the first one.
 
 ```python
 import iruka_vfs
@@ -275,4 +293,4 @@ These limits change behaviour for existing hosts: a write past 8 MiB that used t
 
 `NodeRepository` gained `bulk_create_nodes(db, *, tenant_key, workspace_id, payloads)`. The built-in SQLAlchemy, PostgreSQL, and in-memory repositories implement it. A host-supplied repository without it still works: `bootstrap_snapshot` falls back to `create_node` per node.
 
-`NodeRepository` may offer `restore_nodes(db, *, tenant_key, workspace_id, payloads)` and `SessionRepository` `restore_session(db, *, session_id, tenant_key, workspace_id, cwd_node_id)`. Both insert rows under ids that are given (`node_id` in each payload), parents in an earlier call than their children. They are used to write a workspace again whose setup was rolled back or whose creator ended before committing (see "More than one process" in the README). The SQLAlchemy and PostgreSQL repositories implement them; with a repository that has neither, such a workspace stays unsaved: `flush()` returns `False` and logs why.
+`restore_nodes` on `NodeRepository` and `restore_session` on `SessionRepository` were optional from 0.2.2 to 0.3.0 and are no longer called: a workspace is published only after its rows are committed, so there is nothing to write again.

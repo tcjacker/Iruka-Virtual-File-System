@@ -37,7 +37,6 @@ class WorkspacePeek:
     workspace_metadata: dict
     dirty: bool
     session_id: int | None = None
-    bootstrap_owner: str = ""
 
 
 def _peek_from_mirror(mirror: WorkspaceMirror) -> WorkspacePeek:
@@ -46,7 +45,6 @@ def _peek_from_mirror(mirror: WorkspaceMirror) -> WorkspacePeek:
         workspace_metadata=dict(mirror.workspace_metadata or {}),
         dirty=_mirror_has_dirty_state(mirror),
         session_id=int(mirror.session_id) if mirror.session_id is not None else None,
-        bootstrap_owner=str(getattr(mirror, "bootstrap_owner", "") or ""),
     )
 
 
@@ -251,21 +249,6 @@ class RedisWorkspaceStateStore:
     def _client(self):
         return self._redis_client_factory()
 
-    def touch_process(self, process_id: str, ttl_seconds: float) -> None:
-        """Record that the process is alive for the next ``ttl_seconds``."""
-        from iruka_vfs.mirror.keys import process_alive_key
-
-        key = process_alive_key(process_id)
-        try:
-            self._client().set(key, "1", ex=max(int(ttl_seconds), 1))
-        except TypeError:  # a stand-in client whose set() takes no expiry
-            self._client().set(key, "1")
-
-    def process_alive(self, process_id: str) -> bool:
-        from iruka_vfs.mirror.keys import process_alive_key
-
-        return bool(self._client().get(process_alive_key(process_id)))
-
     def workspace_ref(
         self,
         *,
@@ -366,7 +349,6 @@ class RedisWorkspaceStateStore:
                 or payload.get("dirty_workspace_metadata")
             ),
             session_id=int(payload["session_id"]) if payload.get("session_id") is not None else None,
-            bootstrap_owner=str(payload.get("bootstrap_owner") or ""),
         )
 
     def load_workspace_mirror(self, workspace_ref: WorkspaceStateRef) -> WorkspaceMirror | None:
@@ -893,12 +875,6 @@ class _ThreadLockAdapter:
 class LocalMemoryStateStore:
     def __init__(self, *, state) -> None:
         self._state = state
-
-    def touch_process(self, process_id: str, ttl_seconds: float) -> None:
-        return None
-
-    def process_alive(self, process_id: str) -> bool:
-        return True  # this store is never shared with another process
 
     def workspace_ref(
         self,

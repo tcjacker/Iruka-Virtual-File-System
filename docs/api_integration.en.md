@@ -153,6 +153,7 @@ with SessionLocal() as db:
 
 Host-side persistence note:
 
+- commit the workspace row before `ensure(db)`: the workspace is set up on a connection of the library's own, which only sees committed rows, and an uncommitted row raises `iruka_vfs.WorkspaceNotCommittedError`. Nothing is written through `db`
 - `ensure(db)` initializes the checkpoint persistence precondition used by later `workspace.flush()`
 - after a normal `ensure(db)`, the host path does not need to manually prepare checkpoint worker state
 - after the first successful operation with a real DB session, the same workspace handle is bound to that persistence target and must not be reused with another database target
