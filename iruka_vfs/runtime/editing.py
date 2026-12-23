@@ -31,7 +31,11 @@ def apply_text_edit(before: str, find_text: str, replace_text: str, *, replace_a
 
 
 def exec_edit(db: Session, session, args: list[str], *, input_text: str = "") -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import get_node_content
+    from iruka_vfs.integrations.agent.path_guidance import format_missing_path_error
+    from iruka_vfs.pathing.resolution import node_path as _node_path, resolve_path
+    from iruka_vfs.runtime.filesystem import write_file
+    from iruka_vfs.service_ops.file_api import allow_write_path
 
     if not args:
         return VirtualCommandResult("", "edit: missing path", 1, {})
@@ -41,18 +45,18 @@ def exec_edit(db: Session, session, args: list[str], *, input_text: str = "") ->
     find_text = opts.get("--find")
     replace_text = opts.get("--replace")
     replace_all = "--all" in opts["flags"]
-    node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, path)
+    node = resolve_path(db, session.workspace_id, session.cwd_node_id, path)
     if not node or node.node_type != "file":
-        return VirtualCommandResult("", service._format_missing_path_error("edit", path, db=db, session=session), 1, {})
-    node_path = service._node_path(db, node)
-    allowed, deny_reason = service._allow_write_path(db, session, node_path)
+        return VirtualCommandResult("", format_missing_path_error("edit", path, db=db, session=session), 1, {})
+    node_path = _node_path(db, node)
+    allowed, deny_reason = allow_write_path(db, session, node_path)
     if not allowed:
         return VirtualCommandResult("", f"edit: {deny_reason}", 1, {"path": node_path})
 
-    before = service._get_node_content(db, node)
+    before = get_node_content(db, node)
     if find_text is None or replace_text is None:
         if input_text:
-            version_no = service._write_file(db, node, input_text, op="edit_rewrite")
+            version_no = write_file(db, node, input_text, op="edit_rewrite")
             return VirtualCommandResult(
                 f"rewrote {node_path} from heredoc -> version {version_no}",
                 "",
@@ -75,7 +79,7 @@ def exec_edit(db: Session, session, args: list[str], *, input_text: str = "") ->
         after = before.replace(find_text, replace_text, 1)
         count = 1
 
-    version_no = service._write_file(db, node, after, op="edit")
+    version_no = write_file(db, node, after, op="edit")
     return VirtualCommandResult(
         f"edited {count} occurrence(s) in {node_path} -> version {version_no}",
         "",
@@ -85,7 +89,12 @@ def exec_edit(db: Session, session, args: list[str], *, input_text: str = "") ->
 
 
 def exec_patch(db: Session, session, args: list[str], *, input_text: str = "") -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import get_node_content
+    from iruka_vfs.integrations.agent.path_guidance import format_missing_path_error
+    from iruka_vfs.pathing.resolution import node_path as _node_path, resolve_path
+    from iruka_vfs.runtime.filesystem import write_file
+    from iruka_vfs.service_ops.file_api import allow_write_path
+    from iruka_vfs.service_ops.state import next_ephemeral_patch_id
 
     if args and args[0] == "apply":
         args = args[1:]
@@ -99,22 +108,22 @@ def exec_patch(db: Session, session, args: list[str], *, input_text: str = "") -
             {},
         )
 
-    node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, path)
+    node = resolve_path(db, session.workspace_id, session.cwd_node_id, path)
     if not node or node.node_type != "file":
-        return VirtualCommandResult("", service._format_missing_path_error("patch", path, db=db, session=session), 1, {})
-    node_path = service._node_path(db, node)
-    allowed, deny_reason = service._allow_write_path(db, session, node_path)
+        return VirtualCommandResult("", format_missing_path_error("patch", path, db=db, session=session), 1, {})
+    node_path = _node_path(db, node)
+    allowed, deny_reason = allow_write_path(db, session, node_path)
     if not allowed:
         return VirtualCommandResult("", f"patch: {deny_reason}", 1, {"path": node_path})
 
     unified = opts.get("--unified") or (input_text if input_text else None)
     find_text = opts.get("--find")
     replace_text = opts.get("--replace")
-    before = service._get_node_content(db, node)
+    before = get_node_content(db, node)
 
     if unified:
         after, conflicts = apply_unified_patch(before, unified)
-        patch_id = service._next_ephemeral_patch_id()
+        patch_id = next_ephemeral_patch_id()
         if conflicts:
             return VirtualCommandResult(
                 "",
@@ -122,7 +131,7 @@ def exec_patch(db: Session, session, args: list[str], *, input_text: str = "") -
                 1,
                 {"patch_id": patch_id, "conflicts": conflicts},
             )
-        version_no = service._write_file(db, node, after, op="patch")
+        version_no = write_file(db, node, after, op="patch")
         return VirtualCommandResult(
             f"patch applied to {node_path} -> version {version_no}",
             "",
@@ -143,8 +152,8 @@ def exec_patch(db: Session, session, args: list[str], *, input_text: str = "") -
         return VirtualCommandResult("", "patch: target text not found", 1, {})
 
     after = before.replace(find_text, replace_text, 1)
-    patch_id = service._next_ephemeral_patch_id()
-    version_no = service._write_file(db, node, after, op="patch")
+    patch_id = next_ephemeral_patch_id()
+    version_no = write_file(db, node, after, op="patch")
     return VirtualCommandResult(
         f"patch applied to {node_path} -> version {version_no}",
         "",

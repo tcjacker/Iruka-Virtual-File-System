@@ -21,13 +21,13 @@ def _fail(name: str, message: str, artifacts: dict | None = None) -> VirtualComm
 
 def _subtree(db: Session, session, node) -> list:
     """The node and everything below it, children before their parent."""
-    from iruka_vfs import service
+    from iruka_vfs.pathing.resolution import list_children
 
     ordered: list = []
 
     def visit(current) -> None:
         if current.node_type == "dir":
-            for child in service._list_children(db, session.workspace_id, int(current.id)):
+            for child in list_children(db, session.workspace_id, int(current.id)):
                 visit(child)
         ordered.append(current)
 
@@ -36,13 +36,13 @@ def _subtree(db: Session, session, node) -> list:
 
 
 def _is_inside(db: Session, node_id: int | None, ancestor_id: int) -> bool:
-    from iruka_vfs import service
+    from iruka_vfs.runtime.filesystem import must_get_node
 
     hops = 0
     while node_id is not None and hops < 10_000:
         if int(node_id) == int(ancestor_id):
             return True
-        node = service._must_get_node(db, int(node_id))
+        node = must_get_node(db, int(node_id))
         node_id = node.parent_id
         hops += 1
     return False
@@ -68,11 +68,11 @@ def expand_globs(db: Session, session, argv: list[str]) -> list[str]:
 
 
 def glob_paths(db: Session, session, pattern: str) -> list[str]:
-    from iruka_vfs import service
+    from iruka_vfs.pathing.resolution import list_children, resolve_path
 
     absolute = pattern.startswith("/")
     segments = [segment for segment in pattern.split("/") if segment]
-    start = service._resolve_path(db, session.workspace_id, session.cwd_node_id, "/" if absolute else ".")
+    start = resolve_path(db, session.workspace_id, session.cwd_node_id, "/" if absolute else ".")
     if start is None or not segments:
         return []
     found: list[tuple[object, str]] = [(start, "/" if absolute else "")]
@@ -91,7 +91,7 @@ def glob_paths(db: Session, session, pattern: str) -> list[str]:
                 stack = [(node, shown)]
                 while stack:
                     parent, parent_shown = stack.pop()
-                    for child in service._list_children(db, session.workspace_id, int(parent.id)):
+                    for child in list_children(db, session.workspace_id, int(parent.id)):
                         if str(child.name).startswith("."):
                             continue
                         entry = (child, join(parent_shown, str(child.name)))
@@ -102,7 +102,7 @@ def glob_paths(db: Session, session, pattern: str) -> list[str]:
                             below.append(entry)
                 following.extend(below[1:] if last else below)
             elif "*" in segment or "?" in segment or "[" in segment:
-                for child in service._list_children(db, session.workspace_id, int(node.id)):
+                for child in list_children(db, session.workspace_id, int(node.id)):
                     name = str(child.name)
                     if name.startswith(".") and not segment.startswith("."):
                         continue
@@ -110,7 +110,7 @@ def glob_paths(db: Session, session, pattern: str) -> list[str]:
                         following.append((child, join(shown, name)))
             else:
                 target = join(shown, segment)
-                child = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+                child = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
                 if child is not None:
                     following.append((child, target))
         found = following
@@ -123,7 +123,10 @@ def glob_paths(db: Session, session, pattern: str) -> list[str]:
 
 
 def exec_rm(db: Session, session, args: list[str]) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.integrations.agent.path_guidance import format_missing_path_error
+    from iruka_vfs.pathing.resolution import node_path as _node_path, resolve_path
+    from iruka_vfs.runtime.filesystem import delete_node
+    from iruka_vfs.service_ops.file_api import allow_write_path
     from iruka_vfs.runtime.filesystem import delete_nodes
 
     options, targets, error = _split_flags(args, known="rRfvd")
@@ -138,21 +141,21 @@ def exec_rm(db: Session, session, args: list[str]) -> VirtualCommandResult:
     errors: list[str] = []
     removed: list[str] = []
     for target in targets:
-        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+        node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
         if not node:
             if not force:
-                errors.append(service._format_missing_path_error("rm", target, db=db, session=session))
+                errors.append(format_missing_path_error("rm", target, db=db, session=session))
             continue
-        node_path = service._node_path(db, node)
+        node_path = _node_path(db, node)
         if node.parent_id is None or node_path.rstrip("/") in ("", "/workspace"):
             errors.append(f"rm: refusing to remove {node_path}: it is the workspace root")
             continue
-        allowed, deny_reason = service._allow_write_path(db, session, node_path)
+        allowed, deny_reason = allow_write_path(db, session, node_path)
         if not allowed:
             errors.append(f"rm: {deny_reason}")
             continue
         if node.node_type != "dir":
-            service.delete_node(db, node)
+            delete_node(db, node)
             removed.append(node_path)
             report.append(f"removed {node_path}")
             continue
@@ -163,7 +166,7 @@ def exec_rm(db: Session, session, args: list[str]) -> VirtualCommandResult:
             errors.append(f"rm: cannot remove {node_path}: the current directory is inside it. Run cd /workspace first.")
             continue
         doomed = _subtree(db, session, node)
-        files = [service._node_path(db, item) for item in doomed if item.node_type != "dir"]
+        files = [_node_path(db, item) for item in doomed if item.node_type != "dir"]
         delete_nodes(db, doomed)
         removed.extend(files)
         removed.append(node_path)
@@ -175,27 +178,29 @@ def exec_rm(db: Session, session, args: list[str]) -> VirtualCommandResult:
 
 
 def exec_rmdir(db: Session, session, args: list[str]) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.pathing.resolution import list_children, node_path as _node_path, resolve_path
+    from iruka_vfs.runtime.filesystem import delete_node
+    from iruka_vfs.service_ops.file_api import allow_write_path
 
     targets = [str(arg) for arg in args if not str(arg).startswith("-")]
     if not targets or len(targets) != len(args):
         return _fail("rmdir", "usage: rmdir DIR...  (the directory must be empty; rm -r removes one with content)")
     report: list[str] = []
     for target in targets:
-        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+        node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
         if not node or node.node_type != "dir":
             return _fail("rmdir", f"{target}: no such directory")
-        node_path = service._node_path(db, node)
+        node_path = _node_path(db, node)
         if node.parent_id is None or node_path.rstrip("/") in ("", "/workspace"):
             return _fail("rmdir", f"refusing to remove {node_path}: it is the workspace root")
-        if service._list_children(db, session.workspace_id, int(node.id)):
+        if list_children(db, session.workspace_id, int(node.id)):
             return _fail("rmdir", f"{target}: directory not empty. Use rm -r {target} to remove it with its content.")
         if _is_inside(db, session.cwd_node_id, int(node.id)):
             return _fail("rmdir", f"cannot remove {node_path}: it is the current directory. Run cd /workspace first.")
-        allowed, deny_reason = service._allow_write_path(db, session, node_path)
+        allowed, deny_reason = allow_write_path(db, session, node_path)
         if not allowed:
             return _fail("rmdir", str(deny_reason))
-        service.delete_node(db, node)
+        delete_node(db, node)
         report.append(f"removed {node_path}/")
     return VirtualCommandResult("\n".join(report), "", 0, {})
 
@@ -204,13 +209,13 @@ def exec_rmdir(db: Session, session, args: list[str]) -> VirtualCommandResult:
 
 
 def _sources_and_target(name: str, targets: list[str], db: Session, session):
-    from iruka_vfs import service
+    from iruka_vfs.pathing.resolution import resolve_path
 
     if len(targets) < 2:
         return None, None, _fail(name, f"require <source> <target>. Usage: {name} SOURCE... TARGET")
     sources, target = targets[:-1], targets[-1]
     if len(sources) > 1:
-        target_node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+        target_node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
         if not target_node or target_node.node_type != "dir":
             return None, None, _fail(name, f"with several sources the target must be an existing directory: {target}")
     return sources, target, None
@@ -243,7 +248,7 @@ def exec_mv(db: Session, session, args: list[str]) -> VirtualCommandResult:
 
 
 def exec_cp(db: Session, session, args: list[str]) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.pathing.resolution import resolve_path
     from iruka_vfs.runtime.fs_commands import cp_single
 
     options, targets, error = _split_flags(args, valued="t", known="rRafvp")
@@ -259,7 +264,7 @@ def exec_cp(db: Session, session, args: list[str]) -> VirtualCommandResult:
     written: list[str] = []
     single_result: VirtualCommandResult | None = None
     for source in sources:
-        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, source)
+        node = resolve_path(db, session.workspace_id, session.cwd_node_id, source)
         if node is not None and node.node_type == "dir":
             if not recursive:
                 return _fail("cp", f"{source}: is a directory. Use cp -r {source} {target} to copy it with its content.")
@@ -279,38 +284,40 @@ def exec_cp(db: Session, session, args: list[str]) -> VirtualCommandResult:
 
 
 def _copy_tree(db: Session, session, source_node, target: str) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.pathing.resolution import node_path as _node_path, resolve_parent_for_create, resolve_path
+    from iruka_vfs.runtime.filesystem import mkdir_parents
+    from iruka_vfs.service_ops.file_api import allow_write_path
     from iruka_vfs.runtime.fs_commands import cp_single
 
-    source_path = service._node_path(db, source_node)
-    target_node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+    source_path = _node_path(db, source_node)
+    target_node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
     if target_node is not None and target_node.node_type != "dir":
         return _fail("cp", f"cannot copy the directory {source_path} onto the file {target}")
     if target_node is not None:
-        destination = f"{service._node_path(db, target_node).rstrip('/')}/{source_node.name}"
+        destination = f"{_node_path(db, target_node).rstrip('/')}/{source_node.name}"
     else:
-        parent, name = service._resolve_parent_for_create(db, session.workspace_id, session.cwd_node_id, target.rstrip("/"))
+        parent, name = resolve_parent_for_create(db, session.workspace_id, session.cwd_node_id, target.rstrip("/"))
         if not parent or not name:
             return _fail("cp", f"cannot create '{target}': the parent directory does not exist (mkdir -p it first)")
-        destination = f"{service._node_path(db, parent).rstrip('/')}/{name}"
+        destination = f"{_node_path(db, parent).rstrip('/')}/{name}"
     if destination == source_path or destination.startswith(source_path.rstrip("/") + "/"):
         return _fail("cp", f"cannot copy {source_path} into itself")
-    allowed, deny_reason = service._allow_write_path(db, session, destination)
+    allowed, deny_reason = allow_write_path(db, session, destination)
     if not allowed:
         return _fail("cp", str(deny_reason), {"path": destination})
 
     nodes = [item for item in reversed(_subtree(db, session, source_node))]  # parents first
-    plan = [(item, destination + service._node_path(db, item)[len(source_path) :]) for item in nodes]
+    plan = [(item, destination + _node_path(db, item)[len(source_path) :]) for item in nodes]
     for item, new_path in plan:
-        existing = service._resolve_path(db, session.workspace_id, session.cwd_node_id, new_path)
+        existing = resolve_path(db, session.workspace_id, session.cwd_node_id, new_path)
         if existing is not None and (item.node_type != "dir" or existing.node_type != "dir"):
             return _fail("cp", f"{new_path} already exists; nothing was copied. Remove it or copy to another name.")
     written: list[str] = []
     for item, new_path in plan:
         if item.node_type == "dir":
-            service._mkdir_parents(db, session, new_path)
+            mkdir_parents(db, session, new_path)
             continue
-        result = cp_single(db, session, [service._node_path(db, item), new_path])
+        result = cp_single(db, session, [_node_path(db, item), new_path])
         if result.exit_code != 0:
             return VirtualCommandResult("", result.stderr, result.exit_code, {"written_paths": written})
         written.append(new_path)
@@ -324,7 +331,7 @@ def _copy_tree(db: Session, session, source_node, target: str) -> VirtualCommand
 
 
 def exec_ls(db: Session, session, args: list[str]) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.pathing.resolution import list_children, node_path as _node_path, resolve_path
     from iruka_vfs.runtime import executor
 
     raw_flags = sorted(str(arg) for arg in args if str(arg).startswith("-") and str(arg) != "-")
@@ -339,7 +346,7 @@ def exec_ls(db: Session, session, args: list[str]) -> VirtualCommandResult:
     files: list[tuple[str, object]] = []
     dirs: list[tuple[str, object]] = []
     for target in targets:
-        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+        node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
         if not node:
             return VirtualCommandResult("", executor._format_ls_missing_target(db, session, target), 1, {})
         (files if node.node_type == "file" or options.get("d") else dirs).append((target, node))
@@ -352,15 +359,15 @@ def exec_ls(db: Session, session, args: list[str]) -> VirtualCommandResult:
         return label[: -len(name)] + shown if label.endswith(name) else shown
 
     def listing(node) -> list[str]:
-        return [entry(child) for child in service._list_children(db, session.workspace_id, int(node.id))]
+        return [entry(child) for child in list_children(db, session.workspace_id, int(node.id))]
 
     if len(targets) == 1 and not options.get("R"):
         target, node = (files or dirs)[0]
         if files:
-            return VirtualCommandResult(entry(node, target), "", 0, {"path": service._node_path(db, node), "flags": raw_flags})
+            return VirtualCommandResult(entry(node, target), "", 0, {"path": _node_path(db, node), "flags": raw_flags})
         lines = listing(node)
         return VirtualCommandResult(
-            "\n".join(lines), "", 0, {"path": service._node_path(db, node), "count": len(lines), "flags": raw_flags}
+            "\n".join(lines), "", 0, {"path": _node_path(db, node), "count": len(lines), "flags": raw_flags}
         )
 
     blocks: list[str] = []
@@ -370,7 +377,7 @@ def exec_ls(db: Session, session, args: list[str]) -> VirtualCommandResult:
     def walk(shown: str, node) -> None:
         blocks.append("\n".join([f"{shown}:", *listing(node)]))
         if options.get("R"):
-            for child in service._list_children(db, session.workspace_id, int(node.id)):
+            for child in list_children(db, session.workspace_id, int(node.id)):
                 if child.node_type == "dir":
                     walk(f"{shown.rstrip('/')}/{child.name}", child)
 

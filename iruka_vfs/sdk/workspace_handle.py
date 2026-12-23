@@ -75,13 +75,13 @@ class AgentShell:
         Pass ``db`` to use a different session for this command, and ``guidance`` to
         override the session's guidance mode for it.
         """
-        from iruka_vfs import service
+        from iruka_vfs.integrations.agent.shell import run_virtual_bash
 
         if self.closed:
             raise RuntimeError("agent session is closed")
         active_db = db if db is not None else self.db
         self.workspace._assert_bound_db(active_db)
-        return service.run_virtual_bash(
+        return run_virtual_bash(
             active_db,
             self.workspace.workspace,
             raw_cmd,
@@ -109,10 +109,10 @@ class VirtualWorkspace:
         *,
         include_tree: bool = True,
     ) -> dict[str, Any]:
-        from iruka_vfs import service
+        from iruka_vfs.service_ops.bootstrap import ensure_virtual_workspace
         self._assert_bound_db(db)
 
-        return service.ensure_virtual_workspace(
+        return ensure_virtual_workspace(
             db,
             self.workspace,
             self.workspace_seed,
@@ -131,10 +131,10 @@ class VirtualWorkspace:
 
         Use it for seeds with many files. ``chunk_size`` caps the rows per insert batch.
         """
-        from iruka_vfs import service
+        from iruka_vfs.service_ops.bootstrap import bootstrap_workspace_snapshot
         self._assert_bound_db(db)
 
-        return service.bootstrap_workspace_snapshot(
+        return bootstrap_workspace_snapshot(
             db,
             self.workspace,
             self.workspace_seed,
@@ -153,13 +153,13 @@ class VirtualWorkspace:
 
         ``guidance="compact"`` leaves the workspace outline and path hints out of the result.
         """
-        from iruka_vfs import service
+        from iruka_vfs.integrations.agent.shell import run_virtual_bash
 
         return self._run_with_mode(
             db,
             action_name="run",
             target_mode=VFS_ACCESS_MODE_AGENT,
-            action=lambda: service.run_virtual_bash(
+            action=lambda: run_virtual_bash(
                 db,
                 self.workspace,
                 raw_cmd,
@@ -198,10 +198,10 @@ class VirtualWorkspace:
         a file (a live transcript, an event log) while an agent session is open. The
         append is atomic with respect to commands running on the workspace.
         """
-        from iruka_vfs import service
+        from iruka_vfs.service_ops.file_api import append_workspace_file
 
         self._assert_bound_db(db)
-        return service.append_workspace_file(
+        return append_workspace_file(
             db,
             self.workspace,
             path,
@@ -218,12 +218,12 @@ class VirtualWorkspace:
         unusable afterwards; build a new one with ``create_workspace`` to reopen a
         durable workspace.
         """
-        from iruka_vfs import service
+        from iruka_vfs.service_ops.lifecycle import close_workspace
 
         if self.closed:
             return {"operation": "close", "workspace_id": self.workspace_id, "released": False, "purged": None}
         self._assert_bound_db(db)
-        payload = service.close_workspace(db, self.workspace, tenant_id=self.tenant_id)
+        payload = close_workspace(db, self.workspace, tenant_id=self.tenant_id)
         object.__setattr__(self, "closed", True)
         return payload
 
@@ -355,10 +355,10 @@ class VirtualWorkspace:
         note); a successful body whose restore fails raises the restore error, because
         "workspace is back in host mode" is part of the contract.
         """
-        from iruka_vfs import service
+        from iruka_vfs.integrations.agent.access_mode import get_workspace_access_mode
 
         self._assert_bound_db(db)
-        original_mode = service.get_workspace_access_mode(
+        original_mode = get_workspace_access_mode(
             db,
             self.workspace,
             workspace_seed=self.workspace_seed,
@@ -400,9 +400,9 @@ class VirtualWorkspace:
             raise action_exc
 
     def _set_mode(self, db: Session, mode: str, *, flush: bool) -> str:
-        from iruka_vfs import service
+        from iruka_vfs.integrations.agent.access_mode import set_workspace_access_mode
 
-        return service.set_workspace_access_mode(
+        return set_workspace_access_mode(
             db,
             self.workspace,
             workspace_seed=self.workspace_seed,
@@ -419,10 +419,10 @@ class VirtualWorkspace:
     # ------------------------------------------------------------------
 
     def bash(self, db: Session, raw_cmd: str, *, guidance: str = "full") -> dict[str, Any]:
-        from iruka_vfs import service
+        from iruka_vfs.integrations.agent.shell import run_virtual_bash
         self._assert_bound_db(db)
 
-        return service.run_virtual_bash(
+        return run_virtual_bash(
             db,
             self.workspace,
             raw_cmd,
@@ -432,10 +432,10 @@ class VirtualWorkspace:
         )
 
     def refresh(self, db: Session, *, include_tree: bool = True) -> dict[str, Any]:
-        from iruka_vfs import service
+        from iruka_vfs.service_ops.bootstrap import refresh_virtual_workspace
         self._assert_bound_db(db)
 
-        return service.refresh_virtual_workspace(
+        return refresh_virtual_workspace(
             db,
             self.workspace,
             self.workspace_seed,
@@ -450,7 +450,7 @@ class VirtualWorkspace:
         that has not called ``ensure`` yet (a worker that only saves what others wrote).
         Nothing is written through it.
         """
-        from iruka_vfs import service
+        from iruka_vfs.service_ops.file_api import flush_workspace
 
         if self.closed:
             return True
@@ -462,13 +462,13 @@ class VirtualWorkspace:
             self._assert_bound_db(db)
             _ensure_checkpoint_worker_for_db(db)
             scope_key = workspace_scope_for_db(db)
-        return service.flush_workspace(self.workspace_id, tenant_id=self.tenant_id, scope_key=scope_key)
+        return flush_workspace(self.workspace_id, tenant_id=self.tenant_id, scope_key=scope_key)
 
     def enter_agent_mode(self, db: Session, *, flush: bool = True) -> str:
-        from iruka_vfs import service
+        from iruka_vfs.integrations.agent.access_mode import set_workspace_access_mode
         self._assert_bound_db(db)
 
-        return service.set_workspace_access_mode(
+        return set_workspace_access_mode(
             db,
             self.workspace,
             workspace_seed=self.workspace_seed,
@@ -478,10 +478,10 @@ class VirtualWorkspace:
         )
 
     def enter_host_mode(self, db: Session, *, flush: bool = True) -> str:
-        from iruka_vfs import service
+        from iruka_vfs.integrations.agent.access_mode import set_workspace_access_mode
         self._assert_bound_db(db)
 
-        return service.set_workspace_access_mode(
+        return set_workspace_access_mode(
             db,
             self.workspace,
             workspace_seed=self.workspace_seed,
@@ -491,10 +491,10 @@ class VirtualWorkspace:
         )
 
     def read_file(self, db: Session, path: str) -> str:
-        from iruka_vfs import service
+        from iruka_vfs.service_ops.file_api import read_workspace_file
         self._assert_bound_db(db)
 
-        return service.read_workspace_file(
+        return read_workspace_file(
             db,
             self.workspace,
             path,
@@ -503,10 +503,10 @@ class VirtualWorkspace:
         )
 
     def read_directory(self, db: Session, path: str, *, recursive: bool = True) -> dict[str, str]:
-        from iruka_vfs import service
+        from iruka_vfs.service_ops.file_api import read_workspace_directory
         self._assert_bound_db(db)
 
-        return service.read_workspace_directory(
+        return read_workspace_directory(
             db,
             self.workspace,
             path,

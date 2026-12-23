@@ -83,7 +83,7 @@ def run_virtual_bash(
     result; ``guidance="compact"`` leaves them out, which keeps the result small and
     skips rendering the tree.
     """
-    from iruka_vfs import service
+    from iruka_vfs.tree_view import render_virtual_tree
 
     if guidance not in GUIDANCE_MODES:
         raise ValueError(f"unsupported guidance mode: {guidance!r}; use one of {sorted(GUIDANCE_MODES)}")
@@ -104,7 +104,7 @@ def run_virtual_bash(
             required_mode=VFS_ACCESS_MODE_AGENT,
             scope_key=scope_key,
         )
-        transaction = _execute_virtual_bash_transaction(service, db, workspace, tenant_key, scope_key, raw_cmd)
+        transaction = _execute_virtual_bash_transaction(db, workspace, tenant_key, scope_key, raw_cmd)
         if transaction is None:
             raise ValueError(f"workspace mirror missing for workspace {workspace.id}")
         mirror = transaction["mirror"]
@@ -139,14 +139,13 @@ def run_virtual_bash(
 
             # The outline and the path hints walk the tree node by node: read it once.
             with workspace_read_snapshot(int(workspace.id), tenant_key=tenant_key, scope_key=scope_key):
-                workspace_outline = service.render_virtual_tree(
+                workspace_outline = render_virtual_tree(
                     db,
                     workspace.id,
                     max_depth=3,
                     max_entries=constants.VFS_OUTLINE_MAX_ENTRIES,
                 )
                 path_guidance = build_workspace_path_guidance(
-                    service,
                     db,
                     workspace,
                     workspace_outline=workspace_outline,
@@ -205,12 +204,13 @@ def run_virtual_bash(
     }
 
 
-def _execute_virtual_bash_transaction(service, db: Session, workspace: Any, tenant_key: str, scope_key: str | None, raw_cmd: str):
+def _execute_virtual_bash_transaction(db: Session, workspace: Any, tenant_key: str, scope_key: str | None, raw_cmd: str):
     from iruka_vfs.service_ops.state import workspace_state_uses_redis
 
     redis_runtime = workspace_state_uses_redis()
 
     def execute(mirror, _workspace_ref):
+        from iruka_vfs.mirror.serialization import get_workspace_mirror, set_workspace_metadata, set_workspace_mirror
         session = _session_model()(
             id=int(mirror.session_id),
             tenant_id=tenant_key,
@@ -229,7 +229,7 @@ def _execute_virtual_bash_transaction(service, db: Session, workspace: Any, tena
         result = run_command_chain(db, session, raw_cmd)
         if redis_runtime:
             # The copy the commands left behind: each change they made is already stored.
-            target = service._get_workspace_mirror_api(workspace.id, tenant_key=tenant_key, scope_key=scope_key)
+            target = get_workspace_mirror(workspace.id, tenant_key=tenant_key, scope_key=scope_key)
             if not target:
                 raise ValueError(f"workspace mirror missing for workspace {workspace.id}")
         else:
@@ -256,7 +256,7 @@ def _execute_virtual_bash_transaction(service, db: Session, workspace: Any, tena
             # dirty would re-serialize the whole workspace after every read-only command.
             if changed_here:
                 # Guidance state and working directory live in the metadata; no node changed.
-                service._set_workspace_metadata_api(current)
+                set_workspace_metadata(current)
             cwd_source = current
         else:
             if next_cwd_node_id != original_cwd_node_id:
@@ -264,7 +264,7 @@ def _execute_virtual_bash_transaction(service, db: Session, workspace: Any, tena
                 mirror.dirty_session = True
                 mirror.revision += 1
             if int(mirror.revision) != original_revision or mirror_has_dirty_state(mirror):
-                service._set_workspace_mirror_api(mirror)
+                set_workspace_mirror(mirror)
             cwd_source = mirror
         cwd_node = cwd_source.nodes.get(int(cwd_source.cwd_node_id)) or must_get_node(db, int(cwd_source.cwd_node_id))
         return {
@@ -277,7 +277,9 @@ def _execute_virtual_bash_transaction(service, db: Session, workspace: Any, tena
             "task_guidance": task_guidance,
         }
 
-    return service._execute_workspace_mirror_transaction(
+    from iruka_vfs.mirror.mutation import execute_workspace_mirror_transaction
+
+    return execute_workspace_mirror_transaction(
         int(workspace.id),
         tenant_key=tenant_key,
         scope_key=scope_key,

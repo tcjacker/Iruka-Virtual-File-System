@@ -515,7 +515,7 @@ def ensure_workspace_checkpoint_worker(engine: Engine, scope_key: str | None = N
 
 
 def workspace_checkpoint_worker(generation: int | None = None) -> None:
-    from iruka_vfs import constants, service
+    from iruka_vfs import constants
     from iruka_vfs import workspace_mirror as mirror_api
 
     if runtime_state.workspace_checkpoint_session_maker is None:
@@ -621,7 +621,7 @@ def _retry_dead_letters(store, superseded=lambda: False) -> float:
 
 def _process_checkpoint_entry(store, workspace_ref) -> None:
     """One entry taken from the checkpoint queue: save it, put it back, or record the failure."""
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import cache_metric_inc
 
     try:
         if store.get_dead_letter_payload(workspace_ref):
@@ -631,7 +631,7 @@ def _process_checkpoint_entry(store, workspace_ref) -> None:
             # Another process, connected to that workspace's database, has to take it.
             time.sleep(max(VFS_CHECKPOINT_DEBOUNCE_SECONDS, 0.2))
             store.requeue_checkpoint(workspace_ref)
-            service._cache_metric_inc("checkpoint_requeue")
+            cache_metric_inc("checkpoint_requeue")
             return
         due_at = store.get_checkpoint_due_at(workspace_ref)
         if due_at is not None:
@@ -639,7 +639,7 @@ def _process_checkpoint_entry(store, workspace_ref) -> None:
             if remaining > 0:
                 time.sleep(min(remaining, max(VFS_CHECKPOINT_DEBOUNCE_SECONDS, 0.01)))
                 store.requeue_checkpoint(workspace_ref)
-                service._cache_metric_inc("checkpoint_requeue")
+                cache_metric_inc("checkpoint_requeue")
                 return
         try:
             ok, has_more_dirty = run_checkpoint_cycle(workspace_ref, only_if_due=True)
@@ -648,11 +648,11 @@ def _process_checkpoint_entry(store, workspace_ref) -> None:
             # has just failed and backed off, or a new write restarted the debounce).
             time.sleep(max(VFS_CHECKPOINT_DEBOUNCE_SECONDS, 0.01))
             store.requeue_checkpoint(workspace_ref)
-            service._cache_metric_inc("checkpoint_requeue")
+            cache_metric_inc("checkpoint_requeue")
             return
         _after_cycle(store, workspace_ref, ok=ok, has_more_dirty=has_more_dirty)
     except Exception as exc:
-        service._cache_metric_inc("flush_error")
+        cache_metric_inc("flush_error")
         error_payload = {
             "ts": utc_now().isoformat(),
             "error_type": type(exc).__name__,
@@ -667,19 +667,20 @@ def _process_checkpoint_entry(store, workspace_ref) -> None:
             error_payload=error_payload,
         )
         if dead_lettered:
-            service._cache_metric_inc("checkpoint_dead_letter")
+            cache_metric_inc("checkpoint_dead_letter")
             return
         enqueue_workspace_checkpoint(
             workspace_ref,
             due_at=time.time() + _checkpoint_retry_delay_seconds(failure_count),
             force=True,
         )
-        service._cache_metric_inc("checkpoint_retry")
+        cache_metric_inc("checkpoint_retry")
 
 
 def _requeue_orphaned_checkpoints(store) -> float:
     """Put back checkpoints whose queue entry was lost. Returns the seconds until the next look."""
-    from iruka_vfs import constants, service
+    from iruka_vfs import constants
+    from iruka_vfs.cache.ops import cache_metric_inc as _cache_metric_inc
 
     overdue_seconds = float(constants.VFS_CHECKPOINT_ORPHAN_SECONDS)
     requeue = getattr(store, "requeue_overdue_checkpoints", None)
@@ -693,7 +694,7 @@ def _requeue_orphaned_checkpoints(store) -> float:
     if requeued:
         logger.warning("requeued %s workspace checkpoint(s) whose queue entry was lost", requeued)
         for _ in range(requeued):
-            service._cache_metric_inc("checkpoint_orphan_requeue")
+            _cache_metric_inc("checkpoint_orphan_requeue")
     return max(overdue_seconds / 2, 1.0)
 
 
@@ -705,29 +706,29 @@ def _after_cycle(store, workspace_ref, *, ok: bool, has_more_dirty: bool) -> Non
     backoff and without counting it, and the dead-letter set was never reached. Each such
     retry holds the workspace lock while it waits for the database.
     """
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import cache_metric_inc
 
     if not ok:
         if _checkpoint_session_maker_for(workspace_ref.scope_key) is None:
-            service._cache_metric_inc("checkpoint_requeue")  # another process has to take it
+            cache_metric_inc("checkpoint_requeue")  # another process has to take it
             return
         _after_failed_cycle(store, workspace_ref)
         return
     if has_more_dirty:
-        service._cache_metric_inc("checkpoint_requeue")
+        cache_metric_inc("checkpoint_requeue")
         return
     _clear_checkpoint_failure_state(workspace_ref)
 
 
 def _after_failed_cycle(store, workspace_ref) -> None:
     """Schedule the retry of a checkpoint that could not be written, or dead-letter it."""
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import cache_metric_inc
 
     error_payload = store.get_error_payload(workspace_ref) or {"error_message": "flush returned false"}
     blocked_delay = _blocked_retry_delay_seconds(dict(error_payload))
     if blocked_delay is not None:
         enqueue_workspace_checkpoint(workspace_ref, due_at=time.time() + blocked_delay, force=True)
-        service._cache_metric_inc("checkpoint_blocked_retry")
+        cache_metric_inc("checkpoint_blocked_retry")
         return
     dead_lettered, failure_count = _record_checkpoint_failure(
         workspace_ref,
@@ -735,7 +736,7 @@ def _after_failed_cycle(store, workspace_ref) -> None:
         error_payload=dict(error_payload),
     )
     if dead_lettered:
-        service._cache_metric_inc("checkpoint_dead_letter")
+        cache_metric_inc("checkpoint_dead_letter")
         store.clear_checkpoint_schedule(workspace_ref)
         return
     enqueue_workspace_checkpoint(
@@ -743,7 +744,7 @@ def _after_failed_cycle(store, workspace_ref) -> None:
         due_at=time.time() + _checkpoint_retry_delay_seconds(failure_count),
         force=True,
     )
-    service._cache_metric_inc("checkpoint_retry")
+    cache_metric_inc("checkpoint_retry")
 
 
 class CheckpointNotDue(Exception):
@@ -831,7 +832,7 @@ def _blocked_by_open_transaction(exc: BaseException) -> bool:
 
 
 def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None, only_if_due: bool = False) -> bool:
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import cache_metric_inc
     from iruka_vfs import workspace_mirror as mirror_api
 
     from iruka_vfs.mirror.mutation import release_workspace_lock, renew_workspace_lock
@@ -896,7 +897,7 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
                             content_text=payload["content_text"],
                             version_no=payload["version_no"],
                         )
-                        service._cache_metric_inc("flush_ok")
+                        cache_metric_inc("flush_ok")
                         continue
 
                     row = repositories.node.create_node(
@@ -910,7 +911,7 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
                         version_no=payload["version_no"],
                     )
                     remapped_ids.append((node_id, int(row.id)))
-                    service._cache_metric_inc("flush_ok")
+                    cache_metric_inc("flush_ok")
                 if not progress_made:
                     raise ValueError("flush could not remap temporary parent ids")
                 pending_payloads = next_round
@@ -932,7 +933,7 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
             db.commit()
         except Exception as exc:
             db.rollback()
-            service._cache_metric_inc("flush_error")
+            cache_metric_inc("flush_error")
             blocked_since = None
             setup_missing_since = None
             previous = store.get_error_payload(resolved_ref) or {}

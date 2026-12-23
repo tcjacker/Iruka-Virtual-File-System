@@ -183,7 +183,8 @@ def _run_group(db: Session, session, cmd: str, end: int) -> VirtualCommandResult
     The commands run in turn, as one step of the chain. After `( ... )` the working directory
     is what it was before, as after a subshell; `{ ... }` keeps a `cd`.
     """
-    from iruka_vfs import service
+    from iruka_vfs.pathing.resolution import node_path as _node_path
+    from iruka_vfs.runtime.filesystem import must_get_node
 
     tail = cmd[end + 1 :].strip()
     discard_stderr = False
@@ -201,7 +202,7 @@ def _run_group(db: Session, session, cmd: str, end: int) -> VirtualCommandResult
     cwd_before = session.cwd_node_id
     result = _run_pieces(db, session, split_chain(_group_body(cmd, end)))
     if cmd.startswith("(") and session.cwd_node_id != cwd_before:
-        exec_argv(db, session, ["cd", service._node_path(db, service._must_get_node(db, cwd_before))], input_text="")
+        exec_argv(db, session, ["cd", _node_path(db, must_get_node(db, cwd_before))], input_text="")
     stderr = "" if discard_stderr else result.stderr
     if not tail:
         return VirtualCommandResult(result.stdout, stderr, result.exit_code, result.artifacts)
@@ -222,7 +223,8 @@ def _run_group(db: Session, session, cmd: str, end: int) -> VirtualCommandResult
 
 def _exec_test(db: Session, session, name: str, args: list[str]) -> VirtualCommandResult:
     """`test -f path` / `[ -f path ]`: exit 0 or 1 and print nothing, for use before && and ||."""
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import get_node_content
+    from iruka_vfs.pathing.resolution import resolve_path
 
     usage = "Supported: test [!] -e|-f|-d|-s <path>, test [!] -n|-z <text>, test <a> = <b>, test <a> != <b>; also written [ ... ]"
     words = [str(word) for word in args]
@@ -235,7 +237,7 @@ def _exec_test(db: Session, session, name: str, args: list[str]) -> VirtualComma
         negate = not negate
         words = words[1:]
     if len(words) == 2 and words[0] in ("-e", "-f", "-d", "-s"):
-        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, words[1])
+        node = resolve_path(db, session.workspace_id, session.cwd_node_id, words[1])
         if words[0] == "-e":
             holds = node is not None
         elif words[0] == "-d":
@@ -243,7 +245,7 @@ def _exec_test(db: Session, session, name: str, args: list[str]) -> VirtualComma
         elif words[0] == "-f":
             holds = node is not None and node.node_type == "file"
         else:
-            holds = node is not None and node.node_type == "file" and service._get_node_content(db, node) != ""
+            holds = node is not None and node.node_type == "file" and get_node_content(db, node) != ""
     elif len(words) == 2 and words[0] in ("-n", "-z"):
         holds = (words[1] != "") == (words[0] == "-n")
     elif len(words) == 3 and words[1] in ("=", "==", "!="):
@@ -281,7 +283,6 @@ def run_single_command(db: Session, session, cmd: str, *, stdin_text: str = "") 
 
 
 def _run_single_command(db: Session, session, cmd: str, *, stdin_text: str = "") -> VirtualCommandResult:
-    from iruka_vfs import service
 
     parsed, parse_error = parse_pipeline_and_redirect_detailed(cmd)
     if parse_error:
@@ -299,13 +300,15 @@ def _run_single_command(db: Session, session, cmd: str, *, stdin_text: str = "")
 
     stdin_path = parsed.get("stdin_path")
     if stdin_path:
-        from iruka_vfs import service as _service
+        from iruka_vfs.cache.ops import get_node_content as _get_node_content
+        from iruka_vfs.integrations.agent.path_guidance import format_missing_path_error as _format_missing_path_error
+        from iruka_vfs.pathing.resolution import resolve_path as _resolve_path
 
-        source = _service._resolve_path(db, session.workspace_id, session.cwd_node_id, stdin_path)
+        source = _resolve_path(db, session.workspace_id, session.cwd_node_id, stdin_path)
         if not source or source.node_type != "file":
-            message = _service._format_missing_path_error("<", stdin_path, db=db, session=session)
+            message = _format_missing_path_error("<", stdin_path, db=db, session=session)
             return VirtualCommandResult("", message, 1, {})
-        input_text = _service._get_node_content(db, source)
+        input_text = _get_node_content(db, source)
 
     from iruka_vfs.runtime.tree_commands import expand_globs
 
@@ -394,7 +397,13 @@ def _run_single_command(db: Session, session, cmd: str, *, stdin_text: str = "")
 
 
 def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.mirror.mutation import mutate_workspace_mirror
+    from iruka_vfs.pathing.resolution import node_path as _node_path, resolve_path
+    from iruka_vfs.runtime.editing import exec_edit, exec_patch
+    from iruka_vfs.runtime.filesystem import must_get_node
+    from iruka_vfs.runtime.fs_commands import exec_basename, exec_cp, exec_dirname, exec_head, exec_mkdir, exec_mv, exec_rm, exec_sort, exec_tail, exec_touch, exec_wc
+    from iruka_vfs.runtime.search import exec_find
+    from iruka_vfs.tree_view import render_virtual_tree
     from iruka_vfs.runtime import text_commands
 
     if not argv:
@@ -404,16 +413,16 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
     args = argv[1:]
 
     if name == "pwd":
-        cwd = service._must_get_node(db, session.cwd_node_id)
-        return VirtualCommandResult(service._node_path(db, cwd), "", 0, {})
+        cwd = must_get_node(db, session.cwd_node_id)
+        return VirtualCommandResult(_node_path(db, cwd), "", 0, {})
 
     if name == "cd":
         target = args[0] if args else "/workspace"
-        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+        node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
         if not node or node.node_type != "dir":
             return VirtualCommandResult("", f"cd: no such directory: {target}", 1, {})
         session.cwd_node_id = node.id
-        changed = service._mutate_workspace_mirror(
+        changed = mutate_workspace_mirror(
             session.workspace_id,
             tenant_key=getattr(session, "tenant_id", None),
             mutate=lambda mirror: _mutate_cd(mirror, int(node.id)),
@@ -423,7 +432,7 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
             session.updated_at = utc_now()
             db.add(session)
             db.flush()
-        return VirtualCommandResult("", "", 0, {"cwd": service._node_path(db, node)})
+        return VirtualCommandResult("", "", 0, {"cwd": _node_path(db, node)})
 
     if name == "ls":
         from iruka_vfs.runtime.tree_commands import exec_ls
@@ -434,7 +443,7 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
         return text_commands.exec_cat(db, session, args, input_text=input_text)
 
     if name == "find":
-        return service._exec_find(db, session, args)
+        return exec_find(db, session, args)
 
     if name in {"rg", "grep"}:
         from iruka_vfs.runtime.grep_command import exec_grep
@@ -485,21 +494,21 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
         return VirtualCommandResult(result.stdout, result.stderr, result.exit_code, artifacts)
 
     if name == "wc":
-        return service._exec_wc(db, session, args, input_text=input_text)
+        return exec_wc(db, session, args, input_text=input_text)
     if name == "mkdir":
-        return service._exec_mkdir(db, session, args)
+        return exec_mkdir(db, session, args)
     if name == "cp":
-        return service._exec_cp(db, session, args)
+        return exec_cp(db, session, args)
     if name == "mv":
-        return service._exec_mv(db, session, args)
+        return exec_mv(db, session, args)
     if name == "rm":
-        return service._exec_rm(db, session, args)
+        return exec_rm(db, session, args)
     if name == "head":
-        return service._exec_head(db, session, args, input_text=input_text)
+        return exec_head(db, session, args, input_text=input_text)
     if name == "tail":
-        return service._exec_tail(db, session, args, input_text=input_text)
+        return exec_tail(db, session, args, input_text=input_text)
     if name == "sort":
-        return service._exec_sort(db, session, args, input_text=input_text)
+        return exec_sort(db, session, args, input_text=input_text)
     if name == "sed":
         if len(args) == 3 and args[0] == "-n" and re.fullmatch(r"\d+,\d+p", str(args[1])):
             return _exec_sed_range(db, session, args)
@@ -521,15 +530,15 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
     if name == "verify":
         return _exec_verify(db, session, args)
     if name == "basename":
-        return service._exec_basename(args)
+        return exec_basename(args)
     if name == "dirname":
-        return service._exec_dirname(args)
+        return exec_dirname(args)
     if name == "edit":
-        return service._exec_edit(db, session, args, input_text=input_text)
+        return exec_edit(db, session, args, input_text=input_text)
     if name == "patch":
-        return service._exec_patch(db, session, args, input_text=input_text)
+        return exec_patch(db, session, args, input_text=input_text)
     if name == "tree":
-        return VirtualCommandResult(service.render_virtual_tree(db, session.workspace_id), "", 0, {})
+        return VirtualCommandResult(render_virtual_tree(db, session.workspace_id), "", 0, {})
     if name == "echo":
         words = list(args)
         no_newline = escapes = False
@@ -599,7 +608,7 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
             },
         )
     if name == "touch":
-        return service._exec_touch(db, session, args)
+        return exec_touch(db, session, args)
 
     if name in _INTERPRETERS:
         return VirtualCommandResult("", f"unsupported command: {name}. {_NO_INTERPRETER_HINT}", 127, {})
@@ -668,7 +677,9 @@ _TEXT_COMMANDS = {"nl", "uniq", "cut", "tr", "awk", "diff", "tee"}
 
 
 def _exec_sed_range(db: Session, session, args: list[str]) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import get_node_content
+    from iruka_vfs.integrations.agent.path_guidance import format_missing_path_error
+    from iruka_vfs.pathing.resolution import node_path as _node_path, resolve_path
 
     usage_error = "sed: unsupported usage; supported form: sed -n 'START,ENDp' FILE"
     expression_error = "sed: unsupported expression; supported form: sed -n 'START,ENDp' FILE"
@@ -688,12 +699,12 @@ def _exec_sed_range(db: Session, session, args: list[str]) -> VirtualCommandResu
     if end_line < start_line:
         return VirtualCommandResult("", "sed: end line must be greater than or equal to start line", 1, {})
 
-    node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+    node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
     if not node or node.node_type != "file":
-        return VirtualCommandResult("", service._format_missing_path_error("sed", target, db=db, session=session), 1, {})
+        return VirtualCommandResult("", format_missing_path_error("sed", target, db=db, session=session), 1, {})
 
-    node_path = service._node_path(db, node)
-    lines = service._get_node_content(db, node).splitlines(keepends=True)
+    node_path = _node_path(db, node)
+    lines = get_node_content(db, node).splitlines(keepends=True)
     selected = lines[start_line - 1 : end_line]
     return VirtualCommandResult(
         "".join(selected),
@@ -765,10 +776,10 @@ def _format_count_outputs(counts: list[tuple[str, int]], *, single_target: bool)
 
 
 def _exec_status(db: Session, session) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.mirror.context import active_workspace_mirror
     from iruka_vfs.integrations.agent.guidance import GUIDANCE_STATE_KEY, render_task_guidance_status, task_guidance_from_state
 
-    mirror = service._active_workspace_mirror()
+    mirror = active_workspace_mirror()
     state = {}
     if mirror is not None:
         state = dict((mirror.workspace_metadata or {}).get(GUIDANCE_STATE_KEY) or {})
@@ -787,12 +798,12 @@ def _exec_status(db: Session, session) -> VirtualCommandResult:
 
 
 def _exec_verify(db: Session, session, args: list[str]) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.mirror.context import active_workspace_mirror
     from iruka_vfs.integrations.agent.guidance import GUIDANCE_STATE_KEY, task_guidance_from_state
 
     targets = list(args)
     if not targets:
-        mirror = service._active_workspace_mirror()
+        mirror = active_workspace_mirror()
         state = {}
         if mirror is not None:
             state = dict((mirror.workspace_metadata or {}).get(GUIDANCE_STATE_KEY) or {})
@@ -804,9 +815,9 @@ def _exec_verify(db: Session, session, args: list[str]) -> VirtualCommandResult:
 
 
 def _format_missing_target_hint(command: str, target: str, *, db: Session, session, directory_style: bool) -> str:
-    from iruka_vfs import service
+    from iruka_vfs.integrations.agent.path_guidance import format_missing_path_error
 
-    return service._format_missing_path_error(command, target, directory_style=directory_style, db=db, session=session)
+    return format_missing_path_error(command, target, directory_style=directory_style, db=db, session=session)
 
 
 def _text_for_redirect(pipeline: list[list[str]], last_result: VirtualCommandResult, output_text: str) -> str:
@@ -828,49 +839,52 @@ def _text_for_redirect(pipeline: list[list[str]], last_result: VirtualCommandRes
 
 
 def apply_redirect(db: Session, session, *, output_text: str, redirect: dict[str, str]) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import get_node_content
+    from iruka_vfs.pathing.resolution import node_path as _node_path, resolve_parent_for_create, resolve_path
+    from iruka_vfs.runtime.filesystem import get_or_create_child_file, write_file as _write_file
+    from iruka_vfs.service_ops.file_api import allow_write_path, detect_ambiguous_create_target, format_ambiguous_create_target_message, resolve_target_path_for_write
     from iruka_vfs.write_conflicts import build_overwrite_conflict, format_overwrite_conflict_message
 
     target_path = redirect["path"]
     op = redirect["op"]
     force = bool(redirect.get("force"))
-    node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target_path)
+    node = resolve_path(db, session.workspace_id, session.cwd_node_id, target_path)
     if node and node.node_type == "dir":
         return VirtualCommandResult("", f"redirect: {target_path}: is a directory", 1, {})
 
-    resolved_target = service._resolve_target_path_for_write(db, session, target_path, node=node)
+    resolved_target = resolve_target_path_for_write(db, session, target_path, node=node)
     if not resolved_target:
         return VirtualCommandResult("", f"redirect: cannot create {target_path}: invalid parent path", 1, {})
-    allowed, deny_reason = service._allow_write_path(db, session, resolved_target)
+    allowed, deny_reason = allow_write_path(db, session, resolved_target)
     if not allowed:
         return VirtualCommandResult("", f"redirect: {deny_reason}", 1, {"path": resolved_target})
-    conflict = service._detect_ambiguous_create_target(db, session, target_path, node=node)
+    conflict = detect_ambiguous_create_target(db, session, target_path, node=node)
     if conflict is not None:
         return VirtualCommandResult(
             "",
-            service._format_ambiguous_create_target_message(conflict, source="redirect"),
+            format_ambiguous_create_target_message(conflict, source="redirect"),
             1,
             conflict,
         )
 
     if not node:
-        parent, name = service._resolve_parent_for_create(db, session.workspace_id, session.cwd_node_id, target_path)
+        parent, name = resolve_parent_for_create(db, session.workspace_id, session.cwd_node_id, target_path)
         if not parent:
             return VirtualCommandResult("", f"redirect: cannot create {target_path}: invalid parent path", 1, {})
-        node = service._get_or_create_child_file(db, session.workspace_id, parent.id, name, "")
+        node = get_or_create_child_file(db, session.workspace_id, parent.id, name, "")
     elif op == ">" and not force:
-        conflict = build_overwrite_conflict(service._node_path(db, node), source="redirect")
+        conflict = build_overwrite_conflict(_node_path(db, node), source="redirect")
         conflict["op"] = op
         return VirtualCommandResult(
             "",
-            format_overwrite_conflict_message(service._node_path(db, node), source="redirect"),
+            format_overwrite_conflict_message(_node_path(db, node), source="redirect"),
             1,
             conflict,
         )
 
     new_content = output_text
     if op == ">>":
-        new_content = service._get_node_content(db, node) + output_text
+        new_content = get_node_content(db, node) + output_text
 
-    version_no = service._write_file(db, node, new_content, op="redirect_append" if op == ">>" else "redirect_write")
-    return VirtualCommandResult("", "", 0, {"path": service._node_path(db, node), "op": op, "version": version_no})
+    version_no = _write_file(db, node, new_content, op="redirect_append" if op == ">>" else "redirect_write")
+    return VirtualCommandResult("", "", 0, {"path": _node_path(db, node), "op": op, "version": version_no})

@@ -101,9 +101,9 @@ def load_cache_entry_from_node_locked(node) -> FileCacheEntry:
 
 
 def get_node_content(db: Session, node) -> str:
-    from iruka_vfs import service
+    from iruka_vfs.mirror.serialization import get_workspace_mirror
 
-    mirror = service._get_workspace_mirror(int(node.workspace_id), tenant_key=getattr(node, "tenant_id", None))
+    mirror = get_workspace_mirror(int(node.workspace_id), tenant_key=getattr(node, "tenant_id", None))
     if mirror:
         with mirror.lock:
             mirror_node = mirror.nodes.get(int(node.id), node)
@@ -116,9 +116,9 @@ def get_node_content(db: Session, node) -> str:
 
 
 def get_node_version(db: Session, node) -> int:
-    from iruka_vfs import service
+    from iruka_vfs.mirror.serialization import get_workspace_mirror
 
-    mirror = service._get_workspace_mirror(int(node.workspace_id), tenant_key=getattr(node, "tenant_id", None))
+    mirror = get_workspace_mirror(int(node.workspace_id), tenant_key=getattr(node, "tenant_id", None))
     if mirror:
         with mirror.lock:
             mirror_node = mirror.nodes.get(int(node.id), node)

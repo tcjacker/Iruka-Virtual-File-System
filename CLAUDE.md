@@ -45,11 +45,13 @@ The host calls `configure_vfs_dependencies(...)` once, usually with `build_profi
 | `ephemeral-redis` | in-memory | Redis |
 | `ephemeral-local` | in-memory | local memory |
 
-Dependencies are resolved lazily (`_repositories()` helpers, module `__getattr__` in `service.py`), and the resolved repositories and store are cached in `runtime_state.py`. `configure_vfs_dependencies` clears that cache. Tests that switch profile also `importlib.reload` a fixed list of modules in `setUp` — copy that list (see `tests/test_ephemeral_local_flow.py`) or reuse the harness the way `tests/test_workspace_converged_api.py` does, rather than inventing a new setup.
+Dependencies are resolved lazily (`resolve_vfs_repositories()`, `get_vfs_dependencies()`; `service.py` still offers them through a module `__getattr__`), and the resolved repositories and store are cached in `runtime_state.py`. `configure_vfs_dependencies` clears that cache. Tests that switch profile also `importlib.reload` a fixed list of modules in `setUp` — copy that list (see `tests/test_ephemeral_local_flow.py`) or reuse the harness the way `tests/test_workspace_converged_api.py` does, rather than inventing a new setup.
 
-### `service.py` is a hub
+### `service.py` is a compatibility facade
 
-`service.py` re-exports nearly every internal helper under an underscore alias (`service._resolve_path`, `service._write_file`, `service._get_workspace_mirror`, …). Lower layers lazily `from iruka_vfs import service` inside functions and call through those aliases to avoid import cycles (`tests/test_import_cycles.py` guards this). Renaming or dropping an alias can break internal callers, and a test's `patch.object(service, "_x")` only takes effect where the code under test calls `service._x`.
+`service.py` re-exports the public functions and, under underscore aliases, most internal helpers (`service._resolve_path`, `service._write_file`, …). Nothing inside the package calls through it any more: each function imports what it needs from the module that defines it (`from iruka_vfs.pathing.resolution import resolve_path`). So a `patch.object(service, "_x")` changes nothing for internal callers; patch the defining module instead (`iruka_vfs.integrations.agent.shell.run_virtual_bash`, `iruka_vfs.integrations.agent.access_mode.set_workspace_access_mode`, …). The aliases stay for hosts, `examples/` and `scripts/` that still read them. The one thing still read from the module is `service._redis_client`, an override `get_redis_client` looks up.
+
+Most of those imports sit inside the function, not at the top of the file, for two reasons: import cycles between the layers (`tests/test_import_cycles.py`), and the tests that `importlib.reload` a fixed list of modules, where a name bound at import time would keep pointing at the old module. Keep a new cross-layer import inside the function unless the target is a leaf (`constants`, `models`, `timeutil`, `parse_errors`, `shell_lexer`).
 
 The flat modules `paths.py`, `memory_cache.py`, `sqlalchemy_repositories.py`, `command_runtime.py`, `workspace_mirror.py`, and `service_ops/access_mode.py` are thin re-exports of the subpackages.
 

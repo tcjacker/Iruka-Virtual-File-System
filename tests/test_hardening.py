@@ -764,9 +764,9 @@ class TreeCycleTest(_converged.ConvergedApiTestBase):
                 by_name = {node.name: node for node in mirror.nodes.values()}
                 revision = mirror.revision
                 with self.assertRaisesRegex(ValueError, "cannot move /workspace/a into itself"):
-                    filesystem._mutate_move_node(service, mirror, by_name["a"], parent_id=int(by_name["b"].id), name="a")
+                    filesystem._mutate_move_node(mirror, by_name["a"], parent_id=int(by_name["b"].id), name="a")
                 with self.assertRaisesRegex(ValueError, "into itself"):
-                    filesystem._mutate_move_node(service, mirror, by_name["a"], parent_id=int(by_name["a"].id), name="a")
+                    filesystem._mutate_move_node(mirror, by_name["a"], parent_id=int(by_name["a"].id), name="a")
                 self.assertEqual(mirror.revision, revision)
                 return None, False
 

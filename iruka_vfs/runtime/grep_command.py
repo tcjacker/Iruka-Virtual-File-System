@@ -143,7 +143,9 @@ def _name_filter(values: dict[str, list[str]]):
 
 
 def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: str = "") -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import get_node_content
+    from iruka_vfs.integrations.agent.path_guidance import format_missing_path_error
+    from iruka_vfs.pathing.resolution import resolve_path
 
     parsed, failure = _parse(name, args)
     if failure:
@@ -216,12 +218,12 @@ def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: s
     files_searched = 0
     single_file = False
     for target in targets:
-        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+        node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
         if not node:
             if "s" in flags:
                 continue
             return VirtualCommandResult(
-                "", service._format_missing_path_error(name, target, directory_style=True, db=db, session=session), 1, {}
+                "", format_missing_path_error(name, target, directory_style=True, db=db, session=session), 1, {}
             )
         single_file = len(targets) == 1 and node.node_type == "file"
         prefilter = regex if not invert and "L" not in flags and "w" not in flags and "x" not in flags and "F" not in flags else None
@@ -232,7 +234,7 @@ def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: s
                 continue
             seen.add(path)
             files_searched += 1
-            lines = service._get_node_content(db, item).splitlines()
+            lines = get_node_content(db, item).splitlines()
             matched = [number for number, line in enumerate(lines, start=1) if hit(line)]
             if max_count:
                 matched = matched[:max_count]
@@ -303,14 +305,15 @@ def _search_stdin(input_text, flags, hit, parts, before, after, max_count, shown
 
 
 def _list_files(db: Session, session, targets: list[str], accept) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.integrations.agent.path_guidance import format_missing_path_error
+    from iruka_vfs.pathing.resolution import resolve_path
 
     paths: list[str] = []
     for target in targets or ["."]:
-        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+        node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
         if not node:
             return VirtualCommandResult(
-                "", service._format_missing_path_error("rg", target, directory_style=True, db=db, session=session), 1, {}
+                "", format_missing_path_error("rg", target, directory_style=True, db=db, session=session), 1, {}
             )
         for path in find_paths(db, session.workspace_id, node, node_type="file"):
             if accept(path) and path not in paths:

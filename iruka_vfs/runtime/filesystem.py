@@ -13,27 +13,31 @@ from iruka_vfs.timeutil import utc_now
 
 
 def get_or_create_session(db: Session, workspace_id: int):
-    from iruka_vfs import service
+    from iruka_vfs import constants
+    from iruka_vfs.dependencies import get_vfs_dependencies
+    from iruka_vfs.dependency_resolution import resolve_vfs_repositories
+    from iruka_vfs.mirror.context import effective_tenant_key
+    from iruka_vfs.mirror.serialization import get_workspace_mirror
 
-    tenant_key = service._effective_tenant_key()
-    mirror = service._get_workspace_mirror(workspace_id, tenant_key=tenant_key)
+    tenant_key = effective_tenant_key()
+    mirror = get_workspace_mirror(workspace_id, tenant_key=tenant_key)
     if mirror:
         with mirror.lock:
-            return service.VirtualShellSession(
+            return get_vfs_dependencies().VirtualShellSession(
                 id=int(mirror.session_id),
                 tenant_id=tenant_key,
                 workspace_id=int(mirror.workspace_id),
                 cwd_node_id=int(mirror.cwd_node_id),
-                env_json={"PWD": service.VFS_ROOT},
+                env_json={"PWD": constants.VFS_ROOT},
                 status="active",
             )
-    session = service._repositories.session.get_active_session(db, workspace_id, tenant_key)
+    session = resolve_vfs_repositories().session.get_active_session(db, workspace_id, tenant_key)
     if session:
         return session
 
     root = get_or_create_root(db, workspace_id)
     workspace_dir = get_or_create_child_dir(db, workspace_id, root.id, "workspace")
-    return service._repositories.session.create_session(
+    return resolve_vfs_repositories().session.create_session(
         db,
         tenant_key=tenant_key,
         workspace_id=workspace_id,
@@ -44,13 +48,14 @@ def get_or_create_session(db: Session, workspace_id: int):
 
 
 def get_or_create_root(db: Session, workspace_id: int):
-    from iruka_vfs import service
+    from iruka_vfs.dependency_resolution import resolve_vfs_repositories
+    from iruka_vfs.mirror.context import effective_tenant_key
 
-    tenant_key = service._effective_tenant_key()
-    root = service._repositories.node.get_root(db, workspace_id, tenant_key)
+    tenant_key = effective_tenant_key()
+    root = resolve_vfs_repositories().node.get_root(db, workspace_id, tenant_key)
     if root:
         return root
-    return service._repositories.node.create_node(
+    return resolve_vfs_repositories().node.create_node(
         db,
         tenant_key=tenant_key,
         workspace_id=workspace_id,
@@ -63,17 +68,19 @@ def get_or_create_root(db: Session, workspace_id: int):
 
 
 def get_or_create_child_dir(db: Session, workspace_id: int, parent_id: int, name: str):
-    from iruka_vfs import service
+    from iruka_vfs.dependency_resolution import resolve_vfs_repositories
+    from iruka_vfs.mirror.context import effective_tenant_key
+    from iruka_vfs.mirror.mutation import mutate_workspace_mirror
 
-    tenant_key = service._effective_tenant_key()
-    mirror_node = service._mutate_workspace_mirror(
+    tenant_key = effective_tenant_key()
+    mirror_node = mutate_workspace_mirror(
         workspace_id,
         tenant_key=tenant_key,
-        mutate=lambda mirror: _mutate_get_or_create_child_dir(service, mirror, tenant_key, workspace_id, parent_id, name),
+        mutate=lambda mirror: _mutate_get_or_create_child_dir(mirror, tenant_key, workspace_id, parent_id, name),
     )
     if mirror_node is not None:
         return mirror_node
-    node = service._repositories.node.get_child(
+    node = resolve_vfs_repositories().node.get_child(
         db,
         tenant_key=tenant_key,
         workspace_id=workspace_id,
@@ -83,7 +90,7 @@ def get_or_create_child_dir(db: Session, workspace_id: int, parent_id: int, name
     )
     if node:
         return node
-    return service._repositories.node.create_node(
+    return resolve_vfs_repositories().node.create_node(
         db,
         tenant_key=tenant_key,
         workspace_id=workspace_id,
@@ -95,17 +102,19 @@ def get_or_create_child_dir(db: Session, workspace_id: int, parent_id: int, name
     )
 
 
-def _mutate_get_or_create_child_dir(service, mirror, tenant_key: str, workspace_id: int, parent_id: int, name: str):
+def _mutate_get_or_create_child_dir(mirror, tenant_key: str, workspace_id: int, parent_id: int, name: str):
+    from iruka_vfs.dependencies import get_vfs_dependencies
+    from iruka_vfs.mirror.indexing import ensure_children_sorted_locked, mirror_node_path_locked
     parent = mirror.nodes.get(parent_id)
     if not parent or parent.node_type != "dir":
         raise ValueError(f"invalid virtual parent: {parent_id}")
-    parent_path = service._mirror_node_path_locked(mirror, parent)
+    parent_path = mirror_node_path_locked(mirror, parent)
     target_path = f"{parent_path.rstrip('/')}/{name}" if parent_path != "/" else f"/{name}"
     existing_id = mirror.path_to_id.get(target_path)
     if existing_id is not None:
         return mirror.nodes[existing_id], False
     check_workspace_totals(mirror, added_nodes=1)
-    node = service.VirtualFileNode(
+    node = get_vfs_dependencies().VirtualFileNode(
         id=mirror.next_temp_id,
         tenant_id=tenant_key,
         workspace_id=workspace_id,
@@ -120,7 +129,7 @@ def _mutate_get_or_create_child_dir(service, mirror, tenant_key: str, workspace_
     mirror.next_temp_id -= 1
     mirror.nodes[int(node.id)] = node
     mirror.children_by_parent.setdefault(parent_id, []).append(int(node.id))
-    service._ensure_children_sorted_locked(mirror, parent_id)
+    ensure_children_sorted_locked(mirror, parent_id)
     mirror.path_to_id[target_path] = int(node.id)
     mirror.dirty_structure_node_ids.add(int(node.id))
     mirror.revision += 1
@@ -130,7 +139,7 @@ def _mutate_get_or_create_child_dir(service, mirror, tenant_key: str, workspace_
 
 
 def mkdir_parents(db: Session, session, raw_path: str) -> str:
-    from iruka_vfs import service
+    from iruka_vfs.pathing.resolution import node_path, resolve_path
 
     if raw_path.startswith("/"):
         current = get_or_create_root(db, session.workspace_id)
@@ -147,26 +156,27 @@ def mkdir_parents(db: Session, session, raw_path: str) -> str:
             if current.parent_id is not None:
                 current = must_get_node(db, int(current.parent_id))
             continue
-        child = service._resolve_path(db, session.workspace_id, int(current.id), part)
+        child = resolve_path(db, session.workspace_id, int(current.id), part)
         if child:
             if child.node_type != "dir":
                 raise ValueError(f"mkdir: cannot create directory '{raw_path}': File exists")
             current = child
             continue
         current = get_or_create_child_dir(db, session.workspace_id, int(current.id), part)
-    return service._node_path(db, current)
+    return node_path(db, current)
 
 
 def get_or_create_child_file(db: Session, workspace_id: int, parent_id: int, name: str, content: str):
-    from iruka_vfs import service
+    from iruka_vfs.dependency_resolution import resolve_vfs_repositories
+    from iruka_vfs.mirror.context import effective_tenant_key
+    from iruka_vfs.mirror.mutation import mutate_workspace_mirror
 
     check_file_size(str(name), content)
-    tenant_key = service._effective_tenant_key()
-    mirror_node = service._mutate_workspace_mirror(
+    tenant_key = effective_tenant_key()
+    mirror_node = mutate_workspace_mirror(
         workspace_id,
         tenant_key=tenant_key,
         mutate=lambda mirror: _mutate_get_or_create_child_file(
-            service,
             mirror,
             tenant_key,
             workspace_id,
@@ -177,7 +187,7 @@ def get_or_create_child_file(db: Session, workspace_id: int, parent_id: int, nam
     )
     if mirror_node is not None:
         return mirror_node
-    node = service._repositories.node.get_child(
+    node = resolve_vfs_repositories().node.get_child(
         db,
         tenant_key=tenant_key,
         workspace_id=workspace_id,
@@ -187,7 +197,7 @@ def get_or_create_child_file(db: Session, workspace_id: int, parent_id: int, nam
     )
     if node:
         return node
-    return service._repositories.node.create_node(
+    return resolve_vfs_repositories().node.create_node(
         db,
         tenant_key=tenant_key,
         workspace_id=workspace_id,
@@ -200,7 +210,6 @@ def get_or_create_child_file(db: Session, workspace_id: int, parent_id: int, nam
 
 
 def _mutate_get_or_create_child_file(
-    service,
     mirror,
     tenant_key: str,
     workspace_id: int,
@@ -208,16 +217,18 @@ def _mutate_get_or_create_child_file(
     name: str,
     content: str,
 ):
+    from iruka_vfs.dependencies import get_vfs_dependencies
+    from iruka_vfs.mirror.indexing import ensure_children_sorted_locked, mirror_node_path_locked
     parent = mirror.nodes.get(parent_id)
     if not parent or parent.node_type != "dir":
         raise ValueError(f"invalid virtual parent: {parent_id}")
-    parent_path = service._mirror_node_path_locked(mirror, parent)
+    parent_path = mirror_node_path_locked(mirror, parent)
     target_path = f"{parent_path.rstrip('/')}/{name}" if parent_path != "/" else f"/{name}"
     existing_id = mirror.path_to_id.get(target_path)
     if existing_id is not None:
         return mirror.nodes[existing_id], False
     check_workspace_totals(mirror, added_nodes=1, added_chars=len(content or ""))
-    node = service.VirtualFileNode(
+    node = get_vfs_dependencies().VirtualFileNode(
         id=mirror.next_temp_id,
         tenant_id=tenant_key,
         workspace_id=workspace_id,
@@ -232,7 +243,7 @@ def _mutate_get_or_create_child_file(
     mirror.next_temp_id -= 1
     mirror.nodes[int(node.id)] = node
     mirror.children_by_parent.setdefault(parent_id, []).append(int(node.id))
-    service._ensure_children_sorted_locked(mirror, parent_id)
+    ensure_children_sorted_locked(mirror, parent_id)
     mirror.path_to_id[target_path] = int(node.id)
     mirror.dirty_structure_node_ids.add(int(node.id))
     mirror.revision += 1
@@ -242,35 +253,38 @@ def _mutate_get_or_create_child_file(
 
 
 def write_file(db: Session, node, content: str, *, op: str) -> int:
-    from iruka_vfs import service
+    from iruka_vfs import constants
+    from iruka_vfs.dependency_resolution import resolve_vfs_repositories
+    from iruka_vfs.mirror.mutation import mutate_workspace_mirror
 
     check_file_size(str(getattr(node, "name", "") or "file"), content)
-    next_version = service._mutate_workspace_mirror(
+    next_version = mutate_workspace_mirror(
         int(node.workspace_id),
         tenant_key=getattr(node, "tenant_id", None),
-        mutate=lambda mirror: _mutate_write_file(service, mirror, node, content),
+        mutate=lambda mirror: _mutate_write_file(mirror, node, content),
     )
     if next_version is not None:
         return int(next_version)
-    if not service.MEMORY_CACHE_ENABLED:
+    if not constants.MEMORY_CACHE_ENABLED:
         base_version = node.version_no
         next_version = base_version + 1
         node.content_text = content
         node.version_no = next_version
         node.updated_at = utc_now()
-        service._repositories.node.touch_node(db, node=node)
+        resolve_vfs_repositories().node.touch_node(db, node=node)
         return int(next_version)
 
     next_version = _update_cache_after_write(node, content, op=op)
     return int(next_version)
 
 
-def _mutate_write_file(service, mirror, node, content: str):
+def _mutate_write_file(mirror, node, content: str):
+    from iruka_vfs.mirror.indexing import mirror_node_path_locked, rebuild_workspace_mirror_indexes_locked
     mirror_node = mirror.nodes.get(int(node.id))
     if mirror_node is None:
         mirror.nodes[int(node.id)] = node
         mirror_node = node
-        service._rebuild_workspace_mirror_indexes_locked(mirror)
+        rebuild_workspace_mirror_indexes_locked(mirror)
     check_workspace_totals(mirror, added_chars=len(content or "") - len(mirror_node.content_text or ""))
     base_version = int(mirror_node.version_no or 1)
     next_version = base_version + 1
@@ -285,7 +299,7 @@ def _mutate_write_file(service, mirror, node, content: str):
     record_change(
         mirror,
         "modified",
-        service._mirror_node_path_locked(mirror, mirror_node),
+        mirror_node_path_locked(mirror, mirror_node),
         node_type="file",
         version=next_version,
     )
@@ -294,12 +308,12 @@ def _mutate_write_file(service, mirror, node, content: str):
 
 
 def move_node(db: Session, node, *, parent_id: int, name: str) -> int:
-    from iruka_vfs import service
+    from iruka_vfs.mirror.mutation import mutate_workspace_mirror
 
-    next_version = service._mutate_workspace_mirror(
+    next_version = mutate_workspace_mirror(
         int(node.workspace_id),
         tenant_key=getattr(node, "tenant_id", None),
-        mutate=lambda mirror: _mutate_move_node(service, mirror, node, parent_id=parent_id, name=name),
+        mutate=lambda mirror: _mutate_move_node(mirror, node, parent_id=parent_id, name=name),
     )
     if next_version is not None:
         _persist_node_metadata(db, node, parent_id=parent_id, name=name, version_no=next_version)
@@ -309,13 +323,14 @@ def move_node(db: Session, node, *, parent_id: int, name: str) -> int:
     return int(next_version)
 
 
-def _mutate_move_node(service, mirror, node, *, parent_id: int, name: str):
+def _mutate_move_node(mirror, node, *, parent_id: int, name: str):
+    from iruka_vfs.mirror.indexing import mirror_node_path_locked, rebuild_workspace_mirror_indexes_locked
     mirror_node = mirror.nodes.get(int(node.id))
     if mirror_node is None:
         mirror.nodes[int(node.id)] = node
         mirror_node = node
-        service._rebuild_workspace_mirror_indexes_locked(mirror)
-    old_path = service._mirror_node_path_locked(mirror, mirror_node)
+        rebuild_workspace_mirror_indexes_locked(mirror)
+    old_path = mirror_node_path_locked(mirror, mirror_node)
     # Refuse a move that would put the node below itself: the result would be a loop
     # that no path lookup can leave.
     ancestor_id: int | None = int(parent_id)
@@ -332,11 +347,11 @@ def _mutate_move_node(service, mirror, node, *, parent_id: int, name: str):
     mirror_node.updated_at = utc_now()
     mirror.dirty_structure_node_ids.add(int(mirror_node.id))
     mirror.revision += 1
-    service._rebuild_workspace_mirror_indexes_locked(mirror)
+    rebuild_workspace_mirror_indexes_locked(mirror)
     record_change(
         mirror,
         "moved",
-        service._mirror_node_path_locked(mirror, mirror_node),
+        mirror_node_path_locked(mirror, mirror_node),
         node_type=str(mirror_node.node_type or "file"),
         version=int(mirror_node.version_no),
         old_path=old_path,
@@ -346,20 +361,20 @@ def _mutate_move_node(service, mirror, node, *, parent_id: int, name: str):
 
 
 def delete_node(db: Session, node) -> None:
-    from iruka_vfs import service
+    from iruka_vfs.mirror.mutation import mutate_workspace_mirror
 
     tenant_key = getattr(node, "tenant_id", None)
-    service._mutate_workspace_mirror(
+    mutate_workspace_mirror(
         int(node.workspace_id),
         tenant_key=tenant_key,
-        mutate=lambda mirror: _mutate_delete_node(service, mirror, node),
+        mutate=lambda mirror: _mutate_delete_node(mirror, node),
     )
     _persist_delete_node(db, node)
 
 
 def delete_nodes(db: Session, nodes: list) -> None:
     """Delete several nodes in one mirror mutation; give children before their parents."""
-    from iruka_vfs import service
+    from iruka_vfs.mirror.mutation import mutate_workspace_mirror
 
     if not nodes:
         return
@@ -367,17 +382,18 @@ def delete_nodes(db: Session, nodes: list) -> None:
     def mutate(mirror):
         changed = False
         for node in nodes:
-            changed = _mutate_delete_node(service, mirror, node)[1] or changed
+            changed = _mutate_delete_node(mirror, node)[1] or changed
         return changed, changed
 
-    service._mutate_workspace_mirror(
+    mutate_workspace_mirror(
         int(nodes[0].workspace_id), tenant_key=getattr(nodes[0], "tenant_id", None), mutate=mutate
     )
     for node in nodes:
         _persist_delete_node(db, node)
 
 
-def _mutate_delete_node(service, mirror, node):
+def _mutate_delete_node(mirror, node):
+    from iruka_vfs.mirror.indexing import mirror_node_path_locked, rebuild_workspace_mirror_indexes_locked
     node_id = int(node.id)
     doomed = mirror.nodes.get(node_id)
     if doomed is None:
@@ -385,7 +401,7 @@ def _mutate_delete_node(service, mirror, node):
     record_change(
         mirror,
         "deleted",
-        service._mirror_node_path_locked(mirror, doomed),
+        mirror_node_path_locked(mirror, doomed),
         node_type=str(doomed.node_type or "file"),
         version=None,
     )
@@ -397,17 +413,18 @@ def _mutate_delete_node(service, mirror, node):
         mirror.children_by_parent[parent_id] = [child_id for child_id in children if int(child_id) != node_id]
     mirror.dirty_structure_node_ids.discard(node_id)
     mirror.dirty_content_node_ids.discard(node_id)
-    service._rebuild_workspace_mirror_indexes_locked(mirror)
+    rebuild_workspace_mirror_indexes_locked(mirror)
     mirror.revision += 1
     _cache_metric_inc("write_ops")
     return True, True
 
 
 def _persist_node_metadata(db: Session, node, *, parent_id: int, name: str, version_no: int) -> None:
-    from iruka_vfs import service
+    from iruka_vfs.dependency_resolution import resolve_vfs_repositories
+    from iruka_vfs.mirror.context import effective_tenant_key
 
-    tenant_key = service._effective_tenant_key(getattr(node, "tenant_id", None))
-    service._repositories.node.update_node_content(
+    tenant_key = effective_tenant_key(getattr(node, "tenant_id", None))
+    resolve_vfs_repositories().node.update_node_content(
         db,
         node_id=int(node.id),
         tenant_key=tenant_key,
@@ -420,9 +437,9 @@ def _persist_node_metadata(db: Session, node, *, parent_id: int, name: str, vers
 
 
 def _persist_delete_node(db: Session, node) -> None:
-    from iruka_vfs import service
+    from iruka_vfs.dependency_resolution import resolve_vfs_repositories
 
-    repository = service._repositories.node
+    repository = resolve_vfs_repositories().node
     if hasattr(repository, "state"):
         repository.state.nodes.pop(int(node.id), None)
         return
@@ -432,22 +449,23 @@ def _persist_delete_node(db: Session, node) -> None:
 
 
 def must_get_node(db: Session, node_id: int | None):
-    from iruka_vfs import service
+    from iruka_vfs.dependency_resolution import resolve_vfs_repositories
+    from iruka_vfs.mirror.context import active_workspace_mirror, effective_tenant_key
 
     if not node_id:
         raise ValueError("missing virtual node id")
     from iruka_vfs.service_ops.state import workspace_state_uses_redis
 
     if not workspace_state_uses_redis():
-        active = service._active_workspace_mirror()
+        active = active_workspace_mirror()
         mirrors = [active] if active else []
         for mirror in mirrors:
             with mirror.lock:
                 node = mirror.nodes.get(int(node_id))
                 if node:
                     return node
-    tenant_key = service._effective_tenant_key()
-    node = service._repositories.node.get_node(db, node_id, tenant_key)
+    tenant_key = effective_tenant_key()
+    node = resolve_vfs_repositories().node.get_node(db, node_id, tenant_key)
     if not node:
         raise ValueError(f"virtual node not found: {node_id}")
     return node

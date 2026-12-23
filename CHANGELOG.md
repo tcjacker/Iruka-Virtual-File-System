@@ -20,6 +20,7 @@
 - Following from the single scan of the command line: `cmd > out 2>&1` is accepted; `cat a || cat <<EOF` and `cat <<EOF > a && echo ok` (commands after a heredoc on its first line) run as chains; a group may span lines; a here-string may be followed by a pipe (`grep x <<< 'text' | sort`); `ls & pwd` is refused as `unsupported_background` instead of passing `&` and `pwd` to `ls`; a `( ... )` in the middle of a command is refused as `unsupported_group_position`.
 - Inside double quotes `\$` and `` \` `` now give `$` and a backtick, as in a shell; the backslash used to stay in the text.
 - **`mv` replaces an existing file**, as a shell does, so `sed ... f > f.tmp && mv f.tmp f` works. The replaced text stays in the file history (`workspace.history` / `restore`). `mv -n` keeps the existing file. Moving a directory onto a file, or anything onto an existing directory of the same name, is still refused. `cp` and `>` still refuse to replace a file.
+- Internal code no longer calls through `iruka_vfs.service`: every function imports what it uses from the module that defines it. The module and its underscore aliases remain for hosts that read them, but replacing one (`service._write_file = ...`, `patch.object(service, "run_virtual_bash")`) no longer changes what the package itself calls. Patch the defining module instead, for example `iruka_vfs.integrations.agent.shell.run_virtual_bash`.
 
 ### Fixed
 

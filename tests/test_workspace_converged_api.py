@@ -72,9 +72,10 @@ class RunTest(ConvergedApiTestBase):
         handle = self._handle(903)
         with self.SessionLocal() as db:
             handle.ensure(db, include_tree=False)
-            from iruka_vfs import service
+            import iruka_vfs.integrations.agent.access_mode as access_mode
+            import iruka_vfs.integrations.agent.shell as shell
 
-            with patch.object(service, "run_virtual_bash", side_effect=RuntimeError("boom")):
+            with patch.object(shell, "run_virtual_bash", side_effect=RuntimeError("boom")):
                 with self.assertRaisesRegex(RuntimeError, "boom"):
                     handle.run(db, "pwd")
             self.assertEqual(self._mode(db, handle), "host")
@@ -83,17 +84,18 @@ class RunTest(ConvergedApiTestBase):
         handle = self._handle(904)
         with self.SessionLocal() as db:
             handle.ensure(db, include_tree=False)
-            from iruka_vfs import service
+            import iruka_vfs.integrations.agent.access_mode as access_mode
+            import iruka_vfs.integrations.agent.shell as shell
 
-            real_set_mode = service.set_workspace_access_mode
+            real_set_mode = access_mode.set_workspace_access_mode
 
             def flaky_set_mode(*args, **kwargs):
                 if kwargs.get("mode") == "host":
                     raise TimeoutError("lock busy")
                 return real_set_mode(*args, **kwargs)
 
-            with patch.object(service, "run_virtual_bash", side_effect=RuntimeError("boom")), patch.object(
-                service, "set_workspace_access_mode", side_effect=flaky_set_mode
+            with patch.object(shell, "run_virtual_bash", side_effect=RuntimeError("boom")), patch.object(
+                access_mode, "set_workspace_access_mode", side_effect=flaky_set_mode
             ), self.assertLogs("iruka_vfs.sdk.workspace_handle", level="ERROR"):
                 with self.assertRaises(RuntimeError) as ctx:
                     handle.run(db, "pwd")
@@ -105,16 +107,17 @@ class RunTest(ConvergedApiTestBase):
         handle = self._handle(905)
         with self.SessionLocal() as db:
             handle.ensure(db, include_tree=False)
-            from iruka_vfs import service
+            import iruka_vfs.integrations.agent.access_mode as access_mode
+            import iruka_vfs.integrations.agent.shell as shell
 
-            real_set_mode = service.set_workspace_access_mode
+            real_set_mode = access_mode.set_workspace_access_mode
 
             def flaky_set_mode(*args, **kwargs):
                 if kwargs.get("mode") == "host":
                     raise TimeoutError("lock busy")
                 return real_set_mode(*args, **kwargs)
 
-            with patch.object(service, "set_workspace_access_mode", side_effect=flaky_set_mode), self.assertLogs(
+            with patch.object(access_mode, "set_workspace_access_mode", side_effect=flaky_set_mode), self.assertLogs(
                 "iruka_vfs.sdk.workspace_handle", level="ERROR"
             ):
                 with self.assertRaises(TimeoutError) as ctx:
@@ -136,16 +139,17 @@ class AgentSessionTest(ConvergedApiTestBase):
         handle = self._handle(961)
         with self.SessionLocal() as db:
             handle.ensure(db, include_tree=False)
-            from iruka_vfs import service
+            import iruka_vfs.integrations.agent.access_mode as access_mode
+            import iruka_vfs.integrations.agent.shell as shell
 
-            real_set_mode = service.set_workspace_access_mode
+            real_set_mode = access_mode.set_workspace_access_mode
             switches: list[tuple[str, bool]] = []
 
             def recording_set_mode(*args, **kwargs):
                 switches.append((kwargs["mode"], kwargs["flush"]))
                 return real_set_mode(*args, **kwargs)
 
-            with patch.object(service, "set_workspace_access_mode", side_effect=recording_set_mode):
+            with patch.object(access_mode, "set_workspace_access_mode", side_effect=recording_set_mode):
                 with handle.agent_session(db) as shell:
                     self.assertEqual(self._mode(db, handle), "agent")
                     shell.run("edit /workspace/files/demo.txt --find line1 --replace LINE1")

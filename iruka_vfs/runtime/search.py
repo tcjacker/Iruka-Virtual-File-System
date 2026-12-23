@@ -39,13 +39,13 @@ def count_text_matches(text: str, pattern: str, *, invert_match: bool = False) -
 
 
 def search_nodes(db: Session, workspace_id: int, node, pattern: str, *, invert_match: bool = False, ignore_case: bool = False) -> list[str]:
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import get_node_content
 
     regex = safe_compile(pattern, ignore_case=ignore_case)
     file_nodes = collect_files_for_search(db, workspace_id, node, pattern=pattern, regex=regex)
     matches: list[str] = []
     for item in file_nodes:
-        content_text = service._get_node_content(db, item)
+        content_text = get_node_content(db, item)
         for i, line in enumerate(content_text.splitlines(), start=1):
             if _line_matches(line, pattern, regex, invert_match=invert_match):
                 matches.append(f"{search_display_path(db, item)}:{i}:{line}")
@@ -53,13 +53,13 @@ def search_nodes(db: Session, workspace_id: int, node, pattern: str, *, invert_m
 
 
 def search_matching_file_paths(db: Session, workspace_id: int, node, pattern: str, *, invert_match: bool = False, ignore_case: bool = False) -> list[str]:
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import get_node_content
 
     regex = safe_compile(pattern, ignore_case=ignore_case)
     file_nodes = collect_files_for_search(db, workspace_id, node, pattern=pattern, regex=regex)
     matches: list[str] = []
     for item in file_nodes:
-        content_text = service._get_node_content(db, item)
+        content_text = get_node_content(db, item)
         file_hit = False
         for line in content_text.splitlines():
             if _line_matches(line, pattern, regex, invert_match=invert_match):
@@ -71,13 +71,13 @@ def search_matching_file_paths(db: Session, workspace_id: int, node, pattern: st
 
 
 def search_match_counts(db: Session, workspace_id: int, node, pattern: str, *, invert_match: bool = False, ignore_case: bool = False) -> list[tuple[str, int]]:
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import get_node_content
 
     regex = safe_compile(pattern, ignore_case=ignore_case)
     file_nodes = collect_files_for_search(db, workspace_id, node, pattern=pattern, regex=regex)
     counts: list[tuple[str, int]] = []
     for item in file_nodes:
-        content_text = service._get_node_content(db, item)
+        content_text = get_node_content(db, item)
         match_count = 0
         for line in content_text.splitlines():
             if _line_matches(line, pattern, regex, invert_match=invert_match):
@@ -88,15 +88,17 @@ def search_match_counts(db: Session, workspace_id: int, node, pattern: str, *, i
 
 
 def search_display_path(db: Session, node) -> str:
-    from iruka_vfs import service
+    from iruka_vfs.pathing.resolution import node_path as _node_path
 
     if node.parent_id is None and node.name.startswith("/"):
         return node.name
-    return service._node_path(db, node)
+    return _node_path(db, node)
 
 
 def exec_find(db: Session, session, args: list[str]) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import get_node_content
+    from iruka_vfs.pathing.resolution import list_children, node_path as _node_path, resolve_path
+    from iruka_vfs.runtime.executor import exec_argv
 
     target = "."
     name_patterns: list[str] = []
@@ -214,11 +216,11 @@ def exec_find(db: Session, session, args: list[str]) -> VirtualCommandResult:
             return VirtualCommandResult("", "find: only a single search root is supported", 1, {})
         target = positional[0]
 
-    node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+    node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
     if not node:
         return VirtualCommandResult("", format_missing_path_error("find", target, directory_style=True, db=db, session=session), 1, {})
 
-    root_path = service._node_path(db, node)
+    root_path = _node_path(db, node)
     type_filter = next(iter(types)) if types is not None and len(types) == 1 else None
     matches = [] if types == set() else find_paths(db, session.workspace_id, node, node_type=type_filter, max_depth=max_depth)
 
@@ -229,12 +231,12 @@ def exec_find(db: Session, session, args: list[str]) -> VirtualCommandResult:
         if kind == "iname":
             return fnmatch.fnmatchcase(name.lower(), pattern.lower())
         if kind == "empty":
-            found = service._resolve_path(db, session.workspace_id, session.cwd_node_id, path)
+            found = resolve_path(db, session.workspace_id, session.cwd_node_id, path)
             if found is None:
                 return False
             if found.node_type == "dir":
-                return not service._list_children(db, session.workspace_id, int(found.id))
-            return service._get_node_content(db, found) == ""
+                return not list_children(db, session.workspace_id, int(found.id))
+            return get_node_content(db, found) == ""
         return fnmatch.fnmatchcase(path, pattern)
 
     def depth(path: str) -> int:
@@ -293,14 +295,14 @@ def exec_find(db: Session, session, args: list[str]) -> VirtualCommandResult:
         argv: list[str] = []
         for token in exec_tokens:
             argv.extend(matches if token == "{}" else [token])
-        return service._exec_argv(db, session, argv, input_text="")
+        return exec_argv(db, session, argv, input_text="")
     if exec_tokens is not None:
         return _run_find_exec(
             db,
             session,
             matches,
             exec_tokens,
-            root_path=service._node_path(db, node),
+            root_path=_node_path(db, node),
             name_patterns=name_patterns,
             type_filter=type_filter,
         )
@@ -310,7 +312,7 @@ def exec_find(db: Session, session, args: list[str]) -> VirtualCommandResult:
             "",
             1,
             {
-                "path": service._node_path(db, node),
+                "path": _node_path(db, node),
                 "match_count": 0,
                 "name_patterns": list(name_patterns),
                 "type_filter": type_filter,
@@ -321,7 +323,7 @@ def exec_find(db: Session, session, args: list[str]) -> VirtualCommandResult:
         "",
         0,
         {
-            "path": service._node_path(db, node),
+            "path": _node_path(db, node),
             "match_count": len(matches),
             "name_patterns": list(name_patterns),
             "type_filter": type_filter,
@@ -331,22 +333,24 @@ def exec_find(db: Session, session, args: list[str]) -> VirtualCommandResult:
 
 def _run_find_delete(db: Session, session, matches: list[str]) -> VirtualCommandResult:
     """find -delete: the matched files, and matched directories that are empty afterwards."""
-    from iruka_vfs import service
+    from iruka_vfs.pathing.resolution import list_children, resolve_path
+    from iruka_vfs.runtime.filesystem import delete_node
+    from iruka_vfs.service_ops.file_api import allow_write_path
 
     removed: list[str] = []
     kept: list[str] = []
     for path in sorted(matches, key=lambda item: item.count("/"), reverse=True):
-        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, path)
+        node = resolve_path(db, session.workspace_id, session.cwd_node_id, path)
         if node is None:
             continue
-        allowed, deny_reason = service._allow_write_path(db, session, path)
+        allowed, deny_reason = allow_write_path(db, session, path)
         if not allowed or node.parent_id is None or path.rstrip("/") in ("", "/workspace"):
             kept.append(f"find: cannot delete {path}: {deny_reason or 'it is the workspace root'}")
             continue
-        if node.node_type == "dir" and service._list_children(db, session.workspace_id, int(node.id)):
+        if node.node_type == "dir" and list_children(db, session.workspace_id, int(node.id)):
             kept.append(f"find: cannot delete {path}: directory not empty")
             continue
-        service.delete_node(db, node)
+        delete_node(db, node)
         removed.append(path)
     removed.sort()
     return VirtualCommandResult(
@@ -383,7 +387,7 @@ def _run_find_exec(
     name_patterns: list[str],
     type_filter: str | None,
 ) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.runtime.executor import exec_argv
 
     if not any("{}" in token for token in exec_tokens):
         return VirtualCommandResult("", "find: -exec command must include {}", 1, {})
@@ -393,7 +397,7 @@ def _run_find_exec(
     for matched_path in matches:
         # {} is replaced wherever it stands, also inside an argument such as {}.bak.
         argv = [token.replace("{}", matched_path) for token in exec_tokens]
-        result = service._exec_argv(db, session, argv, input_text="")
+        result = exec_argv(db, session, argv, input_text="")
         nested_results.append({"argv": argv, "exit_code": result.exit_code, "artifacts": result.artifacts})
         if result.exit_code == 0 and result.stdout:
             stdout_lines.extend(line for line in result.stdout.splitlines() if line)
@@ -447,9 +451,13 @@ def collect_files_for_search(
     pattern: str,
     regex: re.Pattern[str] | None,
 ) -> list:
-    from iruka_vfs import service
+    from iruka_vfs.dependencies import get_vfs_dependencies
+    from iruka_vfs.dependency_resolution import resolve_vfs_repositories
+    from iruka_vfs.mirror.context import effective_tenant_key
+    from iruka_vfs.mirror.serialization import get_workspace_mirror
+    from iruka_vfs.pathing.resolution import node_path as _node_path
 
-    mirror = service._get_workspace_mirror(workspace_id, tenant_key=getattr(node, "tenant_id", None))
+    mirror = get_workspace_mirror(workspace_id, tenant_key=getattr(node, "tenant_id", None))
     if mirror:
         with mirror.lock:
             if node.node_type == "file":
@@ -462,11 +470,11 @@ def collect_files_for_search(
 
     ignore_case = bool(regex is not None and regex.flags & re.IGNORECASE)
     literal = not REGEX_META_CHARS.search(pattern)
-    base_path = service._node_path(db, node)
+    base_path = _node_path(db, node)
     root_id = int(node.id)
-    tenant_key = service._effective_tenant_key(getattr(node, "tenant_id", None))
+    tenant_key = effective_tenant_key(getattr(node, "tenant_id", None))
 
-    rows = service._repositories.node.search_subtree_files(
+    rows = resolve_vfs_repositories().node.search_subtree_files(
         db,
         tenant_key=tenant_key,
         workspace_id=workspace_id,
@@ -483,7 +491,7 @@ def collect_files_for_search(
         rel_path = str(row["rel_path"] or "")
         virtual_path = base_path if not rel_path else f"{base_path.rstrip('/')}/{rel_path}" if base_path != "/" else f"/{rel_path}"
         out.append(
-            service.VirtualFileNode(
+            get_vfs_dependencies().VirtualFileNode(
                 id=int(row["id"]),
                 tenant_id=tenant_key,
                 workspace_id=workspace_id,
@@ -507,15 +515,15 @@ def find_paths(
     max_depth: int | None = None,
 ) -> list[str]:
     """Paths under ``node`` (itself included, at depth 0), down to ``max_depth`` levels."""
-    from iruka_vfs import service
+    from iruka_vfs.mirror.serialization import get_workspace_mirror
 
-    mirror = service._get_workspace_mirror(workspace_id, tenant_key=getattr(node, "tenant_id", None))
+    mirror = get_workspace_mirror(workspace_id, tenant_key=getattr(node, "tenant_id", None))
     if mirror:
         with mirror.lock:
             out: list[str] = []
             start = mirror.nodes.get(int(node.id), node)
             _collect_find_paths_locked(
-                service, mirror, start, out, name_pattern=name_pattern, node_type=node_type, depth_left=max_depth
+                mirror, start, out, name_pattern=name_pattern, node_type=node_type, depth_left=max_depth
             )
             return out
 
@@ -525,9 +533,10 @@ def find_paths(
 
 
 def collect_files(db: Session, workspace_id: int, parent_id: int) -> list:
-    from iruka_vfs import service
+    from iruka_vfs.mirror.serialization import get_workspace_mirror
+    from iruka_vfs.pathing.resolution import list_children
 
-    mirror = service._get_workspace_mirror(workspace_id)
+    mirror = get_workspace_mirror(workspace_id)
     if mirror:
         with mirror.lock:
             out: list = []
@@ -545,7 +554,7 @@ def collect_files(db: Session, workspace_id: int, parent_id: int) -> list:
     stack = [parent_id]
     while stack:
         node_id = stack.pop()
-        children = service._list_children(db, workspace_id, node_id)
+        children = list_children(db, workspace_id, node_id)
         for child in children:
             if child.node_type == "file":
                 out.append(child)
@@ -555,9 +564,10 @@ def collect_files(db: Session, workspace_id: int, parent_id: int) -> list:
 
 
 def _collect_find_paths_locked(
-    service, mirror, node, out: list[str], *, name_pattern: str | None, node_type: str | None, depth_left: int | None = None
+    mirror, node, out: list[str], *, name_pattern: str | None, node_type: str | None, depth_left: int | None = None
 ) -> None:
-    node_path = service._mirror_node_path_locked(mirror, node)
+    from iruka_vfs.mirror.indexing import mirror_node_path_locked
+    node_path = mirror_node_path_locked(mirror, node)
     if _find_node_matches(node, name_pattern=name_pattern, node_type=node_type):
         out.append(node_path)
     if node.node_type != "dir" or depth_left == 0:
@@ -567,7 +577,7 @@ def _collect_find_paths_locked(
     for child_id in child_ids:
         child = mirror.nodes[child_id]
         _collect_find_paths_locked(
-            service, mirror, child, out, name_pattern=name_pattern, node_type=node_type, depth_left=below
+            mirror, child, out, name_pattern=name_pattern, node_type=node_type, depth_left=below
         )
 
 
@@ -581,15 +591,15 @@ def _collect_find_paths(
     node_type: str | None,
     depth_left: int | None = None,
 ) -> None:
-    from iruka_vfs import service
+    from iruka_vfs.pathing.resolution import list_children, node_path as _node_path
 
-    node_path = service._node_path(db, node)
+    node_path = _node_path(db, node)
     if _find_node_matches(node, name_pattern=name_pattern, node_type=node_type):
         out.append(node_path)
     if node.node_type != "dir" or depth_left == 0:
         return
     below = None if depth_left is None else depth_left - 1
-    for child in service._list_children(db, workspace_id, node.id):
+    for child in list_children(db, workspace_id, node.id):
         _collect_find_paths(db, workspace_id, child, out, name_pattern=name_pattern, node_type=node_type, depth_left=below)
 
 

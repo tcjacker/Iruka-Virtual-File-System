@@ -22,7 +22,9 @@ def _fail(name: str, message: str) -> VirtualCommandResult:
 
 def _read_inputs(db: Session, session, name: str, targets: list[str], input_text: str):
     """The text of each target, in order (``-`` or no target: the piped input)."""
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import get_node_content
+    from iruka_vfs.integrations.agent.path_guidance import format_missing_path_error
+    from iruka_vfs.pathing.resolution import node_path as _node_path, resolve_path
 
     if not targets:
         return [input_text], [], None
@@ -32,13 +34,13 @@ def _read_inputs(db: Session, session, name: str, targets: list[str], input_text
         if target == "-":
             texts.append(input_text)
             continue
-        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+        node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
         if node is not None and node.node_type == "dir":
             return [], [], _fail(name, f"{target}: is a directory")
         if not node:
-            return [], [], VirtualCommandResult("", service._format_missing_path_error(name, target, db=db, session=session), 1, {})
-        texts.append(service._get_node_content(db, node))
-        files.append(service._node_path(db, node))
+            return [], [], VirtualCommandResult("", format_missing_path_error(name, target, db=db, session=session), 1, {})
+        texts.append(get_node_content(db, node))
+        files.append(_node_path(db, node))
     return texts, files, None
 
 
@@ -251,7 +253,7 @@ def exec_diff(db: Session, session, args: list[str], *, input_text: str) -> Virt
 
 
 def exec_tee(db: Session, session, args: list[str], *, input_text: str) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.runtime.executor import apply_redirect
 
     options, targets, error = _split_flags(args, known="a")
     if error or not targets:
@@ -259,7 +261,7 @@ def exec_tee(db: Session, session, args: list[str], *, input_text: str) -> Virtu
     written: list[str] = []
     for target in targets:
         # The same rules as a redirect: `tee FILE` does not replace an existing file.
-        result = service._apply_redirect(
+        result = apply_redirect(
             db, session, output_text=input_text, redirect={"op": ">>" if options.get("a") else ">", "path": target, "force": False}
         )
         if result.exit_code != 0:
@@ -271,7 +273,11 @@ def exec_tee(db: Session, session, args: list[str], *, input_text: str) -> Virtu
 
 
 def exec_sed(db: Session, session, args: list[str], *, input_text: str) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import get_node_content
+    from iruka_vfs.integrations.agent.path_guidance import format_missing_path_error
+    from iruka_vfs.pathing.resolution import node_path as _node_path, resolve_path
+    from iruka_vfs.runtime.filesystem import write_file
+    from iruka_vfs.service_ops.file_api import allow_write_path
 
     quiet = in_place = extended = False
     scripts: list[str] = []
@@ -331,21 +337,21 @@ def exec_sed(db: Session, session, args: list[str], *, input_text: str) -> Virtu
         return _fail("sed", "-i needs a file to edit")
     edits: list[tuple[object, str, str]] = []
     for target in positional:
-        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+        node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
         if not node or node.node_type != "file":
-            return VirtualCommandResult("", service._format_missing_path_error("sed", target, db=db, session=session), 1, {})
-        node_path = service._node_path(db, node)
-        allowed, deny_reason = service._allow_write_path(db, session, node_path)
+            return VirtualCommandResult("", format_missing_path_error("sed", target, db=db, session=session), 1, {})
+        node_path = _node_path(db, node)
+        allowed, deny_reason = allow_write_path(db, session, node_path)
         if not allowed:
             return VirtualCommandResult("", f"sed: {deny_reason}", 1, {"path": node_path})
-        edits.append((node, node_path, text_tools.apply_sed(service._get_node_content(db, node), ops, quiet=quiet)))
+        edits.append((node, node_path, text_tools.apply_sed(get_node_content(db, node), ops, quiet=quiet)))
     changed: list[str] = []
     unchanged: list[str] = []
     for node, node_path, after in edits:
-        if after == service._get_node_content(db, node):
+        if after == get_node_content(db, node):
             unchanged.append(node_path)
             continue
-        service._write_file(db, node, after, op="sed")
+        write_file(db, node, after, op="sed")
         changed.append(node_path)
     report = [f"edited {path}" for path in changed] + [f"no change in {path} (nothing matched)" for path in unchanged]
     artifacts: dict = {"written_paths": changed, "unchanged_paths": unchanged}

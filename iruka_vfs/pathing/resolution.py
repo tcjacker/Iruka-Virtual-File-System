@@ -20,7 +20,6 @@ def resolve_parent_for_create(
     cwd_node_id: int,
     raw_path: str,
 ) -> tuple[Any | None, str]:
-    from iruka_vfs import service
 
     cleaned = raw_path.rstrip("/")
     if not cleaned:
@@ -30,22 +29,24 @@ def resolve_parent_for_create(
         return None, ""
     if not parent_path:
         base = "/" if raw_path.startswith("/") else "."
-        parent = service._resolve_path(db, workspace_id, cwd_node_id, base)
+        parent = resolve_path(db, workspace_id, cwd_node_id, base)
         return parent, leaf
-    parent = service._resolve_path(db, workspace_id, cwd_node_id, parent_path)
+    parent = resolve_path(db, workspace_id, cwd_node_id, parent_path)
     if not parent or parent.node_type != "dir":
         return None, leaf
     return parent, leaf
 
 
 def resolve_path(db: Session, workspace_id: int, cwd_node_id: int, path: str) -> Any | None:
-    from iruka_vfs import service
+    from iruka_vfs.mirror.context import effective_tenant_key
+    from iruka_vfs.mirror.serialization import get_workspace_mirror
+    from iruka_vfs.runtime.filesystem import get_or_create_root, must_get_node
     from iruka_vfs.service_ops.state import workspace_state_uses_redis
 
-    tenant_key = service._effective_tenant_key()
-    mirror = None if workspace_state_uses_redis() else service._get_workspace_mirror(workspace_id, tenant_key=tenant_key)
+    tenant_key = effective_tenant_key()
+    mirror = None if workspace_state_uses_redis() else get_workspace_mirror(workspace_id, tenant_key=tenant_key)
     if mirror is None:
-        mirror = service._get_workspace_mirror(workspace_id, tenant_key=tenant_key)
+        mirror = get_workspace_mirror(workspace_id, tenant_key=tenant_key)
     if mirror:
         with mirror.lock:
             if not path:
@@ -86,13 +87,13 @@ def resolve_path(db: Session, workspace_id: int, cwd_node_id: int, path: str) ->
     if not path:
         return None
     if path == "/":
-        return service._get_or_create_root(db, workspace_id)
+        return get_or_create_root(db, workspace_id)
 
     if path.startswith("/"):
-        current = service._get_or_create_root(db, workspace_id)
+        current = get_or_create_root(db, workspace_id)
         parts = [item for item in path.split("/") if item]
     else:
-        current = service._must_get_node(db, cwd_node_id)
+        current = must_get_node(db, cwd_node_id)
         parts = [item for item in path.split("/") if item]
 
     repositories = resolve_vfs_repositories()
@@ -152,13 +153,14 @@ def resolve_path(db: Session, workspace_id: int, cwd_node_id: int, path: str) ->
 
 
 def list_children(db: Session, workspace_id: int, parent_id: int) -> list[Any]:
-    from iruka_vfs import service
+    from iruka_vfs.mirror.context import effective_tenant_key
+    from iruka_vfs.mirror.serialization import get_workspace_mirror
     from iruka_vfs.service_ops.state import workspace_state_uses_redis
 
-    tenant_key = service._effective_tenant_key()
-    mirror = None if workspace_state_uses_redis() else service._get_workspace_mirror(workspace_id, tenant_key=tenant_key)
+    tenant_key = effective_tenant_key()
+    mirror = None if workspace_state_uses_redis() else get_workspace_mirror(workspace_id, tenant_key=tenant_key)
     if mirror is None:
-        mirror = service._get_workspace_mirror(workspace_id, tenant_key=tenant_key)
+        mirror = get_workspace_mirror(workspace_id, tenant_key=tenant_key)
     if mirror:
         with mirror.lock:
             return [mirror.nodes[child_id] for child_id in mirror.children_by_parent.get(parent_id, [])]
@@ -181,17 +183,19 @@ def list_children(db: Session, workspace_id: int, parent_id: int) -> list[Any]:
 
 
 def node_path(db: Session, node: Any) -> str:
-    from iruka_vfs import service
+    from iruka_vfs.mirror.context import effective_tenant_key
+    from iruka_vfs.mirror.indexing import mirror_node_path_locked
+    from iruka_vfs.mirror.serialization import get_workspace_mirror
     from iruka_vfs.service_ops.state import workspace_state_uses_redis
 
-    tenant_key = service._effective_tenant_key(getattr(node, "tenant_id", None))
-    mirror = None if workspace_state_uses_redis() else service._get_workspace_mirror(int(node.workspace_id), tenant_key=tenant_key)
+    tenant_key = effective_tenant_key(getattr(node, "tenant_id", None))
+    mirror = None if workspace_state_uses_redis() else get_workspace_mirror(int(node.workspace_id), tenant_key=tenant_key)
     if mirror is None:
-        mirror = service._get_workspace_mirror(int(node.workspace_id), tenant_key=tenant_key)
+        mirror = get_workspace_mirror(int(node.workspace_id), tenant_key=tenant_key)
     if mirror:
         with mirror.lock:
             mirror_node = mirror.nodes.get(int(node.id), node)
-            return service._mirror_node_path_locked(mirror, mirror_node)
+            return mirror_node_path_locked(mirror, mirror_node)
     if node.parent_id is None:
         return "/"
     names = [node.name]

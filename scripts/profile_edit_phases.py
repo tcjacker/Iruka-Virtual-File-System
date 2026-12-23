@@ -190,21 +190,23 @@ def timed_wrapper(
 def install_tracing(recorder: EventRecorder, scenario: str) -> PatchManager:
     from iruka_vfs import service
     from iruka_vfs import workspace_mirror
+    import iruka_vfs.integrations.agent.shell as shell
+    import iruka_vfs.runtime.editing as editing
+    import iruka_vfs.runtime.executor as executor
+    import iruka_vfs.runtime.filesystem as filesystem
+    import iruka_vfs.runtime.logging_support as logging_support
+    import iruka_vfs.service_ops.bootstrap as bootstrap
 
     patches = PatchManager()
     client = service._get_redis_client()
 
     for target, attr, label in [
-        (service, "run_virtual_bash", "service.run_virtual_bash"),
-        (service, "ensure_virtual_workspace", "service.ensure_virtual_workspace"),
-        (service, "_ensure_async_log_worker", "service.ensure_async_log_worker"),
-        (service, "_ensure_workspace_checkpoint_worker_api", "service.ensure_workspace_checkpoint_worker"),
-        (service, "_ensure_mem_cache_worker_api", "service.ensure_mem_cache_worker"),
-        (service, "_run_command_chain", "service.run_command_chain"),
-        (service, "_exec_edit", "service.exec_edit"),
-        (service, "_write_file", "service.write_file"),
-        (service, "_set_workspace_mirror_api", "service.set_workspace_mirror"),
-        (service, "_prepare_artifacts_for_log", "service.prepare_log_artifacts"),
+        (shell, "run_virtual_bash", "service.run_virtual_bash"),
+        (bootstrap, "ensure_virtual_workspace", "service.ensure_virtual_workspace"),
+        (executor, "run_command_chain", "service.run_command_chain"),
+        (editing, "exec_edit", "service.exec_edit"),
+        (filesystem, "write_file", "service.write_file"),
+        (logging_support, "prepare_artifacts_for_log", "service.prepare_log_artifacts"),
         (workspace_mirror, "set_workspace_mirror", "mirror.set_workspace_mirror"),
         (workspace_mirror, "enqueue_workspace_checkpoint", "mirror.enqueue_checkpoint"),
         (workspace_mirror, "load_workspace_mirror_by_base_key", "mirror.load_workspace_mirror"),

@@ -10,7 +10,11 @@ from iruka_vfs.timeutil import utc_now
 
 
 def exec_touch(db: Session, session, args: list[str]) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.dependency_resolution import resolve_vfs_repositories
+    from iruka_vfs.mirror.mutation import mutate_workspace_mirror
+    from iruka_vfs.pathing.resolution import node_path, resolve_parent_for_create, resolve_path
+    from iruka_vfs.runtime.filesystem import get_or_create_child_file
+    from iruka_vfs.service_ops.file_api import allow_write_path, detect_ambiguous_create_target, format_ambiguous_create_target_message, resolve_target_path_for_write
 
     if not args:
         return VirtualCommandResult("", "touch: missing file operand", 1, {})
@@ -18,40 +22,40 @@ def exec_touch(db: Session, session, args: list[str]) -> VirtualCommandResult:
     created: list[str] = []
     existing: list[str] = []
     for raw_path in args:
-        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, raw_path)
-        resolved_target = service._resolve_target_path_for_write(db, session, raw_path, node=node)
+        node = resolve_path(db, session.workspace_id, session.cwd_node_id, raw_path)
+        resolved_target = resolve_target_path_for_write(db, session, raw_path, node=node)
         if not resolved_target:
             return VirtualCommandResult("", f"touch: cannot touch '{raw_path}': invalid parent path", 1, {})
-        allowed, deny_reason = service._allow_write_path(db, session, resolved_target)
+        allowed, deny_reason = allow_write_path(db, session, resolved_target)
         if not allowed:
             return VirtualCommandResult("", f"touch: {deny_reason}", 1, {"path": resolved_target})
-        conflict = service._detect_ambiguous_create_target(db, session, raw_path, node=node)
+        conflict = detect_ambiguous_create_target(db, session, raw_path, node=node)
         if conflict is not None:
             return VirtualCommandResult(
                 "",
-                service._format_ambiguous_create_target_message(conflict, source="touch"),
+                format_ambiguous_create_target_message(conflict, source="touch"),
                 1,
                 conflict,
             )
         if node:
             if node.node_type != "file":
                 return VirtualCommandResult("", f"touch: cannot touch '{raw_path}': Not a file", 1, {})
-            updated = service._mutate_workspace_mirror(
+            updated = mutate_workspace_mirror(
                 session.workspace_id,
                 tenant_key=getattr(session, "tenant_id", None),
                 mutate=lambda mirror: _mutate_touch_existing_file(mirror, node),
             )
             if updated is None:
                 node.updated_at = utc_now()
-                service._repositories.node.touch_node(db, node=node)
-            existing.append(service._node_path(db, node))
+                resolve_vfs_repositories().node.touch_node(db, node=node)
+            existing.append(node_path(db, node))
             continue
 
-        parent, name = service._resolve_parent_for_create(db, session.workspace_id, session.cwd_node_id, raw_path)
+        parent, name = resolve_parent_for_create(db, session.workspace_id, session.cwd_node_id, raw_path)
         if not parent:
             return VirtualCommandResult("", f"touch: cannot touch '{raw_path}': invalid parent path", 1, {})
-        file_node = service._get_or_create_child_file(db, session.workspace_id, parent.id, name, "")
-        created.append(service._node_path(db, file_node))
+        file_node = get_or_create_child_file(db, session.workspace_id, parent.id, name, "")
+        created.append(node_path(db, file_node))
 
     summary = []
     if created:
@@ -70,7 +74,9 @@ def _mutate_touch_existing_file(mirror, node):
 
 
 def exec_mkdir(db: Session, session, args: list[str]) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.pathing.resolution import node_path, resolve_parent_for_create, resolve_path
+    from iruka_vfs.runtime.filesystem import get_or_create_child_dir, mkdir_parents
+    from iruka_vfs.service_ops.file_api import allow_write_path, normalize_virtual_path, resolve_target_path_for_write
 
     if not args:
         return VirtualCommandResult("", "mkdir: missing operand", 1, {})
@@ -91,37 +97,37 @@ def exec_mkdir(db: Session, session, args: list[str]) -> VirtualCommandResult:
     existing: list[str] = []
     for raw_path in targets:
         resolved_target = (
-            service._normalize_virtual_path(db, session, raw_path)
+            normalize_virtual_path(db, session, raw_path)
             if parents
-            else service._resolve_target_path_for_write(db, session, raw_path)
+            else resolve_target_path_for_write(db, session, raw_path)
         )
         if not resolved_target:
             return VirtualCommandResult("", f"mkdir: cannot create directory '{raw_path}': invalid path", 1, {})
-        allowed, deny_reason = service._allow_write_path(db, session, resolved_target)
+        allowed, deny_reason = allow_write_path(db, session, resolved_target)
         if not allowed:
             reason = deny_reason or f"path is read-only ({resolved_target})"
             return VirtualCommandResult("", f"mkdir: {reason}", 1, {"path": resolved_target})
 
-        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, raw_path)
+        node = resolve_path(db, session.workspace_id, session.cwd_node_id, raw_path)
         if node:
             if node.node_type != "dir":
                 return VirtualCommandResult("", f"mkdir: cannot create directory '{raw_path}': File exists", 1, {})
             if parents:
-                existing.append(service._node_path(db, node))
+                existing.append(node_path(db, node))
                 continue
             return VirtualCommandResult("", f"mkdir: cannot create directory '{raw_path}': File exists", 1, {})
 
         if parents:
             try:
-                created_path = service._mkdir_parents(db, session, raw_path)
+                created_path = mkdir_parents(db, session, raw_path)
             except ValueError as exc:
                 return VirtualCommandResult("", str(exc), 1, {"path": resolved_target})
         else:
-            parent, name = service._resolve_parent_for_create(db, session.workspace_id, session.cwd_node_id, raw_path)
+            parent, name = resolve_parent_for_create(db, session.workspace_id, session.cwd_node_id, raw_path)
             if not parent or not name:
                 return VirtualCommandResult("", f"mkdir: cannot create directory '{raw_path}': No such file or directory", 1, {})
-            dir_node = service._get_or_create_child_dir(db, session.workspace_id, int(parent.id), name)
-            created_path = service._node_path(db, dir_node)
+            dir_node = get_or_create_child_dir(db, session.workspace_id, int(parent.id), name)
+            created_path = node_path(db, dir_node)
         created.append(created_path)
 
     summary = []
@@ -167,74 +173,82 @@ def exec_rm(db: Session, session, args: list[str]) -> VirtualCommandResult:
 
 def cp_single(db: Session, session, args: list[str]) -> VirtualCommandResult:
     """Copy one file; an existing target file is never replaced."""
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import get_node_content
+    from iruka_vfs.integrations.agent.path_guidance import format_missing_path_error
+    from iruka_vfs.pathing.resolution import node_path, resolve_parent_for_create, resolve_path
+    from iruka_vfs.runtime.filesystem import get_or_create_child_file
+    from iruka_vfs.service_ops.file_api import allow_write_path, detect_ambiguous_create_target, format_ambiguous_create_target_message, resolve_target_path_for_write
     from iruka_vfs.write_conflicts import build_overwrite_conflict, format_overwrite_conflict_message
 
     if len(args) != 2:
         return VirtualCommandResult("", "cp: require <source> <target>", 1, {})
     source, target = args
-    source_node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, source)
+    source_node = resolve_path(db, session.workspace_id, session.cwd_node_id, source)
     if not source_node or source_node.node_type != "file":
-        return VirtualCommandResult("", service._format_missing_path_error("cp", source, db=db, session=session), 1, {})
-    target_node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+        return VirtualCommandResult("", format_missing_path_error("cp", source, db=db, session=session), 1, {})
+    target_node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
     if target_node:
         if target_node.node_type == "dir":
-            target = f"{service._node_path(db, target_node).rstrip('/')}/{source_node.name}"
-            target_node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+            target = f"{node_path(db, target_node).rstrip('/')}/{source_node.name}"
+            target_node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
         else:
-            conflict = build_overwrite_conflict(service._node_path(db, target_node), source="redirect")
-            return VirtualCommandResult("", format_overwrite_conflict_message(service._node_path(db, target_node), source="redirect"), 1, conflict)
-    resolved_target = service._resolve_target_path_for_write(db, session, target, node=target_node)
+            conflict = build_overwrite_conflict(node_path(db, target_node), source="redirect")
+            return VirtualCommandResult("", format_overwrite_conflict_message(node_path(db, target_node), source="redirect"), 1, conflict)
+    resolved_target = resolve_target_path_for_write(db, session, target, node=target_node)
     if not resolved_target:
         return VirtualCommandResult("", f"cp: cannot create '{target}': invalid parent path", 1, {})
-    allowed, deny_reason = service._allow_write_path(db, session, resolved_target)
+    allowed, deny_reason = allow_write_path(db, session, resolved_target)
     if not allowed:
         return VirtualCommandResult("", f"cp: {deny_reason}", 1, {"path": resolved_target})
-    conflict = service._detect_ambiguous_create_target(db, session, target, node=target_node)
+    conflict = detect_ambiguous_create_target(db, session, target, node=target_node)
     if conflict is not None:
-        return VirtualCommandResult("", service._format_ambiguous_create_target_message(conflict, source="redirect"), 1, conflict)
-    parent, name = service._resolve_parent_for_create(db, session.workspace_id, session.cwd_node_id, target)
+        return VirtualCommandResult("", format_ambiguous_create_target_message(conflict, source="redirect"), 1, conflict)
+    parent, name = resolve_parent_for_create(db, session.workspace_id, session.cwd_node_id, target)
     if not parent or not name:
         return VirtualCommandResult("", f"cp: cannot create '{target}': invalid parent path", 1, {})
-    created = service._get_or_create_child_file(
+    created = get_or_create_child_file(
         db,
         session.workspace_id,
         int(parent.id),
         name,
-        service._get_node_content(db, source_node),
+        get_node_content(db, source_node),
     )
     return VirtualCommandResult(
-        f"copied {service._node_path(db, source_node)} -> {service._node_path(db, created)}",
+        f"copied {node_path(db, source_node)} -> {node_path(db, created)}",
         "",
         0,
-        {"source": service._node_path(db, source_node), "target": service._node_path(db, created)},
+        {"source": node_path(db, source_node), "target": node_path(db, created)},
     )
 
 
 def mv_single(db: Session, session, args: list[str], *, no_clobber: bool = False) -> VirtualCommandResult:
     """Move or rename one file or one directory (with everything in it); an existing file is replaced."""
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import get_node_content
+    from iruka_vfs.integrations.agent.path_guidance import format_missing_path_error
+    from iruka_vfs.pathing.resolution import node_path, resolve_parent_for_create, resolve_path
+    from iruka_vfs.runtime.filesystem import delete_node, move_node, write_file
+    from iruka_vfs.service_ops.file_api import allow_write_path, resolve_target_path_for_write
 
     if len(args) != 2:
         return VirtualCommandResult("", "mv: require <source> <target>", 1, {})
     source, target = args
-    source_node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, source)
+    source_node = resolve_path(db, session.workspace_id, session.cwd_node_id, source)
     if not source_node:
-        return VirtualCommandResult("", service._format_missing_path_error("mv", source, db=db, session=session), 1, {})
+        return VirtualCommandResult("", format_missing_path_error("mv", source, db=db, session=session), 1, {})
     is_dir = source_node.node_type == "dir"
-    source_path = service._node_path(db, source_node)
+    source_path = node_path(db, source_node)
     if source_node.parent_id is None or source_path.rstrip("/") in ("", "/workspace"):
         return VirtualCommandResult("", f"mv: refusing to move {source_path}: it is the workspace root", 1, {})
-    allowed, deny_reason = service._allow_write_path(db, session, source_path)
+    allowed, deny_reason = allow_write_path(db, session, source_path)
     if not allowed:
         return VirtualCommandResult("", f"mv: {deny_reason}", 1, {"path": source_path})
     target = target.rstrip("/") or target
-    target_node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+    target_node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
     if target_node and target_node.node_type == "dir":
-        target = f"{service._node_path(db, target_node).rstrip('/')}/{source_node.name}"
-        target_node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+        target = f"{node_path(db, target_node).rstrip('/')}/{source_node.name}"
+        target_node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
     if target_node:
-        existing = service._node_path(db, target_node)
+        existing = node_path(db, target_node)
         if int(target_node.id) == int(source_node.id):
             return VirtualCommandResult("", f"mv: '{source}' and '{target}' are the same file", 1, {"path": existing})
         if target_node.node_type == "dir":
@@ -243,38 +257,38 @@ def mv_single(db: Session, session, args: list[str], *, no_clobber: bool = False
             return VirtualCommandResult("", f"mv: cannot overwrite the file {existing} with the directory {source_path}", 1, {"path": existing})
         if no_clobber:
             return VirtualCommandResult(f"not moved: {existing} exists (-n)", "", 0, {})
-        allowed, deny_reason = service._allow_write_path(db, session, existing)
+        allowed, deny_reason = allow_write_path(db, session, existing)
         if not allowed:
             return VirtualCommandResult("", f"mv: {deny_reason}", 1, {"path": existing})
         # Like a shell, mv replaces an existing file. The target node takes the content, so
         # its earlier text stays in the file history, and then the source goes away.
         try:
-            version_no = service._write_file(db, target_node, service._get_node_content(db, source_node), op="mv")
+            version_no = write_file(db, target_node, get_node_content(db, source_node), op="mv")
         except ValueError as exc:
             return VirtualCommandResult("", f"mv: {exc}", 1, {})
-        service.delete_node(db, source_node)
+        delete_node(db, source_node)
         return VirtualCommandResult(
             f"moved {source} -> {existing} (replaced, version {version_no})",
             "",
             0,
             {"source": source, "target": existing, "version": version_no, "replaced": True},
         )
-    resolved_target = service._resolve_target_path_for_write(db, session, target, node=target_node)
+    resolved_target = resolve_target_path_for_write(db, session, target, node=target_node)
     if not resolved_target:
         return VirtualCommandResult("", f"mv: cannot move to '{target}': invalid parent path", 1, {})
-    allowed, deny_reason = service._allow_write_path(db, session, resolved_target)
+    allowed, deny_reason = allow_write_path(db, session, resolved_target)
     if not allowed:
         return VirtualCommandResult("", f"mv: {deny_reason}", 1, {"path": resolved_target})
-    parent, name = service._resolve_parent_for_create(db, session.workspace_id, session.cwd_node_id, target)
+    parent, name = resolve_parent_for_create(db, session.workspace_id, session.cwd_node_id, target)
     if not parent or not name:
         return VirtualCommandResult("", f"mv: cannot move to '{target}': invalid parent path", 1, {})
-    if service._node_path(db, source_node) == resolved_target:
+    if node_path(db, source_node) == resolved_target:
         return VirtualCommandResult(f"moved {resolved_target} -> {resolved_target}", "", 0, {"source": resolved_target, "target": resolved_target})
     try:
-        version_no = service.move_node(db, source_node, parent_id=int(parent.id), name=name)
+        version_no = move_node(db, source_node, parent_id=int(parent.id), name=name)
     except ValueError as exc:
         return VirtualCommandResult("", f"mv: {exc}", 1, {})
-    moved_path = service._node_path(db, service._resolve_path(db, session.workspace_id, session.cwd_node_id, resolved_target))
+    moved_path = node_path(db, resolve_path(db, session.workspace_id, session.cwd_node_id, resolved_target))
     if is_dir:
         return VirtualCommandResult(f"moved {source_path}/ -> {moved_path}/", "", 0, {"moved_dir": moved_path, "version": version_no})
     return VirtualCommandResult(
@@ -300,7 +314,9 @@ def exec_tail(db: Session, session, args: list[str], *, input_text: str) -> Virt
 
 
 def _exec_head_or_tail(db: Session, session, args: list[str], *, input_text: str, name: str) -> VirtualCommandResult:
-    from iruka_vfs import service
+    from iruka_vfs.cache.ops import get_node_content
+    from iruka_vfs.integrations.agent.path_guidance import format_missing_path_error
+    from iruka_vfs.pathing.resolution import node_path, resolve_path
 
     line_count = 10
     from_start = all_but = False
@@ -349,13 +365,13 @@ def _exec_head_or_tail(db: Session, session, args: list[str], *, input_text: str
     gathered: list[str] = []
     files: list[str] = []
     for target in targets:
-        node = service._resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+        node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
         if not node or node.node_type != "file":
-            return VirtualCommandResult("", service._format_missing_path_error(name, target, db=db, session=session), 1, {})
+            return VirtualCommandResult("", format_missing_path_error(name, target, db=db, session=session), 1, {})
         if gathered and not gathered[-1].endswith("\n"):
             gathered[-1] += "\n"  # the next file starts on a line of its own
-        gathered.extend(service._get_node_content(db, node).splitlines(keepends=True))
-        files.append(service._node_path(db, node))
+        gathered.extend(get_node_content(db, node).splitlines(keepends=True))
+        files.append(node_path(db, node))
     # Lines keep their own endings, so the output shows whether the file ends with a newline.
     return VirtualCommandResult(
         "".join(take(gathered)),

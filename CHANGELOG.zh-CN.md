@@ -20,6 +20,7 @@
 - 随着命令行改为只扫描一次：接受 `cmd > out 2>&1`；`cat a || cat <<EOF` 和 `cat <<EOF > a && echo ok`（heredoc 首行后面还有命令）按命令链执行；分组可以跨行；here-string 后面可以接管道（`grep x <<< 'text' | sort`）；`ls & pwd` 会以 `unsupported_background` 被拒绝，不再把 `&` 和 `pwd` 当成 `ls` 的参数；命令中间出现的 `( ... )` 会以 `unsupported_group_position` 被拒绝。
 - 双引号里的 `\$` 和 `` \` `` 现在得到 `$` 和反引号，和 shell 一致；以前反斜杠会留在文本里。
 - **`mv` 会替换已存在的文件**，和 shell 一致，所以 `sed ... f > f.tmp && mv f.tmp f` 可以直接用。被替换的内容保留在文件历史里（`workspace.history` / `restore`）。`mv -n` 保留已有文件。把目录移到文件上、或移到同名的已有目录上，仍然会被拒绝。`cp` 和 `>` 仍然不会替换文件。
+- 包内代码不再经由 `iruka_vfs.service` 调用：每个函数直接从定义所在的模块导入它要用的东西。这个模块和它的下划线别名仍然保留，供读取它们的宿主使用；但替换其中某一个（`service._write_file = ...`、`patch.object(service, "run_virtual_bash")`）不再改变包自身的调用。请改为替换定义所在的模块，例如 `iruka_vfs.integrations.agent.shell.run_virtual_bash`。
 
 ### 修复
 

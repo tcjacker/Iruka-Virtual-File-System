@@ -25,15 +25,14 @@ class PathGuidanceBundle:
 
 
 def build_workspace_path_guidance(
-    service,
     db: Session,
     workspace: Any,
     *,
     workspace_outline: str,
 ) -> PathGuidanceBundle:
-    workspace_root = service._get_or_create_root(db, int(workspace.id))
+    from iruka_vfs.runtime.filesystem import get_or_create_root
+    workspace_root = get_or_create_root(db, int(workspace.id))
     sampled_file_paths = _sample_bootstrap_file_paths(
-        service,
         db,
         int(workspace.id),
         workspace_root.id,
@@ -90,17 +89,19 @@ def _search_hint(target: str, *, command: str | None = None, db: Session | None 
 
 
 def _find_unique_named_path(db: Session | None, session, basename: str, *, raw_target: str) -> str | None:
-    from iruka_vfs import service
+    from iruka_vfs.pathing.resolution import resolve_path
+    from iruka_vfs.runtime.search import find_paths
+    from iruka_vfs.service_ops.file_api import normalize_virtual_path
 
     if db is None or session is None or not basename or basename in {".", ".."}:
         return None
-    workspace_root = service._resolve_path(db, session.workspace_id, session.cwd_node_id, "/workspace")
+    workspace_root = resolve_path(db, session.workspace_id, session.cwd_node_id, "/workspace")
     if workspace_root is None:
         return None
-    normalized_target = service._normalize_virtual_path(db, session, raw_target) or raw_target
+    normalized_target = normalize_virtual_path(db, session, raw_target) or raw_target
     same_name_paths = [
         path
-        for path in service._find_paths(db, session.workspace_id, workspace_root, name_pattern=basename)
+        for path in find_paths(db, session.workspace_id, workspace_root, name_pattern=basename)
         if path != normalized_target
     ]
     if len(same_name_paths) != 1:
@@ -108,7 +109,8 @@ def _find_unique_named_path(db: Session | None, session, basename: str, *, raw_t
     return same_name_paths[0]
 
 
-def _sample_bootstrap_file_paths(service, db: Session, workspace_id: int, root_id: int) -> list[str]:
+def _sample_bootstrap_file_paths(db: Session, workspace_id: int, root_id: int) -> list[str]:
+    from iruka_vfs.pathing.resolution import list_children, node_path
     queue: deque[tuple[int, int]] = deque([(root_id, 0)])
     scanned_dirs = 0
     collected_files: list[str] = []
@@ -118,10 +120,10 @@ def _sample_bootstrap_file_paths(service, db: Session, workspace_id: int, root_i
         if depth > BOOTSTRAP_MAX_DEPTH:
             continue
         scanned_dirs += 1
-        children = service._list_children(db, workspace_id, node_id)
+        children = list_children(db, workspace_id, node_id)
         for child in children:
             if child.node_type == "file":
-                collected_files.append(service._node_path(db, child))
+                collected_files.append(node_path(db, child))
                 if len(collected_files) >= BOOTSTRAP_MAX_SCANNED_FILES:
                     break
                 continue

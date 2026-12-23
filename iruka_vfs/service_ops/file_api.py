@@ -561,7 +561,7 @@ def resolve_target_path_for_write(db: Session, session: VirtualShellSession, raw
 
 
 def detect_ambiguous_create_target(db: Session, session: VirtualShellSession, raw_path: str, *, node=None) -> dict[str, str] | None:
-    from iruka_vfs import service
+    from iruka_vfs.runtime.search import find_paths
 
     if node is not None:
         return None
@@ -576,7 +576,7 @@ def detect_ambiguous_create_target(db: Session, session: VirtualShellSession, ra
         return None
     same_name_paths = [
         path
-        for path in service._find_paths(
+        for path in find_paths(
             db,
             session.workspace_id,
             workspace_root,

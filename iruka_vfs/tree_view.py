@@ -15,11 +15,11 @@ def render_tree_lines(
     max_entries: int | None = None,
 ) -> bool:
     """Append tree lines to ``out``. Returns False once ``max_entries`` stopped it early."""
-    from iruka_vfs import service
+    from iruka_vfs.pathing.resolution import list_children
 
     if max_depth is not None and depth >= max_depth:
         return True
-    children = service._list_children(db, workspace_id, parent_id)
+    children = list_children(db, workspace_id, parent_id)
     for idx, node in enumerate(children):
         if max_entries is not None and len(out) > max_entries:
             return False
@@ -50,9 +50,9 @@ def render_virtual_tree(
     max_depth: int | None = None,
     max_entries: int | None = None,
 ) -> str:
-    from iruka_vfs import service
+    from iruka_vfs.runtime.filesystem import get_or_create_root
 
-    root = service._get_or_create_root(db, workspace_id)
+    root = get_or_create_root(db, workspace_id)
     lines = ["/"]
     limit = max_entries if max_entries and max_entries > 0 else None
     complete = render_tree_lines(
