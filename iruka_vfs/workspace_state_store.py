@@ -345,6 +345,7 @@ class RedisWorkspaceStateStore:
             dirty=bool(
                 payload.get("dirty_content_node_ids")
                 or payload.get("dirty_structure_node_ids")
+                or payload.get("deleted_node_ids")
                 or payload.get("dirty_session")
                 or payload.get("dirty_workspace_metadata")
             ),

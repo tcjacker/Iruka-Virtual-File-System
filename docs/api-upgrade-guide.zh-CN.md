@@ -293,4 +293,6 @@ for entry in iruka_vfs.list_dead_letter_workspaces():
 
 `NodeRepository` 新增 `bulk_create_nodes(db, *, tenant_key, workspace_id, payloads)`。内置的 SQLAlchemy、PostgreSQL 和内存仓储都已实现。宿主自带的仓储没有这个方法也能工作：`bootstrap_snapshot` 会退回到逐个调用 `create_node`。
 
+`NodeRepository` 可以提供 `delete_nodes(db, *, tenant_key, workspace_id, node_ids)`：删除这些 id 对应的行，给出的顺序保证目录排在它里面的内容之后；没有对应行的 id 忽略。保存流程用它删除上次保存以来被移除的文件和目录。内置仓储已实现。没有这个方法时，逐个用 `get_node` 取出行再通过会话删除（`db.delete`），这要求是 SQLAlchemy 会话。
+
 `NodeRepository` 的 `restore_nodes` 和 `SessionRepository` 的 `restore_session` 在 0.2.2 到 0.3.0 之间是可选方法，现在不再被调用：workspace 只在它的行提交之后才发布，没有需要重新写入的情况。

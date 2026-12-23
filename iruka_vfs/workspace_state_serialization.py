@@ -53,6 +53,7 @@ def serialize_workspace_mirror(mirror: WorkspaceMirror) -> str:
         "dirty_session": bool(mirror.dirty_session),
         "dirty_workspace_metadata": bool(mirror.dirty_workspace_metadata),
         "next_temp_id": int(mirror.next_temp_id),
+        "deleted_node_ids": [int(node_id) for node_id in getattr(mirror, "deleted_node_ids", None) or []],
         "agents": {str(name): dict(state) for name, state in (getattr(mirror, "agents", None) or {}).items()},
         "nodes": {
             str(node_id): _serialize_node_payload(node)
@@ -83,6 +84,7 @@ def serialize_workspace_mirror_meta(mirror: WorkspaceMirror) -> str:
         "dirty_session": bool(mirror.dirty_session),
         "dirty_workspace_metadata": bool(mirror.dirty_workspace_metadata),
         "next_temp_id": int(mirror.next_temp_id),
+        "deleted_node_ids": [int(node_id) for node_id in getattr(mirror, "deleted_node_ids", None) or []],
         "agents": {str(name): dict(state) for name, state in (getattr(mirror, "agents", None) or {}).items()},
     }
     return json.dumps(payload, ensure_ascii=False)
@@ -159,6 +161,7 @@ def deserialize_workspace_mirror(
         dirty_session=bool(payload.get("dirty_session")),
         dirty_workspace_metadata=bool(payload.get("dirty_workspace_metadata")),
         next_temp_id=int(payload.get("next_temp_id") or -1),
+        deleted_node_ids=[int(node_id) for node_id in list(payload.get("deleted_node_ids") or [])],
         agents={str(name): dict(state) for name, state in dict(payload.get("agents") or {}).items()},
     )
 
@@ -196,6 +199,7 @@ def _deserialize_legacy_workspace_mirror(payload: dict[str, object]) -> Workspac
         dirty_session=bool(payload.get("dirty_session")),
         dirty_workspace_metadata=bool(payload.get("dirty_workspace_metadata")),
         next_temp_id=int(payload.get("next_temp_id") or -1),
+        deleted_node_ids=[int(node_id) for node_id in list(payload.get("deleted_node_ids") or [])],
         agents={str(name): dict(state) for name, state in dict(payload.get("agents") or {}).items()},
     )
 

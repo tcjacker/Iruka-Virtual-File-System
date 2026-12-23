@@ -324,6 +324,13 @@ class InMemoryNodeRepository:
         if hasattr(node, "updated_at"):
             node.updated_at = utc_now()
 
+    def delete_nodes(self, db, *, tenant_key: str, workspace_id: int, node_ids: list[int]) -> None:
+        with self.state.lock:
+            for node_id in node_ids:
+                node = self.state.nodes.get(int(node_id))
+                if node is not None and int(getattr(node, "workspace_id", -1)) == int(workspace_id):
+                    self.state.nodes.pop(int(node_id), None)
+
     def touch_node(self, db, *, node: Any) -> None:
         if hasattr(node, "updated_at"):
             node.updated_at = utc_now()

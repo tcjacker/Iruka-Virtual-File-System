@@ -32,6 +32,10 @@
 
 ### Fixed
 
+- **With the database repositories, `rm` raised `InvalidRequestError` and nothing was ever deleted from the database.** The same went for `rmdir`, `find -delete` and `mv` onto an existing file. The command tests all ran on the in-memory repositories, which took another path. A removal is now recorded in the live workspace and the rows are deleted by the save, on the library's own connection, like every other change; a custom `NodeRepository` may offer `delete_nodes` (without it each row is loaded and deleted through the save's session).
+- `mv` no longer writes the moved row through the request session as well. That write sat in the request's transaction as a row lock the save could then wait on.
+- **`flush()` returned `True` with changes still unsaved** when more than 64 files had changed: it wrote one batch and left the rest to the background worker. It now goes on until everything is written.
+- A save failed on the foreign key when the unnamed caller had moved into a directory made since the last save, or when the directory its saved session named was removed by another agent. The session row now gets the new directory's id, or `/workspace`.
 - **`patch --unified` and `edit --find` / `--replace` accept a value that starts with `--`.** The word after one of these options was taken for another option, so a unified diff written in the argument (its first line is `--- a/file`) was refused with "require either --unified …", and `edit f --find '--quiet' --replace '--verbose'` with "require --find and --replace".
 - **`mv a a`** said "redirect: file already exists … rerun the same command with >|", advice that does not apply to `mv`. It now says the two are the same file.
 - The benchmark counted a chain that ends in a search with no match (`cat f; rg word f`, exit code 1, nothing on stderr) as a failed command.

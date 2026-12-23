@@ -32,6 +32,10 @@
 
 ### 修复
 
+- **使用数据库仓储时，`rm` 抛 `InvalidRequestError`，而且数据库里的行从未被删除。** `rmdir`、`find -delete`、覆盖已有文件的 `mv` 同样如此。命令相关的测试都跑在内存仓储上，走的是另一条路径。现在删除先记在运行中的 workspace 里，由保存流程在库自己的连接上删除对应的行，和其他变更一样；自定义 `NodeRepository` 可以提供 `delete_nodes`（没有时，逐行加载后通过保存用的会话删除）。
+- `mv` 不再同时通过请求会话写被移动的那一行。那次写入会在请求事务里留下一个行锁，保存流程可能因此等待。
+- **改动超过 64 个文件时，`flush()` 返回 `True` 但仍有修改未保存**：它只写一批，其余留给后台线程。现在会一直写到全部保存为止。
+- 未命名的调用者进入了上次保存之后新建的目录，或者它已保存的当前目录被另一个 agent 删除时，保存会因外键失败。现在会话行会写入新目录的 id，或者 `/workspace`。
 - **`patch --unified` 和 `edit --find` / `--replace` 接受以 `--` 开头的值。** 以前这些选项后面的词会被当成另一个选项，所以直接写在参数里的 unified diff（第一行是 `--- a/file`）会被拒绝并提示 "require either --unified …"，`edit f --find '--quiet' --replace '--verbose'` 则提示 "require --find and --replace"。
 - **`mv a a`** 的提示是 "redirect: file already exists … rerun the same command with >|"，这个建议对 `mv` 不适用。现在会说明两者是同一个文件。
 - 基准把以“搜索无匹配”结尾的命令链（`cat f; rg word f`，退出码 1、stderr 为空）算成了失败命令。

@@ -316,7 +316,8 @@ def move_node(db: Session, node, *, parent_id: int, name: str) -> int:
         mutate=lambda mirror: _mutate_move_node(mirror, node, parent_id=parent_id, name=name),
     )
     if next_version is not None:
-        _persist_node_metadata(db, node, parent_id=parent_id, name=name, version_no=next_version)
+        # The node is marked dirty in the mirror and the checkpoint writes the move.
+        # Nothing goes through the request session.
         return int(next_version)
     next_version = int(getattr(node, "version_no", 1) or 1) + 1
     _persist_node_metadata(db, node, parent_id=parent_id, name=name, version_no=next_version)
@@ -364,12 +365,13 @@ def delete_node(db: Session, node) -> None:
     from iruka_vfs.mirror.mutation import mutate_workspace_mirror
 
     tenant_key = getattr(node, "tenant_id", None)
-    mutate_workspace_mirror(
+    in_mirror = mutate_workspace_mirror(
         int(node.workspace_id),
         tenant_key=tenant_key,
         mutate=lambda mirror: _mutate_delete_node(mirror, node),
     )
-    _persist_delete_node(db, node)
+    if in_mirror is None:
+        _persist_delete_node(db, node)
 
 
 def delete_nodes(db: Session, nodes: list) -> None:
@@ -385,11 +387,12 @@ def delete_nodes(db: Session, nodes: list) -> None:
             changed = _mutate_delete_node(mirror, node)[1] or changed
         return changed, changed
 
-    mutate_workspace_mirror(
+    in_mirror = mutate_workspace_mirror(
         int(nodes[0].workspace_id), tenant_key=getattr(nodes[0], "tenant_id", None), mutate=mutate
     )
-    for node in nodes:
-        _persist_delete_node(db, node)
+    if in_mirror is None:
+        for node in nodes:
+            _persist_delete_node(db, node)
 
 
 def _mutate_delete_node(mirror, node):
@@ -413,6 +416,10 @@ def _mutate_delete_node(mirror, node):
         mirror.children_by_parent[parent_id] = [child_id for child_id in children if int(child_id) != node_id]
     mirror.dirty_structure_node_ids.discard(node_id)
     mirror.dirty_content_node_ids.discard(node_id)
+    if node_id > 0 and node_id not in mirror.deleted_node_ids:
+        # It has a row in the repository; the checkpoint removes it. A node with a temporary
+        # id was never written.
+        mirror.deleted_node_ids.append(node_id)
     rebuild_workspace_mirror_indexes_locked(mirror)
     mirror.revision += 1
     _cache_metric_inc("write_ops")
@@ -437,15 +444,32 @@ def _persist_node_metadata(db: Session, node, *, parent_id: int, name: str, vers
 
 
 def _persist_delete_node(db: Session, node) -> None:
+    """Delete straight from the repository: only for a workspace that has no mirror."""
     from iruka_vfs.dependency_resolution import resolve_vfs_repositories
+    from iruka_vfs.mirror.context import effective_tenant_key
 
-    repository = resolve_vfs_repositories().node
-    if hasattr(repository, "state"):
-        repository.state.nodes.pop(int(node.id), None)
+    delete_repository_nodes(
+        db,
+        resolve_vfs_repositories().node,
+        tenant_key=effective_tenant_key(getattr(node, "tenant_id", None)),
+        workspace_id=int(node.workspace_id),
+        node_ids=[int(node.id)],
+    )
+
+
+def delete_repository_nodes(db, repository, *, tenant_key: str, workspace_id: int, node_ids: list[int]) -> None:
+    """Remove node rows, children before their directory, as ``node_ids`` is ordered."""
+    delete_nodes = getattr(repository, "delete_nodes", None)
+    if delete_nodes is not None:
+        delete_nodes(db, tenant_key=tenant_key, workspace_id=workspace_id, node_ids=list(node_ids))
         return
-    if db is not None:
-        db.delete(node)
-        db.flush()
+    # A host-supplied repository written before delete_nodes existed: load each row in
+    # this session and delete it there.
+    for node_id in node_ids:
+        row = repository.get_node(db, int(node_id), tenant_key)
+        if row is not None:
+            db.delete(row)
+            db.flush()
 
 
 def must_get_node(db: Session, node_id: int | None):

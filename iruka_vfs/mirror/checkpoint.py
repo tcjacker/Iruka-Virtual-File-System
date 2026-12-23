@@ -11,6 +11,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from iruka_vfs.constants import (
+    VFS_ROOT,
     MEMORY_CACHE_FLUSH_BATCH,
     MEMORY_CACHE_FLUSH_INTERVAL_SECONDS,
     VFS_CHECKPOINT_DEBOUNCE_SECONDS,
@@ -31,6 +32,7 @@ def mirror_has_dirty_state(mirror: WorkspaceMirror) -> bool:
     return bool(
         mirror.dirty_content_node_ids
         or mirror.dirty_structure_node_ids
+        or getattr(mirror, "deleted_node_ids", None)
         or mirror.dirty_session
         or mirror.dirty_workspace_metadata
     )
@@ -178,10 +180,19 @@ def _snapshot_dirty_batch_locked(mirror: WorkspaceMirror) -> dict[str, object]:
     # directories go before what is inside them. Taking the batch by id alone put the newest
     # nodes first: a new directory with more new files than one batch holds was left out of
     # every batch, and the checkpoint failed each time.
+    all_dirty = structure | content
     dirty_ids = sorted(
-        structure | content,
+        all_dirty,
         key=lambda node_id: (_unsaved_ancestors(mirror, node_id), node_id not in structure, node_id),
     )[:MEMORY_CACHE_FLUSH_BATCH]
+    # Rows are deleted only in a pass that also writes every pending change: a file moved
+    # out of a directory still points at it in the database until its own row is written,
+    # and deleting the directory before that would fail on the foreign key (or take the
+    # file with it).
+    deleted_ids = (
+        [int(node_id) for node_id in mirror.deleted_node_ids] if len(dirty_ids) == len(all_dirty) else []
+    )
+    home_id = mirror.path_to_id.get(VFS_ROOT)
     dirty_content_ids = [node_id for node_id in dirty_ids if node_id in content]
     dirty_structure_ids = [node_id for node_id in dirty_ids if node_id in structure]
     dirty_payloads: list[dict[str, object]] = []
@@ -205,6 +216,9 @@ def _snapshot_dirty_batch_locked(mirror: WorkspaceMirror) -> dict[str, object]:
         "dirty_structure_ids": set(dirty_structure_ids),
         "dirty_ids": dirty_ids,
         "dirty_payloads": dirty_payloads,
+        "deleted_ids": deleted_ids,
+        "home_node_id": int(home_id if home_id is not None else mirror.root_id),
+        "cwd_exists": int(mirror.cwd_node_id) in mirror.nodes,
         "session_dirty": bool(mirror.dirty_session),
         "metadata_dirty": bool(mirror.dirty_workspace_metadata),
         "cwd_node_id": int(mirror.cwd_node_id),
@@ -287,6 +301,12 @@ def _confirm_flushed_snapshot_locked(
             current.dirty_content_node_ids.discard(node_id)
         if node_id in structure_ids and _node_matches_payload(current_node, payload):
             current.dirty_structure_node_ids.discard(node_id)
+
+    flushed_deletes = {int(node_id) for node_id in snapshot.get("deleted_ids") or []}
+    if flushed_deletes:
+        current.deleted_node_ids = [
+            int(node_id) for node_id in current.deleted_node_ids if int(node_id) not in flushed_deletes
+        ]
 
     if bool(snapshot["session_dirty"]) and int(current.cwd_node_id) == int(snapshot["cwd_node_id"]):
         current.dirty_session = False
@@ -730,7 +750,12 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
         with mirror.lock:
             snapshot = _snapshot_dirty_batch_locked(mirror)
             dirty_ids = list(snapshot["dirty_ids"])
-            if not dirty_ids and not bool(snapshot["session_dirty"]) and not bool(snapshot["metadata_dirty"]):
+            if (
+                not dirty_ids
+                and not snapshot["deleted_ids"]
+                and not bool(snapshot["session_dirty"])
+                and not bool(snapshot["metadata_dirty"])
+            ):
                 store.clear_workspace_dirty(resolved_ref)
                 return True
 
@@ -788,12 +813,32 @@ def flush_workspace_mirror(mirror: WorkspaceMirror | None, *, workspace_ref=None
                     raise ValueError("flush could not remap temporary parent ids")
                 pending_payloads = next_round
 
-            if bool(snapshot["session_dirty"]):
+            deleted_ids = list(snapshot["deleted_ids"])
+            # The session row may only name a directory that has a row: one made in this
+            # pass under its new id, and /workspace in place of one that is being deleted
+            # or is not written yet.
+            cwd_node_id = int(snapshot["cwd_node_id"])
+            cwd_node_id = next((real for temp, real in remapped_ids if int(temp) == cwd_node_id), cwd_node_id)
+            cwd_is_saved = cwd_node_id > 0 and bool(snapshot["cwd_exists"])
+            if bool(snapshot["session_dirty"]) or deleted_ids:
                 repositories.session.update_session_cwd(
                     db,
                     session_id=int(mirror.session_id),
                     tenant_key=str(snapshot["tenant_key"]),
-                    cwd_node_id=int(snapshot["cwd_node_id"]),
+                    cwd_node_id=cwd_node_id if cwd_is_saved else int(snapshot["home_node_id"]),
+                )
+                if cwd_node_id < 0 and bool(snapshot["cwd_exists"]):
+                    snapshot["session_dirty"] = False  # written again once the directory has a row
+            if deleted_ids:
+                from iruka_vfs.runtime.filesystem import delete_repository_nodes
+
+                db.flush()  # the updates above first: they move rows out of what is deleted
+                delete_repository_nodes(
+                    db,
+                    repositories.node,
+                    tenant_key=str(snapshot["tenant_key"]),
+                    workspace_id=int(snapshot["workspace_id"]),
+                    node_ids=deleted_ids,
                 )
             if bool(snapshot["metadata_dirty"]):
                 repositories.workspace.update_workspace_metadata(

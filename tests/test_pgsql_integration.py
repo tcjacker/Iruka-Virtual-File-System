@@ -486,6 +486,38 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
 
         self._run_bounded(body)
 
+    def test_removed_and_moved_files_reach_the_database(self) -> None:
+        def body() -> None:
+            with self.SessionLocal() as db:
+                workspace = self._converged_workspace(db, "runtime:deletes")
+                workspace_id = int(workspace.workspace.id)
+                workspace.ensure(db, include_tree=False)
+                workspace.write(db, "/workspace/tmp/deep/a.txt", "a")
+                workspace.write(db, "/workspace/tmp/keep.txt", "keep")
+                workspace.write(db, "/workspace/old.txt", "old")
+                self.assertEqual(workspace.run(db, "cd /workspace/tmp")["exit_code"], 0)  # saved: the session row names it
+                commands = (
+                    "cd /workspace && mv tmp/keep.txt keep.txt && rm -r tmp && rm files/demo.txt"
+                    " && echo new > new.txt && mv new.txt old.txt"
+                )
+                result = workspace.run(db, commands)
+                self.assertEqual((result["exit_code"], result["stderr"]), (0, ""))
+                self.assertEqual((list(db.new), list(db.dirty), list(db.deleted)), ([], [], []))
+                db.rollback()  # and none of it depends on the request's transaction
+                self.assertTrue(workspace.flush())
+                self.assertEqual(self._stored_files(workspace_id), {"keep.txt": "keep", "old.txt": "new\n"})
+            with self.SessionLocal() as other:
+                directories = sorted(
+                    other.scalars(
+                        select(VFSFileNode.name).where(
+                            VFSFileNode.workspace_id == workspace_id, VFSFileNode.node_type == "dir"
+                        )
+                    )
+                )
+                self.assertEqual(directories, ["", "files", "workspace"])
+
+        self._run_bounded(body)
+
     def test_setup_gives_up_on_a_workspace_row_the_request_holds_locked(self) -> None:
         from unittest.mock import patch
 

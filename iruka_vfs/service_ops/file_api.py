@@ -35,6 +35,9 @@ from iruka_vfs.mirror.checkpoint import run_checkpoint_cycle
 
 logger = logging.getLogger(__name__)
 
+_MAX_FLUSH_PASSES = 1000
+
+
 def flush_workspace(workspace_id: int, tenant_id: str | None = None, scope_key: str | None = None) -> bool:
     tenant_key = effective_tenant_key(tenant_id)
     scope_key = scope_key or active_workspace_scope()
@@ -46,7 +49,13 @@ def flush_workspace(workspace_id: int, tenant_id: str | None = None, scope_key: 
     if not state.dirty:
         # Nothing to save: skip loading the workspace, the lock and the database round trip.
         return True
-    ok, _ = run_checkpoint_cycle(state.ref)
+    # One cycle writes one batch of nodes. Go on until nothing is left, so that True means
+    # saved; the bound only keeps a caller from being held here by others who keep writing.
+    ok, has_more_dirty = run_checkpoint_cycle(state.ref)
+    passes = 1
+    while ok and has_more_dirty and passes < _MAX_FLUSH_PASSES:
+        ok, has_more_dirty = run_checkpoint_cycle(state.ref)
+        passes += 1
     if not ok:
         _log_failed_flush(state.ref)
     return ok

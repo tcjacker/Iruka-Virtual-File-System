@@ -98,6 +98,10 @@ class NodeRepository(Protocol):
         version_no: int,
     ) -> None: ...
 
+    def delete_nodes(self, db: Session, *, tenant_key: str, workspace_id: int, node_ids: list[int]) -> None:
+        """Remove the rows with these ids; a directory comes after everything inside it. Ids without a row are ignored."""
+        ...
+
     def touch_node(self, db: Session, *, node: Any) -> None: ...
 
     def search_subtree_files(

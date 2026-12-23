@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
 
 
@@ -137,6 +137,18 @@ class SQLAlchemyNodeRepository:
         node.content_text = content_text
         node.version_no = version_no
         db.add(node)
+
+    def delete_nodes(self, db: Session, *, tenant_key: str, workspace_id: int, node_ids: list[int]) -> None:
+        # In order, so a directory goes in the same statement as its contents or a later one.
+        for offset in range(0, len(node_ids), 500):
+            db.execute(
+                delete(self.VirtualFileNode).where(
+                    self.VirtualFileNode.tenant_id == tenant_key,
+                    self.VirtualFileNode.workspace_id == workspace_id,
+                    self.VirtualFileNode.id.in_([int(node_id) for node_id in node_ids[offset : offset + 500]]),
+                ),
+                execution_options={"synchronize_session": False},
+            )
 
     def touch_node(self, db: Session, *, node: Any) -> None:
         db.add(node)

@@ -44,6 +44,10 @@ class WorkspaceMirror:
     dirty_session: bool = False
     dirty_workspace_metadata: bool = False
     next_temp_id: int = -1
+    # Ids of nodes that were deleted here and still have a row in the repository, in the
+    # order they were deleted (children before their directory). A checkpoint deletes the
+    # rows and takes the ids off this list.
+    deleted_node_ids: list[int] = field(default_factory=list)
     # Named agents sharing this workspace: name -> {"cwd": node id, "guidance": state}. Each has
     # its own working directory; the unnamed caller uses cwd_node_id. Kept in the store with
     # the mirror and never written to the repository, so a rebuilt mirror starts them at /workspace.

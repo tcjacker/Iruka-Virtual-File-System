@@ -634,6 +634,142 @@ class SetupIsCommittedTest(unittest.TestCase):
             self.assertEqual(self._rows(db, 35), ({}, []))  # and nothing half-written
 
 
+class DeletesReachTheDatabaseTest(unittest.TestCase):
+    """rm, rmdir, find -delete and mv with the database repositories: rows go, through the checkpoint."""
+
+    def setUp(self) -> None:
+        import importlib
+
+        _persistent_harness.WorkspaceRefreshTest.setUp(self)
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+        # The engine has one connection (StaticPool), which SQLite does not let two threads
+        # use at once: keep the command-log thread off it.
+        shell = importlib.import_module("iruka_vfs.integrations.agent.shell")
+        stack.enter_context(patch.object(shell, "enqueue_virtual_command_log", lambda *args, **kwargs: None))
+
+    def tearDown(self) -> None:
+        _persistent_harness.WorkspaceRefreshTest.tearDown(self)
+
+    def _workspace(self, db, workspace_id: int, files: dict[str, str]):
+        row = VFSWorkspace(
+            id=workspace_id, tenant_id="test-tenant", runtime_key=f"runtime:hardening-{workspace_id}", metadata_json={}
+        )
+        db.add(row)
+        db.commit()
+        handle = _handle(workspace_id, files, row=row)
+        handle.ensure(db, include_tree=False)
+        return handle
+
+    def _ok(self, handle, db, command: str) -> None:
+        result = handle.bash(db, command)
+        self.assertEqual((result["exit_code"], result["stderr"]), (0, ""), command)
+        # Nothing of it is pending on the request session.
+        self.assertEqual((list(db.new), list(db.dirty), list(db.deleted)), ([], [], []), command)
+
+    def _stored(self, workspace_id: int) -> dict[str, str | None]:
+        """Path -> content (None for a directory) as the database has it."""
+        with self.SessionLocal() as other:
+            rows = {row.id: row for row in other.scalars(select(VFSFileNode).where(VFSFileNode.workspace_id == workspace_id))}
+
+            def path(row) -> str:
+                return "" if row.parent_id is None else f"{path(rows[row.parent_id])}/{row.name}"
+
+            return {path(row): (row.content_text if row.node_type == "file" else None) for row in rows.values()}
+
+    def test_removed_files_and_directories_leave_the_database(self) -> None:
+        files = {"/workspace/files/demo.txt": "hello", "/workspace/docs/a.md": "a", "/workspace/docs/deep/b.md": "b"}
+        with self.SessionLocal() as db:
+            handle = self._workspace(db, 51, files)
+            self._ok(handle, db, "rm /workspace/files/demo.txt")
+            self._ok(handle, db, "rmdir /workspace/files")
+            self._ok(handle, db, "rm -r /workspace/docs")
+            self.assertTrue(handle.flush())
+            self.assertEqual(self._stored(51), {"": None, "/workspace": None})
+            self.assertFalse(self.service_state.get_workspace_state_store().peek_workspace(51, tenant_key="test-tenant").dirty)
+            # A mirror built from the database again agrees.
+            handle.refresh(db, include_tree=False)
+            self.assertEqual(handle.bash(db, "find /workspace")["stdout"], "/workspace")
+
+    def test_a_removal_is_not_undone_by_a_rollback_of_the_request(self) -> None:
+        with self.SessionLocal() as db:
+            handle = self._workspace(db, 52, {"/workspace/files/demo.txt": "hello", "/workspace/files/keep.txt": "k"})
+            self._ok(handle, db, "rm /workspace/files/demo.txt")
+            db.rollback()
+            self.assertTrue(handle.flush())
+            self.assertEqual(sorted(self._stored(52)), ["", "/workspace", "/workspace/files", "/workspace/files/keep.txt"])
+
+    def test_find_delete_and_mv_onto_an_existing_file(self) -> None:
+        files = {"/workspace/a.log": "1", "/workspace/b.log": "2", "/workspace/new.txt": "new", "/workspace/old.txt": "old"}
+        with self.SessionLocal() as db:
+            handle = self._workspace(db, 53, files)
+            self._ok(handle, db, "find /workspace -name '*.log' -delete")
+            self._ok(handle, db, "mv /workspace/new.txt /workspace/old.txt")
+            self.assertTrue(handle.flush())
+            self.assertEqual(self._stored(53), {"": None, "/workspace": None, "/workspace/old.txt": "new"})
+
+    def test_a_file_moved_out_of_a_directory_survives_its_removal(self) -> None:
+        with self.SessionLocal() as db:
+            handle = self._workspace(db, 54, {"/workspace/tmp/keep.txt": "keep", "/workspace/tmp/drop.txt": "drop"})
+            self._ok(handle, db, "mv /workspace/tmp/keep.txt /workspace/keep.txt && rm -r /workspace/tmp")
+            self.assertTrue(handle.flush())
+            self.assertEqual(self._stored(54), {"": None, "/workspace": None, "/workspace/keep.txt": "keep"})
+
+    def test_removing_the_directory_the_saved_session_is_in(self) -> None:
+        from iruka_vfs.sqlalchemy_models import VFSShellSession
+
+        with self.SessionLocal() as db:
+            handle = self._workspace(db, 55, {"/workspace/tmp/a.txt": "a"})
+            self._ok(handle, db, "cd /workspace/tmp")
+            self.assertTrue(handle.flush())  # the session row now names /workspace/tmp
+            # Another agent removes it (the one inside is refused), so nobody changed directory.
+            removed = handle.bash(db, "rm -r /workspace/tmp", agent="other")
+            self.assertEqual((removed["exit_code"], removed["stderr"]), (0, ""))
+            self.assertTrue(handle.flush())
+            self.assertEqual(self._stored(55), {"": None, "/workspace": None})
+            self.assertFalse(self.service_state.get_workspace_state_store().peek_workspace(55, tenant_key="test-tenant").dirty)
+        with self.SessionLocal() as other:
+            session = other.scalars(select(VFSShellSession).where(VFSShellSession.workspace_id == 55)).one()
+            home = other.scalars(
+                select(VFSFileNode.id).where(VFSFileNode.workspace_id == 55, VFSFileNode.name == "workspace")
+            ).one()
+            self.assertEqual(session.cwd_node_id, home)
+
+    def test_a_new_directory_the_session_moved_into_is_saved_with_it(self) -> None:
+        from iruka_vfs.sqlalchemy_models import VFSShellSession
+
+        with self.SessionLocal() as db:
+            handle = self._workspace(db, 56, {"/workspace/a.txt": "a"})
+            self._ok(handle, db, "mkdir /workspace/fresh && cd /workspace/fresh && echo x > here.txt")
+            self.assertTrue(handle.flush())
+            self.assertEqual(self._stored(56)["/workspace/fresh/here.txt"], "x\n")
+        with self.SessionLocal() as other:
+            session = other.scalars(select(VFSShellSession).where(VFSShellSession.workspace_id == 56)).one()
+            fresh = other.scalars(select(VFSFileNode.id).where(VFSFileNode.workspace_id == 56, VFSFileNode.name == "fresh")).one()
+            self.assertEqual(session.cwd_node_id, fresh)
+
+    def test_a_removal_waits_for_a_pass_that_writes_every_change(self) -> None:
+        many = int(constants.MEMORY_CACHE_FLUSH_BATCH) + 20
+        files = {f"/workspace/box/f{index:03}.txt": "old" for index in range(many)}
+        with self.SessionLocal() as db:
+            handle = self._workspace(db, 57, files)
+            # Every file leaves the directory, more of them than one pass writes, then it goes.
+            self._ok(handle, db, "mkdir /workspace/out && mv /workspace/box/*.txt /workspace/out/ && rmdir /workspace/box")
+            self.assertTrue(handle.flush())
+            stored = self._stored(57)
+            self.assertNotIn("/workspace/box", stored)
+            self.assertEqual(len([path for path in stored if path.startswith("/workspace/out/")]), many)
+
+    def test_a_file_made_and_removed_before_a_save_never_reaches_the_database(self) -> None:
+        with self.SessionLocal() as db:
+            handle = self._workspace(db, 58, {"/workspace/a.txt": "a"})
+            self._ok(handle, db, "echo x > /workspace/t.txt && rm /workspace/t.txt")
+            mirror = self.service_state.get_workspace_state_store().get_workspace_mirror(58, tenant_key="test-tenant")
+            self.assertEqual(mirror.deleted_node_ids, [])
+            self.assertTrue(handle.flush())
+            self.assertEqual(self._stored(58), {"": None, "/workspace": None, "/workspace/a.txt": "a"})
+
+
 class UncommittedWorkspaceRowTest(unittest.TestCase):
     """Two real connections (a SQLite file): the setup connection cannot see an uncommitted row."""
 

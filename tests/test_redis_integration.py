@@ -142,6 +142,26 @@ class RedisIntegrationTest(unittest.TestCase):
             self.assertTrue(workspace.flush())
             workspace.close(db)
 
+    def test_a_removal_is_kept_in_redis_until_a_save_takes_it_to_the_repository(self) -> None:
+        from iruka_vfs.dependency_resolution import resolve_vfs_repositories
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+
+        workspace = self._workspace(12)
+        with self._without_background_checkpoints(), self.SessionLocal() as db:
+            workspace.ensure(db, include_tree=False)
+            self.assertTrue(workspace.flush())
+            self.assertEqual(workspace.bash(db, "rm /workspace/files/demo.txt")["exit_code"], 0)
+            store = get_workspace_state_store()
+            self.assertTrue(store.peek_workspace(12, tenant_key="test-tenant").dirty)
+            self.assertEqual(len(store.get_workspace_mirror(12, tenant_key="test-tenant").deleted_node_ids), 1)
+            names = lambda: [node.name for node in resolve_vfs_repositories().node.list_workspace_nodes(db, 12, "test-tenant")]
+            self.assertIn("demo.txt", names())  # the repository changes at the save, like any other change
+            self.assertTrue(workspace.flush())
+            self.assertNotIn("demo.txt", names())
+            self.assertFalse(store.peek_workspace(12, tenant_key="test-tenant").dirty)
+            self.assertEqual(store.get_workspace_mirror(12, tenant_key="test-tenant").deleted_node_ids, [])
+            workspace.close(db)
+
     def test_clean_mirror_gets_a_ttl_and_dirty_mirror_loses_it(self) -> None:
         from iruka_vfs import constants
 

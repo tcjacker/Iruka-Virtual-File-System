@@ -293,4 +293,6 @@ These limits change behaviour for existing hosts: a write past 8 MiB that used t
 
 `NodeRepository` gained `bulk_create_nodes(db, *, tenant_key, workspace_id, payloads)`. The built-in SQLAlchemy, PostgreSQL, and in-memory repositories implement it. A host-supplied repository without it still works: `bootstrap_snapshot` falls back to `create_node` per node.
 
+`NodeRepository` may offer `delete_nodes(db, *, tenant_key, workspace_id, node_ids)`: remove the rows with these ids, given so that a directory comes after everything inside it; ids without a row are ignored. The save calls it for files and directories removed since the last one. The built-in repositories implement it. Without it, each row is fetched with `get_node` and deleted through the session (`db.delete`), which needs a SQLAlchemy session.
+
 `restore_nodes` on `NodeRepository` and `restore_session` on `SessionRepository` were optional from 0.2.2 to 0.3.0 and are no longer called: a workspace is published only after its rows are committed, so there is nothing to write again.
