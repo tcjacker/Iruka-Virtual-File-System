@@ -43,7 +43,6 @@ class FileHistoryTest(_converged.ConvergedApiTestBase):
             # The restore is a write like any other, so it can be undone too.
             self.assertEqual(handle.restore(db, DEMO, 2)["version"], 4)
             self.assertEqual(handle.read_file(db, DEMO), "two")
-            self.assertEqual(self._mode(db, handle), "host")
 
     def test_restore_of_the_current_or_an_unknown_version(self) -> None:
         handle = self._handle(1203, {DEMO: "one"})

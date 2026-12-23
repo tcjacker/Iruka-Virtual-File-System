@@ -9,7 +9,6 @@ from sqlalchemy.orm import Session
 
 from iruka_vfs.memory_cache import get_node_content, get_node_version
 from iruka_vfs.constants import (
-    VFS_ACCESS_MODE_HOST,
     VFS_ROOT,
 )
 from iruka_vfs.pathing import list_children, node_path, path_is_under, resolve_parent_for_create, resolve_path
@@ -18,7 +17,6 @@ from iruka_vfs.runtime.editing import apply_text_edit
 from iruka_vfs.runtime.filesystem import write_file
 from iruka_vfs.runtime.filesystem import get_or_create_session
 from iruka_vfs.runtime_seed import WorkspaceSeed
-from iruka_vfs.integrations.agent.access_mode import assert_workspace_access_mode, assert_workspace_readable
 from iruka_vfs.integrations.agent.shell import run_virtual_bash
 from iruka_vfs.service_ops.bootstrap import ensure_virtual_workspace, normalize_workspace_path, seed_workspace_file
 from iruka_vfs.workspace_mirror import (
@@ -117,12 +115,6 @@ def write_workspace_file(
     scope_key = workspace_scope_for_db(db)
     try:
         ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
-        assert_workspace_access_mode(
-            workspace,
-            tenant_key=tenant_key,
-            required_mode=VFS_ACCESS_MODE_HOST,
-            scope_key=scope_key,
-        )
         set_active_workspace_tenant(tenant_key)
         set_active_workspace_scope(scope_key)
         normalized = normalize_workspace_path(path, require_file=True)
@@ -211,11 +203,6 @@ def append_workspace_file(
     scope_key = workspace_scope_for_db(db)
     try:
         ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
-        assert_workspace_readable(
-            workspace,
-            tenant_key=tenant_key,
-            scope_key=scope_key,
-        )
         set_active_workspace_tenant(tenant_key)
         set_active_workspace_scope(scope_key)
         try:
@@ -280,12 +267,6 @@ def tool_edit_workspace_file(
     scope_key = workspace_scope_for_db(db)
     try:
         ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
-        assert_workspace_access_mode(
-            workspace,
-            tenant_key=tenant_key,
-            required_mode=VFS_ACCESS_MODE_HOST,
-            scope_key=scope_key,
-        )
         set_active_workspace_tenant(tenant_key)
         set_active_workspace_scope(scope_key)
         normalized = normalize_workspace_path(path, require_file=True)
@@ -337,7 +318,6 @@ def get_workspace_file_history(
     scope_key = workspace_scope_for_db(db)
     try:
         ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
-        assert_workspace_readable(workspace, tenant_key=tenant_key, scope_key=scope_key)
         set_active_workspace_tenant(tenant_key)
         set_active_workspace_scope(scope_key)
         normalized = normalize_workspace_path(path, require_file=True)
@@ -375,12 +355,6 @@ def restore_workspace_file(
     scope_key = workspace_scope_for_db(db)
     try:
         ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
-        assert_workspace_access_mode(
-            workspace,
-            tenant_key=tenant_key,
-            required_mode=VFS_ACCESS_MODE_HOST,
-            scope_key=scope_key,
-        )
         set_active_workspace_tenant(tenant_key)
         set_active_workspace_scope(scope_key)
         normalized = normalize_workspace_path(path, require_file=True)
@@ -456,11 +430,6 @@ def get_workspace_file_tree(
     scope_key = workspace_scope_for_db(db)
     try:
         ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
-        assert_workspace_readable(
-            workspace,
-            tenant_key=tenant_key,
-            scope_key=scope_key,
-        )
         set_active_workspace_tenant(tenant_key)
         set_active_workspace_scope(scope_key)
         try:
@@ -494,11 +463,6 @@ def read_workspace_file(
     scope_key = workspace_scope_for_db(db)
     try:
         ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
-        assert_workspace_readable(
-            workspace,
-            tenant_key=tenant_key,
-            scope_key=scope_key,
-        )
         set_active_workspace_tenant(tenant_key)
         set_active_workspace_scope(scope_key)
         normalized = normalize_workspace_path(path, require_file=True)
@@ -525,11 +489,6 @@ def read_workspace_directory(
     scope_key = workspace_scope_for_db(db)
     try:
         ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
-        assert_workspace_readable(
-            workspace,
-            tenant_key=tenant_key,
-            scope_key=scope_key,
-        )
         set_active_workspace_tenant(tenant_key)
         set_active_workspace_scope(scope_key)
         normalized = normalize_workspace_path(path)

@@ -4,6 +4,25 @@
 
 This guide covers moving host integrations onto the converged `VirtualWorkspace` API. `write_file`, `tree`, `access_mode`, `create_workspace_handle`, and `VirtualWorkspaceHandle` warned with `DeprecationWarning` from 0.2.1 and were removed in `0.3.0`; calling one now raises `AttributeError` (`ImportError` for an import). The table below lists what replaces each. `enter_agent_mode`, `bash`, and `enter_host_mode` are not deprecated; they remain as the explicit tier for agent turns that span several requests.
 
+## Access modes are gone (unreleased)
+
+A workspace no longer has a `host` or an `agent` mode. Commands and host writes may be called at any time, from several threads or processes; each runs under the workspace lock.
+
+| Before | Now |
+|---|---|
+| `enter_agent_mode(db)` before `bash` | not needed; the call still works, warns with `DeprecationWarning`, and saves unless `flush=False` |
+| `enter_host_mode(db)` at the end of a turn | `workspace.flush()`; the old call warns and saves |
+| `PermissionError` from `write` / `edit` while an agent works | they run, between two commands |
+| `PermissionError` from `bash` in `host` mode | it runs |
+| `get_workspace_access_mode` / `set_workspace_access_mode` | deprecated; the first always answers `"host"`, the second only saves |
+| `metadata_json["virtual_access_mode"]` | no longer written; an old value is removed at the next `ensure` |
+
+What changes for a host that relied on the old behaviour:
+
+- `run` and `agent_session` save once, when they end. They used to save before the agent started as well, so a host write was in the database by the time the first command ran; now it is there when the call or the block ends, or after `flush()`.
+- A host write during an agent turn used to be refused. If your flow counted on that refusal to keep the host out, serialize those calls yourself.
+- Several agents can share a workspace: pass `agent="name"` to `run`, `bash` or `agent_session` and each name gets its own working directory and task guidance. Calls without a name share one, as before.
+
 ## Recommended Public Path
 
 ```python
@@ -34,24 +53,26 @@ Methods on the returned handle:
 |---|---|---|
 | `iruka_vfs.create_workspace_handle(...)` | `iruka_vfs.create_workspace(...)` | Same arguments |
 | `iruka_vfs.VirtualWorkspaceHandle` | `iruka_vfs.VirtualWorkspace` | Same class |
-| `workspace.enter_agent_mode(db); workspace.bash(db, cmd); workspace.enter_host_mode(db)` | `workspace.run(db, cmd)` for one command, `with workspace.agent_session(db) as shell:` for several | Same result payload; mode switching is internal. The explicit sequence stays supported for turns spanning several requests |
+| `workspace.enter_agent_mode(db); workspace.bash(db, cmd); workspace.enter_host_mode(db)` | `workspace.run(db, cmd)` for one command, `with workspace.agent_session(db) as shell:` for several, or `bash` per command and `flush()` at the end | Same result payload. The two `enter_*` calls are deprecated and only save |
 | `workspace.write_file(db, path, content, overwrite=True)` | `workspace.write(db, path, content)` | Different payload, see below |
 | `workspace.write_file(db, path, content)` then checking `conflict` | `workspace.write(db, path, content, overwrite=False)` | Raises `FileExistsError` instead of returning a conflict payload |
-| `workspace.access_mode(db)` | remove | Hosts should not depend on the mode state machine |
+| `workspace.access_mode(db)` | remove | There is no mode |
 | `workspace.tree(db)` | `workspace.file_tree(db)` or `workspace.ensure(db, include_tree=True)["tree"]` | `file_tree` is structured, `ensure` returns the rendered text |
 
 ## Behaviour Differences To Check
 
 ### `run` versus `bash`
 
-`bash` requires the workspace to already be in `agent` mode and leaves the mode alone. `run` switches to `agent` mode if needed, runs the command, and always puts the workspace back in `host` mode, even if it was in `agent` mode before the call. Each actual mode switch flushes the workspace, so a `run` from `host` mode flushes twice.
+`bash` runs the command and does not save. `run` runs the command and then saves (`flush`), also when the command raised.
 
-If the switch back to `host` fails:
+If that save raises:
 
-- the command also failed: the command's exception is raised, with the recovery failure attached through `add_note`
-- the command succeeded: the recovery exception is raised, because "the workspace is back in `host` mode" is part of the contract
+- the command also failed: the command's exception is raised, with the save failure attached through `add_note`
+- the command succeeded: the save exception is raised
 
-Both cases log `workspace mode recovery failed` with `workspace_id`, `tenant_id`, `original_mode`, `target_mode`, `action_name`, and the exception types.
+A save that could not be completed yet (`flush()` returned `False`) raises nothing; the background checkpoint retries it.
+
+Both cases log `saving the workspace after <action> failed` with `workspace_id`, `tenant_id`, `action_name`, and the exception types.
 
 ### `agent_session`
 
@@ -61,13 +82,13 @@ with workspace.agent_session(db) as shell:
     shell.run("edit /workspace/files/a.md --find x --replace y")
 ```
 
-The workspace is switched to `agent` mode once on entry and back to `host` once on exit, with the same recovery rules as `run`. Commands inside the block run without a mode switch or flush between them. `shell.run(cmd, db=other_session)` runs one command on a different DB session. After the block the shell raises `RuntimeError`.
+The workspace is saved once when the block ends, with the same error rules as `run`. Commands inside the block run without a save between them. `shell.run(cmd, db=other_session)` runs one command on a different DB session. After the block the shell raises `RuntimeError`.
 
-Do not call `workspace.run`, `workspace.write`, or `workspace.edit` inside the block: they put the workspace back in `host` mode, and the next `shell.run` fails with `PermissionError`. Reads are fine.
+`workspace.run`, `workspace.write`, `workspace.edit` and other sessions may be used inside the block; each runs between two of its commands.
 
-A `with` block cannot stay open across requests. For an agent turn that spans several requests, call `enter_agent_mode(db)` at the start, `bash(db, cmd)` per command, and `enter_host_mode(db)` at the end; restoring `host` mode is then the host's job.
+A `with` block cannot stay open across requests. For an agent turn that spans several requests, call `bash(db, cmd)` per command and `flush()` at the end.
 
-The mode is workspace-wide state. `run`, `agent_session`, `write`, and `edit` give no isolation between concurrent callers on the same workspace; keep calls serialized.
+Calls on one workspace are applied one at a time. Callers that pass the same `agent` name (or none) also share a working directory; give concurrent agents different names.
 
 ### `write` versus `write_file`
 
@@ -93,7 +114,7 @@ With `overwrite=False`, `write` raises `FileExistsError` when the file exists an
 {"operation": "host_append", "path": str, "version": int, "created": bool, "bytes_appended": int}
 ```
 
-`append` adds text to the end of a file and creates the file, with its parent directories, when it does not exist. It is the one host write that works in `agent` mode, and it never switches mode. The read-modify-write runs under the workspace lock: it waits for a running command to finish, and concurrent appends from several threads all land. A path outside `/workspace` raises `PermissionError`; a directory raises `IsADirectoryError`.
+`append` adds text to the end of a file and creates the file, with its parent directories, when it does not exist. The read-modify-write runs under the workspace lock: it waits for a running command to finish, and concurrent appends from several threads all land. A path outside `/workspace` raises `PermissionError`; a directory raises `IsADirectoryError`.
 
 Any path under `/workspace` can be appended to, including files the agent is editing. Nothing reserves a path for the host: the agent can still edit or remove a file the host appends to.
 
@@ -113,7 +134,7 @@ Any path under `/workspace` can be appended to, including files the agent is edi
 
 ### Reads
 
-`read_file`, `read_directory`, and `file_tree` work in both access modes and do not switch modes.
+`read_file`, `read_directory`, and `file_tree` may be called at any time.
 
 ## Limits And Result Size
 
@@ -155,7 +176,7 @@ With a Redis state store, a workspace's mirror keys expire after `VFS_REDIS_MIRR
 ### Request transactions and checkpoints (0.2)
 
 - Commit the request session after `ensure()` / `bootstrap_snapshot()`. This was always needed for background checkpoints to see the workspace's rows; it is now documented, and on PostgreSQL an uncommitted bootstrap delays the checkpoint (`checkpoint postponed` in the log) instead of blocking the workspace for ever.
-- Switching the access mode no longer writes the workspace row through the request session. With a default `sessionmaker` (`autoflush=True`) that write became a row lock in the open request transaction, and the next checkpoint and the request then waited on each other. The mode is now persisted by the checkpoint like every other change. If you read `metadata_json["virtual_access_mode"]` straight from the database, it is current after `flush()`.
+- (Access modes existed until the release after 0.3.0.) Switching the access mode no longer writes the workspace row through the request session. With a default `sessionmaker` (`autoflush=True`) that write became a row lock in the open request transaction, and the next checkpoint and the request then waited on each other. The mode is now persisted by the checkpoint like every other change. If you read `metadata_json["virtual_access_mode"]` straight from the database, it is current after `flush()`.
 - A write schedules its checkpoint 0.2 s ahead (`VFS_CHECKPOINT_DEBOUNCE_SECONDS`) instead of at once. Code that relied on a background save within milliseconds should call `flush()`.
 
 ### Installing
@@ -178,7 +199,7 @@ workspace.restore(db, "/workspace/notes/plan.md", 1)
 ```
 
 - Every write that changes a file's content is remembered, whichever way it was made (`write`, `edit`, `append`, or a shell command).
-- `restore` writes the old content as a new version, so a restore can itself be undone. It is a host write and follows the same mode rules as `edit`. Restoring the current version changes nothing; an unknown version raises `LookupError`.
+- `restore` writes the old content as a new version, so a restore can itself be undone. Restoring the current version changes nothing; an unknown version raises `LookupError`.
 - History is working memory, not an archive. It lives with the live workspace in the state store and is not written to the repository. It is gone after `close`, after the mirror expires or is rebuilt (`refresh`), and for a file that was deleted.
 - `VFS_FILE_HISTORY_MAX_VERSIONS` (default 5) is the number of earlier versions kept per file. `VFS_FILE_HISTORY_MAX_CHARS` (default 2097152) caps the history of a whole workspace; the oldest entries go first, and a single version larger than the cap is not kept. Set the first to `0` to switch history off.
 - With a Redis store the history is one more key per workspace, rewritten on each content change. The cap is what bounds that cost.

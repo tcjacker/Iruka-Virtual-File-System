@@ -58,7 +58,6 @@ class TaskEnvironment:
         self._db = _session_factory()
         self._workspace = create_workspace(workspace=row, tenant_id="benchmark", workspace_seed=seed)
         self._workspace.ensure(self._db)
-        self._workspace.enter_agent_mode(self._db)
 
     def run(self, command: str) -> dict[str, Any]:
         return self._workspace.bash(self._db, command, guidance=self.guidance)
@@ -70,7 +69,6 @@ class TaskEnvironment:
 
     def close(self) -> None:
         try:
-            self._workspace.enter_host_mode(self._db)
             self._workspace.close(self._db)
         finally:
             self._db.close()

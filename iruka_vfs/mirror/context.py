@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -50,6 +51,70 @@ def set_active_workspace_tenant(tenant_key: str | None) -> None:
 
 def set_active_workspace_scope(scope_key: str | None) -> None:
     runtime_state.active_workspace_context.scope_key = scope_key
+
+
+MAX_AGENTS_PER_WORKSPACE = 256
+_AGENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,63}")
+
+
+def normalize_agent_name(agent: str | None) -> str | None:
+    """None for the unnamed caller; otherwise the name, checked."""
+    if agent is None:
+        return None
+    name = str(agent)
+    if not _AGENT_NAME.fullmatch(name):
+        raise ValueError(
+            f"invalid agent name {agent!r}: use 1-64 characters from letters, digits and _ . : @ -, starting with a letter or digit"
+        )
+    return name
+
+
+def set_active_agent(agent: str | None) -> None:
+    runtime_state.active_workspace_context.agent = agent
+
+
+def active_agent() -> str | None:
+    return getattr(runtime_state.active_workspace_context, "agent", None)
+
+
+def mirror_cwd_node_id(mirror: WorkspaceMirror, agent: str | None) -> int:
+    """The working directory of ``agent``, or of the unnamed caller.
+
+    An agent starts in /workspace, and goes back there when its directory was removed
+    by somebody else.
+    """
+    if agent is None:
+        return int(mirror.cwd_node_id)
+    node_id = (mirror.agents.get(agent) or {}).get("cwd")
+    node = mirror.nodes.get(int(node_id)) if node_id is not None else None
+    if node is not None and node.node_type == "dir":
+        return int(node_id)
+    from iruka_vfs import constants
+
+    home = mirror.path_to_id.get(constants.VFS_ROOT)
+    return int(home if home is not None else mirror.root_id)
+
+
+def agent_state(mirror: WorkspaceMirror, agent: str) -> dict[str, Any]:
+    state = mirror.agents.get(agent)
+    if state is None:
+        if len(mirror.agents) >= MAX_AGENTS_PER_WORKSPACE:
+            raise ValueError(f"too many agents in one workspace (limit {MAX_AGENTS_PER_WORKSPACE})")
+        state = mirror.agents[agent] = {}
+    return state
+
+
+def set_mirror_cwd_node_id(mirror: WorkspaceMirror, agent: str | None, node_id: int) -> bool:
+    """Record a working directory; True if it changed."""
+    if mirror_cwd_node_id(mirror, agent) == int(node_id) and (agent is None or agent in mirror.agents):
+        return False
+    if agent is None:
+        mirror.cwd_node_id = int(node_id)
+        mirror.dirty_session = True
+    else:
+        agent_state(mirror, agent)["cwd"] = int(node_id)
+    mirror.revision += 1
+    return True
 
 
 def active_workspace_mirror(workspace_id: int | None = None) -> WorkspaceMirror | None:

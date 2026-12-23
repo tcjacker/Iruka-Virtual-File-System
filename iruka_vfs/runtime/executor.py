@@ -715,12 +715,10 @@ def _exec_sed_range(db: Session, session, args: list[str]) -> VirtualCommandResu
 
 
 def _mutate_cd(mirror, cwd_node_id: int):
-    if int(mirror.cwd_node_id) == cwd_node_id:
-        return False, False
-    mirror.cwd_node_id = cwd_node_id
-    mirror.dirty_session = True
-    mirror.revision += 1
-    return True, True
+    from iruka_vfs.mirror.context import active_agent, set_mirror_cwd_node_id
+
+    changed = set_mirror_cwd_node_id(mirror, active_agent(), cwd_node_id)
+    return changed, changed
 
 
 def _format_ls_entry(node, *, long_format: bool) -> str:

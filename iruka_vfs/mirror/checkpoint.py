@@ -256,6 +256,9 @@ def _confirm_flushed_snapshot_locked(
         current.nodes[real_id] = node
         if current.cwd_node_id == temp_id:
             current.cwd_node_id = real_id
+        for state in current.agents.values():
+            if state.get("cwd") == temp_id:
+                state["cwd"] = real_id
 
     for node in current.nodes.values():
         if node.parent_id is not None:

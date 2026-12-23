@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Several agents on one workspace.** `run`, `bash`, `agent_session` and `run_virtual_bash` take `agent="name"`. Each name has its own working directory and its own task guidance, on the same files; the result carries `"agent"`. Calls without a name share one working directory, as before. Commands of all agents and host writes are applied one at a time under the workspace lock, so threads and processes may call at the same time. Agent state lives in the mirror only: after the mirror is rebuilt from the repository every agent starts in `/workspace`, and an agent whose directory was removed is back there too.
 - **`cmd || other`** runs `other` only when `cmd` failed, and chains with `&&` and `;` as in a shell. It used to be a parse error except for `|| true`, `|| :`, `|| help` and `|| echo text`; those four keep their behaviour and artifacts.
 - **Groups:** `( a; b )` and `{ a; b; }` run their commands as one step, and may be followed by `| cmd`, `> file` or `>> file`. A `cd` inside `( ... )` does not outlive the group. Control flow inside a group is still refused before anything runs.
 - **`awk`**, in exactly these forms beyond `print`: `{gsub(/re/, "text"); print}` (and `sub`, `&` for the match), `{n[$3]++} END {for (k in n) print k, n[k]}` (or `n[$1] += $2`), and `{s += $2} END {print s}`. Keys come out in the order they were first seen.
@@ -13,6 +14,9 @@
 
 ### Changed
 
+- **Access modes are gone.** A workspace no longer has a `host` or an `agent` mode, and nothing raises `PermissionError` for being in the wrong one: `bash` needs no `enter_agent_mode`, and `write`, `edit`, `restore` run while agents work, between two commands. `enter_agent_mode`, `enter_host_mode`, `set_workspace_access_mode` and `get_workspace_access_mode` remain as deprecated calls that warn; the first three save (unless `flush=False`), the last answers `"host"`. `virtual_access_mode` is no longer written to the workspace metadata and an old value is removed at the next `ensure`.
+- **`run` and `agent_session` save once, at the end**, and `write` / `edit` / `restore` do not save by themselves any more (they did when they had to leave `agent` mode). Before, the switch to `agent` mode also saved, so a host write was in the database before the first command ran. If the save raises after a body that raised, the body's error is raised with the save error as a note; after a successful body the save error is raised. The log line is `saving the workspace after <action> failed`, replacing `workspace mode recovery failed`.
+- `workspace.run` no longer pays for two mode switches: one command with nothing to save takes about 0.12 ms on local memory (was 0.44) and 4.5 ms on Redis (was 27).
 - **`find` prints paths the way the start was written**, as the real one does: `find src` gives `src/app.py`, `find .` (or no path) gives `./src/app.py`, and only an absolute start gives absolute paths. It always printed absolute paths, so `find chapters -name '*.md' | sed 's#^chapters/##'` changed nothing. `-path` is matched against the printed form. `find -delete` still reports the absolute paths it removed. A host that reads paths out of the stdout of a `find` with a relative start now gets relative ones.
 - `python`, `perl`, `sh`, `bash`, `node` and the like are refused with the commands to use instead, not just "Try: help".
 - Process substitution `<( ... )` is refused with its own parse error (`unsupported_process_substitution`); it used to be read as a file named `(sort`.

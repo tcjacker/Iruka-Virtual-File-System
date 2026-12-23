@@ -1130,7 +1130,7 @@ class RedisReadReuseTest(unittest.TestCase):
             self.assertFalse(store.peek_workspace(1437, tenant_key="test-tenant").dirty)
             handle.close(db)
 
-    def test_switching_mode_on_a_saved_workspace_stores_only_the_metadata(self) -> None:
+    def test_a_read_on_a_saved_workspace_stores_nothing(self) -> None:
         from iruka_vfs.service_ops.state import get_workspace_state_store
 
         store = get_workspace_state_store()
@@ -1141,12 +1141,10 @@ class RedisReadReuseTest(unittest.TestCase):
             self.assertEqual(handle.run(db, "cat /workspace/docs/f1.md", guidance="compact")["exit_code"], 0)
             stores = self._record_stores(store)
             self.assertEqual(handle.run(db, "cat /workspace/docs/f1.md", guidance="compact")["stdout"], "text\n")
-            # To agent and back: two metadata stores. The save that follows the switch back
-            # is the checkpoint's own store.
-            self.assertEqual(stores.count(True), 2)
+            # Nothing changed, so nothing is stored: no node, and no metadata either.
+            self.assertEqual(stores, [])
             state = store.peek_workspace(1439, tenant_key="test-tenant")
             self.assertFalse(state.dirty)
-            self.assertEqual(state.workspace_metadata["virtual_access_mode"], "host")
             self.assertEqual(handle.read_file(db, "/workspace/docs/f3.md"), "text\n")
             handle.close(db)
 
@@ -1159,12 +1157,11 @@ class RedisReadReuseTest(unittest.TestCase):
         with self.SessionLocal() as db:
             handle.ensure(db, include_tree=False)
             self.assertTrue(handle.flush())
-            handle.enter_agent_mode(db)
             self.assertEqual(handle.bash(db, "echo unsaved >> /workspace/docs/a.md")["exit_code"], 0)
             self.assertEqual(handle.bash(db, "echo new > /workspace/docs/b.md")["exit_code"], 0)
             # Another process (or this one after a restart) has no per-process record of the
             # workspace. Its first call used to rebuild the mirror from the repository and
-            # store that, dropping the unsaved changes and the access mode.
+            # store that, dropping the unsaved changes.
             with state._workspace_cache_lock:
                 state._workspace_cache.clear()
             other = self._handle(1441, {"/workspace/docs/a.md": "saved\n"})
@@ -1173,12 +1170,11 @@ class RedisReadReuseTest(unittest.TestCase):
             self.assertEqual(stores, [])
             self.assertEqual(snapshot["workspace_id"], 1441)
             state_now = store.peek_workspace(1441, tenant_key="test-tenant")
-            self.assertEqual(state_now.workspace_metadata["virtual_access_mode"], "agent")
             self.assertTrue(state_now.dirty)
             self.assertEqual(other.read_file(db, "/workspace/docs/a.md"), "saved\nunsaved\n")
             self.assertEqual(other.append(db, "/workspace/docs/b.md", "!")["created"], False)
             self.assertEqual(other.bash(db, "cat /workspace/docs/b.md")["stdout"], "new\n!")
-            other.enter_host_mode(db)
+            other.flush(db)
             other.close(db)
 
     def test_setup_waits_for_a_caller_that_is_already_setting_the_workspace_up(self) -> None:
@@ -1223,7 +1219,7 @@ class RedisReadReuseTest(unittest.TestCase):
             self.assertEqual(outcome["snapshot"]["session_id"], snapshot["session_id"])
             first.close(db)
 
-    def test_run_with_its_mode_switches_reads_the_mirror_a_few_times(self) -> None:
+    def test_run_reads_the_mirror_a_few_times(self) -> None:
         from iruka_vfs.service_ops.state import get_workspace_state_store
 
         handle = self._handle(1433, {f"/workspace/docs/f{index}.md": "text\n" for index in range(30)})
@@ -1232,18 +1228,15 @@ class RedisReadReuseTest(unittest.TestCase):
             self.assertTrue(handle.flush())
             reads = self._count_mirror_reads()
             self.assertEqual(handle.run(db, "echo more >> /workspace/docs/f1.md")["exit_code"], 0)
-            # Switch to agent, the command, its outline, switch back, one save. Checking the
-            # access mode and "is there anything to save" used to load the whole workspace
-            # each time, and the outline loaded it once per file: forty reads for this command.
+            # The command, its outline, one save. "Is there anything to save" used to load the
+            # whole workspace each time, and the outline loaded it once per file.
             self.assertLessEqual(len(reads), 5)
             reads.clear()
             self.assertEqual(handle.run(db, "cat /workspace/docs/f1.md", guidance="compact")["exit_code"], 0)
             self.assertLessEqual(len(reads), 4)
-            # The save on the way back covers the command and the mode, so nothing is left
-            # for the background worker and the next run has nothing to save first.
+            # run saves what the command wrote, so nothing is left for the background worker.
             state = get_workspace_state_store().peek_workspace(1433, tenant_key="test-tenant")
             self.assertFalse(state.dirty)
-            self.assertEqual(state.workspace_metadata["virtual_access_mode"], "host")
             handle.close(db)
 
     def test_flushing_a_saved_workspace_does_not_load_it(self) -> None:
@@ -1334,7 +1327,6 @@ class LargeNewDirectoryTest(_converged.ConvergedApiTestBase):
         count = constants.MEMORY_CACHE_FLUSH_BATCH * 2 + 20
         with self.SessionLocal() as db:
             handle.ensure(db, include_tree=False)
-            handle.enter_agent_mode(db)
             self.assertEqual(handle.bash(db, "mkdir -p /workspace/files/many/deep")["exit_code"], 0)
             for index in range(count):
                 folder = "many/deep" if index % 2 else "many"
@@ -1354,7 +1346,7 @@ class LargeNewDirectoryTest(_converged.ConvergedApiTestBase):
                 if node.node_type == "file" and node.name.startswith("f")
             ]
             self.assertEqual(len(stored), count)
-            handle.enter_host_mode(db)
+            handle.flush(db)
 
 
 class CheckpointDebounceTest(_converged.ConvergedApiTestBase):

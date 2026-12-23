@@ -86,12 +86,11 @@ workspace.ensure(db)
   -> service_ops.bootstrap.ensure_virtual_workspace(...)
 
 workspace.run(db, "...")
-  -> service.set_workspace_access_mode(mode="agent")
   -> service.run_virtual_bash(...)
   -> integrations.agent.shell.run_virtual_bash(...)
   -> mirror.mutation.execute_workspace_mirror_transaction(...)
   -> runtime.executor.run_command_chain(...)
-  -> service.set_workspace_access_mode(mode="host")
+  -> workspace.flush(db)
 
 workspace.flush()
   -> service.flush_workspace(...)
@@ -114,12 +113,13 @@ Required constraints:
 - do not share one live SQLAlchemy `Session` across requests or threads
 - prefer storing only workspace identifiers and source bindings in a reusable adapter object
 - bind the current request's DB session when calling `workspace.ensure(db)`, `workspace.run(db, "...")`, and the file methods
-- let the high-level methods own access-mode switching; they leave the workspace in `host` mode, and the switch is workspace-wide state, so it gives no isolation between concurrent callers
+- there are no access modes: commands and host writes may be called at any time, each under the workspace lock
 - keep `workspace.flush()` as an explicit end-of-turn durability action
 - in Redis-backed profiles, treat Redis as the runtime source of truth and in-process mirror objects as transaction-local working objects
 - `workspace.write(...)` replaces existing files by default; pass `overwrite=False` when an existing file must not be replaced (it raises `FileExistsError`). Shell redirects need `>|` to overwrite
-- for an agent turn with many commands, use `with workspace.agent_session(db) as shell:` so the mode switch and flush happen once; use `enter_agent_mode` / `bash` / `enter_host_mode` only when the turn spans several requests
-- to feed a file while an agent session is open (a live transcript, an event log), use `workspace.append(db, path, content)`; it works in both access modes and is atomic with respect to running commands
+- for an agent turn with many commands, use `with workspace.agent_session(db) as shell:` so the save happens once; when the turn spans several requests, call `bash` per command and `flush()` at the end
+- when several agents share a workspace, pass each its own `agent="name"`: every name has its own working directory, and commands are applied one at a time
+- to feed a file while agents work (a live transcript, an event log), use `workspace.append(db, path, content)`; it is atomic with respect to running commands. `write` and `edit` may be called then as well
 - call `workspace.close(db)` when the workspace's life ends; without it the live mirror, and with in-memory repositories all of the workspace's data, stays in memory
 - call `workspace.ensure(db)` before relying on host-side `workspace.flush()` durability, since it prepares the checkpoint persistence path
 - keep the persistence target stable for one workspace handle; do not reuse the same handle across different databases

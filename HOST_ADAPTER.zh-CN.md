@@ -86,12 +86,11 @@ workspace.ensure(db)
   -> service_ops.bootstrap.ensure_virtual_workspace(...)
 
 workspace.run(db, "...")
-  -> service.set_workspace_access_mode(mode="agent")
   -> service.run_virtual_bash(...)
   -> integrations.agent.shell.run_virtual_bash(...)
   -> mirror.mutation.execute_workspace_mirror_transaction(...)
   -> runtime.executor.run_command_chain(...)
-  -> service.set_workspace_access_mode(mode="host")
+  -> workspace.flush(db)
 
 workspace.flush()
   -> service.flush_workspace(...)
@@ -113,12 +112,13 @@ workspace.flush()
 - 不要跨请求或跨线程共享一个活跃的 SQLAlchemy `Session`
 - 可复用对象里只保留 workspace 标识和文件绑定，不保留请求级运行时资源
 - 调用 `workspace.ensure(db)`、`workspace.run(db, "...")` 和文件方法时，总是传入当前请求的 DB session
-- 访问模式交给高层方法切换；它们结束后 workspace 处于 `host` 模式。模式是 workspace 级状态，不为并发调用方提供隔离
+- 没有访问模式：命令和宿主写入可以随时调用，各自在 workspace 锁内执行
 - 把 `workspace.flush()` 作为显式的持久化动作
 - 在 Redis profile 下，把 Redis 视为运行态唯一事实来源，把进程内 mirror 对象视为事务内的临时工作对象
 - `workspace.write(...)` 默认覆盖已有文件；不允许覆盖时传 `overwrite=False`（已存在会抛 `FileExistsError`）。shell redirect 要用 `>|` 才会覆盖
-- 一个 agent 回合有多条命令时，用 `with workspace.agent_session(db) as shell:`，模式切换和 flush 只发生一次；只有回合跨多个请求时才使用 `enter_agent_mode` / `bash` / `enter_host_mode`
-- agent 会话打开期间要持续写入某个文件（实时转录、事件日志）时，用 `workspace.append(db, path, content)`；它在两种访问模式下都可用，并且相对正在执行的命令是原子的
+- 一个 agent 回合有多条命令时，用 `with workspace.agent_session(db) as shell:`，只保存一次；回合跨多个请求时，每条命令调用 `bash`，结束时调用 `flush()`
+- 多个 agent 共用一个 workspace 时，给每个 agent 传自己的 `agent="名字"`：每个名字有自己的当前目录，命令逐条生效
+- agent 工作期间要持续写入某个文件（实时转录、事件日志）时，用 `workspace.append(db, path, content)`；它相对正在执行的命令是原子的。这时也可以调用 `write` 和 `edit`
 - workspace 生命周期结束时调用 `workspace.close(db)`；不调用的话运行时镜像会一直留在内存里，使用内存仓储时整个 workspace 的数据都会留着
 - 如果要依赖 host 路径的 `workspace.flush()` 落库，先确保已经执行过一次 `workspace.ensure(db)`，因为它会准备 checkpoint 持久化路径
 - 同一个 workspace handle 的持久层目标要保持稳定，不要跨不同数据库复用同一个 handle

@@ -4,6 +4,25 @@
 
 本文说明如何把宿主集成迁移到收敛后的 `VirtualWorkspace` API。`write_file`、`tree`、`access_mode`、`create_workspace_handle`、`VirtualWorkspaceHandle` 从 0.2.1 起发出 `DeprecationWarning`，已在 `0.3.0` 移除；现在调用会抛 `AttributeError`（导入则是 `ImportError`）。下面的对照表列出各自的替代写法。`enter_agent_mode`、`bash`、`enter_host_mode` 没有弃用，它们作为显式层保留，用于跨多个请求的 agent 回合。
 
+## 访问模式已移除（未发布）
+
+workspace 不再有 `host` / `agent` 模式。命令和宿主写入可以随时调用，也可以来自多个线程或进程；每一次都在 workspace 锁内执行。
+
+| 以前 | 现在 |
+|---|---|
+| `bash` 之前先 `enter_agent_mode(db)` | 不需要；这个调用仍然可用，会发出 `DeprecationWarning`，并且保存（除非 `flush=False`） |
+| 回合结束时 `enter_host_mode(db)` | `workspace.flush()`；旧调用会发出警告并保存 |
+| agent 工作期间 `write` / `edit` 抛 `PermissionError` | 正常执行，排在两条命令之间 |
+| `host` 模式下 `bash` 抛 `PermissionError` | 正常执行 |
+| `get_workspace_access_mode` / `set_workspace_access_mode` | 已弃用；前者恒返回 `"host"`，后者只做保存 |
+| `metadata_json["virtual_access_mode"]` | 不再写入；旧值在下一次 `ensure` 时移除 |
+
+依赖旧行为的宿主需要注意：
+
+- `run` 和 `agent_session` 只在结束时保存一次。以前在 agent 开始之前也会保存一次，所以第一条命令执行时宿主的写入已经在数据库里；现在要等调用或代码块结束，或者显式 `flush()`。
+- 以前 agent 回合期间的宿主写入会被拒绝。如果你的流程靠这次拒绝来挡住宿主，现在需要自己把这些调用串行化。
+- 多个 agent 可以共用一个 workspace：给 `run`、`bash`、`agent_session` 传 `agent="名字"`，每个名字有自己的当前目录和任务引导。不传名字的调用和以前一样共用一个。
+
 ## 推荐公开路径
 
 ```python
@@ -34,24 +53,26 @@ from iruka_vfs import build_workspace_seed, create_workspace
 |---|---|---|
 | `iruka_vfs.create_workspace_handle(...)` | `iruka_vfs.create_workspace(...)` | 参数相同 |
 | `iruka_vfs.VirtualWorkspaceHandle` | `iruka_vfs.VirtualWorkspace` | 同一个类 |
-| `workspace.enter_agent_mode(db); workspace.bash(db, cmd); workspace.enter_host_mode(db)` | 单条命令用 `workspace.run(db, cmd)`，多条命令用 `with workspace.agent_session(db) as shell:` | 返回 payload 相同，模式切换在内部完成。回合跨多个请求时仍可使用显式写法 |
+| `workspace.enter_agent_mode(db); workspace.bash(db, cmd); workspace.enter_host_mode(db)` | 单条命令用 `workspace.run(db, cmd)`，多条命令用 `with workspace.agent_session(db) as shell:`，或者每条命令 `bash`、结束时 `flush()` | 返回 payload 相同。两个 `enter_*` 调用已弃用，只做保存 |
 | `workspace.write_file(db, path, content, overwrite=True)` | `workspace.write(db, path, content)` | 返回 payload 不同，见下文 |
 | `workspace.write_file(db, path, content)` 后检查 `conflict` | `workspace.write(db, path, content, overwrite=False)` | 改为抛 `FileExistsError`，不再返回冲突 payload |
-| `workspace.access_mode(db)` | 删除 | 宿主不应依赖模式状态机 |
+| `workspace.access_mode(db)` | 删除 | 已经没有模式 |
 | `workspace.tree(db)` | `workspace.file_tree(db)` 或 `workspace.ensure(db, include_tree=True)["tree"]` | `file_tree` 返回结构化数据，`ensure` 返回渲染好的文本 |
 
 ## 需要核对的行为差异
 
 ### `run` 与 `bash`
 
-`bash` 要求 workspace 已经处于 `agent` 模式，并且不改动模式。`run` 会在需要时切到 `agent` 模式，执行命令，然后始终把 workspace 切回 `host` 模式，即使调用前它处于 `agent` 模式。每次实际发生的模式切换都会 flush，所以从 `host` 模式调用一次 `run` 会 flush 两次。
+`bash` 执行命令，不保存。`run` 执行命令后保存（`flush`），命令抛异常时也一样。
 
-如果切回 `host` 失败：
+如果这次保存抛异常：
 
-- 命令本身也失败：抛出命令的异常，恢复失败信息通过 `add_note` 附加在上面
-- 命令成功：抛出恢复异常，因为“workspace 回到 `host` 模式”是接口契约的一部分
+- 命令本身也失败：抛出命令的异常，保存失败的信息通过 `add_note` 附加在上面
+- 命令成功：抛出保存的异常
 
-两种情况都会记录一条 `workspace mode recovery failed` 日志，包含 `workspace_id`、`tenant_id`、`original_mode`、`target_mode`、`action_name` 和异常类型。
+暂时没能完成的保存（`flush()` 返回 `False`）不抛异常，由后台落盘重试。
+
+两种情况都会记录一条 `saving the workspace after <action> failed` 日志，包含 `workspace_id`、`tenant_id`、`action_name` 和异常类型。
 
 ### `agent_session`
 
@@ -61,13 +82,13 @@ with workspace.agent_session(db) as shell:
     shell.run("edit /workspace/files/a.md --find x --replace y")
 ```
 
-进入时把 workspace 切到 `agent` 模式一次，退出时切回 `host` 一次，恢复规则与 `run` 相同。块内的命令之间没有模式切换和 flush。`shell.run(cmd, db=other_session)` 可以让某条命令使用另一个 DB session。块结束后再调用 shell 会抛 `RuntimeError`。
+代码块结束时保存一次，出错时的规则与 `run` 相同。块内的命令之间不保存。`shell.run(cmd, db=other_session)` 可以让某条命令使用另一个 DB 会话。代码块结束后再调用 shell 会抛 `RuntimeError`。
 
-不要在块内调用 `workspace.run`、`workspace.write`、`workspace.edit`：它们会把 workspace 切回 `host` 模式，下一次 `shell.run` 会抛 `PermissionError`。读取不受影响。
+块内可以调用 `workspace.run`、`workspace.write`、`workspace.edit`，也可以打开别的会话；它们各自排在两条命令之间执行。
 
-`with` 块无法跨请求保持打开。如果一个 agent 回合跨越多个请求，在开始时调用 `enter_agent_mode(db)`，每条命令调用 `bash(db, cmd)`，结束时调用 `enter_host_mode(db)`；这种写法由宿主负责恢复 `host` 模式。
+`with` 块无法跨请求保持打开。如果一个 agent 回合跨越多个请求，每条命令调用 `bash(db, cmd)`，结束时调用 `flush()`。
 
-模式是 workspace 级状态。`run`、`agent_session`、`write`、`edit` 不为同一 workspace 上的并发调用方提供隔离，调用需要保持串行。
+同一个 workspace 上的调用逐条生效。传相同 `agent` 名字（或都不传）的调用方还共用一个当前目录；并发的 agent 请用不同的名字。
 
 ### `write` 与 `write_file`
 
@@ -93,7 +114,7 @@ with workspace.agent_session(db) as shell:
 {"operation": "host_append", "path": str, "version": int, "created": bool, "bytes_appended": int}
 ```
 
-`append` 把文本追加到文件末尾，文件及其父目录不存在时会创建。它是唯一能在 `agent` 模式下执行的宿主写入，而且不会切换模式。读取、拼接、写回在 workspace 锁内完成：它会等正在执行的命令结束，多个线程并发追加的内容都会落下。路径在 `/workspace` 之外抛 `PermissionError`，目标是目录抛 `IsADirectoryError`。
+`append` 把文本追加到文件末尾，文件及其父目录不存在时会创建。读取、拼接、写回在 workspace 锁内完成：它会等正在执行的命令结束，多个线程并发追加的内容都会落下。路径在 `/workspace` 之外抛 `PermissionError`，目标是目录抛 `IsADirectoryError`。
 
 `/workspace` 下的任意路径都可以追加，包括 agent 正在编辑的文件。没有哪个路径是宿主专属的：宿主追加的文件 agent 仍然可以编辑或删除。
 
@@ -113,7 +134,7 @@ with workspace.agent_session(db) as shell:
 
 ### 读取
 
-`read_file`、`read_directory`、`file_tree` 在两种访问模式下都可用，不会切换模式。
+`read_file`、`read_directory`、`file_tree` 可以随时调用。
 
 ## 限额与返回值大小
 
@@ -155,7 +176,7 @@ with workspace.agent_session(db) as shell:
 ### 请求事务与落盘（0.2）
 
 - `ensure()` / `bootstrap_snapshot()` 之后请提交请求会话。后台落盘要看到 workspace 的行，一直都需要这一步；现在写进了文档，而且在 PostgreSQL 上，未提交的初始化只会让落盘延后（日志里有 `checkpoint postponed`），不再永久卡住 workspace。
-- 切换访问模式不再通过请求会话写 workspace 行。在默认的 `sessionmaker`（`autoflush=True`）下，那次写入会变成请求事务里的一个行锁，随后落盘和请求互相等待。现在访问模式和其他变更一样由落盘持久化。如果你直接从数据库读 `metadata_json["virtual_access_mode"]`，它在 `flush()` 之后才是最新的。
+- （访问模式存在到 0.3.0 之后的那个版本为止。）切换访问模式不再通过请求会话写 workspace 行。在默认的 `sessionmaker`（`autoflush=True`）下，那次写入会变成请求事务里的一个行锁，随后落盘和请求互相等待。现在访问模式和其他变更一样由落盘持久化。如果你直接从数据库读 `metadata_json["virtual_access_mode"]`，它在 `flush()` 之后才是最新的。
 - 写入后的落盘排在 0.2 秒之后（`VFS_CHECKPOINT_DEBOUNCE_SECONDS`），不再立即执行。依赖"几毫秒内后台就存好"的代码应调用 `flush()`。
 
 ### 安装
@@ -178,7 +199,7 @@ workspace.restore(db, "/workspace/notes/plan.md", 1)
 ```
 
 - 任何改变文件内容的写入都会被记录，不论来自 `write`、`edit`、`append` 还是 shell 命令。
-- `restore` 把旧内容作为一个新版本写回去，所以恢复操作本身也能撤回。它是宿主写入，模式规则和 `edit` 相同。恢复当前版本不产生变化；版本不存在时抛 `LookupError`。
+- `restore` 把旧内容作为一个新版本写回去，所以恢复操作本身也能撤回。恢复当前版本不产生变化；版本不存在时抛 `LookupError`。
 - 历史是工作记忆，不是归档。它和运行中的 workspace 一起存在状态存储里，不写入仓储。`close` 之后、镜像过期或被重建（`refresh`）之后、以及文件被删除之后，历史就没有了。
 - `VFS_FILE_HISTORY_MAX_VERSIONS`（默认 5）是每个文件保留的旧版本数。`VFS_FILE_HISTORY_MAX_CHARS`（默认 2097152）是整个 workspace 的历史上限；超出时先丢最旧的记录，单个版本超过上限则不保留。把前者设为 `0` 可关闭历史。
 - 使用 Redis 存储时，历史是每个 workspace 多出来的一个键，每次内容变化都会重写。上限就是用来约束这个开销的。

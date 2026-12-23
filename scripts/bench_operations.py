@@ -124,7 +124,7 @@ def run(store: str, redis_url: str, files: int, guidance: str, repeats: int) -> 
         results["host_write_new_file"] = _timed(
             lambda i: workspace.write(db, f"/workspace/out/n{i}.md", "hello " * 50), max(repeats // 2, 1)
         )
-        results["run_with_mode_switch"] = _timed(
+        results["run_and_save"] = _timed(
             lambda i: ok(workspace.run(db, "cat /workspace/docs/f0001.md", guidance=guidance)),
             max(repeats // 2, 1),
         )

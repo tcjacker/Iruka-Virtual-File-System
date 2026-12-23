@@ -1,6 +1,6 @@
 # Iruka VFS API 接入文档
 
-> **本文档覆盖范围**：这里讲的是显式模式切换这一层（`enter_agent_mode` / `bash` / `enter_host_mode`）和三种运行模式的配置，这些仍然受支持。0.2 推荐的收敛接口（`run`、`agent_session`、`write`、`edit`、`append`、`close`、`history`、`restore`、`on_change`）、各项限制、死信处理和安装方式见 [README](../README.zh-CN.md) 与 [升级指南](api-upgrade-guide.zh-CN.md)。文中的 `write_file` 已弃用，将在 0.3 移除：请改用 `workspace.write(db, path, content, overwrite=False)`，注意 `write` 的 `overwrite` 默认是 `True`。使用数据库后端时，`ensure()` 之后请先提交请求会话再执行命令。
+> **本文档覆盖范围**：这里讲的是显式调用这一层（每条命令 `bash`，结束时 `flush()`）和三种运行模式的配置，这些仍然受支持。访问模式已经不存在：`enter_agent_mode` / `enter_host_mode` 已弃用，只做保存。0.2 推荐的收敛接口（`run`、`agent_session`、`write`、`edit`、`append`、`close`、`history`、`restore`、`on_change`）、各项限制、死信处理和安装方式见 [README](../README.zh-CN.md) 与 [升级指南](api-upgrade-guide.zh-CN.md)。文中的 `write_file` 已弃用，将在 0.3 移除：请改用 `workspace.write(db, path, content, overwrite=False)`，注意 `write` 的 `overwrite` 默认是 `True`。使用数据库后端时，`ensure()` 之后请先提交请求会话再执行命令。
 
 本文档说明如何在业务系统里接入 `iruka_vfs`，并覆盖三种运行模式：
 
@@ -217,12 +217,10 @@ host 持久化说明：
 - 正常走过一次 `ensure(db)` 后，host 路径不需要再手工准备 checkpoint worker 状态
 - 第一次使用真实 DB session 成功执行后，同一个 workspace handle 会绑定这份持久层目标，之后不应再复用到另一套数据库
 
-### 4.4 进入 agent 模式并执行命令
+### 4.4 执行命令
 
 ```python
 with SessionLocal() as db:
-    workspace_handle.enter_agent_mode(db)
-
     result = workspace_handle.bash(
         db,
         "cd /workspace/files && pwd && cat demo.md",
@@ -400,26 +398,19 @@ with SessionLocal() as db:
 - 它的目标是让运行态 mirror 重新和数据库对齐
 - 如果当前 mirror 里有尚未 flush 的脏改动，调用这个接口会丢弃这些未落库修改
 
-## 4.7 访问模式说明
+## 4.7 命令与宿主写入并行
 
-当前 workspace 有两种访问模式：
+没有访问模式。每次调用在自己执行期间持有 workspace 锁：
 
-- `host`
-- `agent`
-
-权限规则：
-
-- `workspace.bash(...)` 只能在 `agent` 模式执行
-- 宿主写入（`workspace.write(...)`、`workspace.edit(...)`）在 `host` 模式下进行；处于 `agent` 模式时会先切回 `host`，切换时落盘一次
-- `workspace.read_file(...)` 和 `workspace.read_directory(...)` 在 `host` / `agent` 两种模式都允许读取
+- `workspace.bash(...)` 随时可以执行；多个 agent 共用 workspace 时传 `agent="名字"`，每个名字有自己的当前目录
+- 宿主写入（`workspace.write(...)`、`workspace.edit(...)`、`workspace.append(...)`）随时可以执行，排在两条命令之间
+- `workspace.bash(...)` 和宿主写入都不保存；回合结束时调用 `workspace.flush()`
 
 典型流程：
 
 ```python
 workspace.ensure(db)
-workspace.enter_agent_mode(db)
 workspace.bash(db, "cat /workspace/files/demo.md")
-workspace.enter_host_mode(db)
 try:
     workspace.write(db, "/workspace/files/demo.md", "host-side update", overwrite=False)
 except FileExistsError:
@@ -639,7 +630,6 @@ with SessionLocal() as db:
     )
 
     workspace.ensure(db)
-    workspace.enter_agent_mode(db)
     workspace.bash(
         db,
         "edit /workspace/files/demo.md --find hello --replace hello-world",
@@ -656,12 +646,10 @@ with SessionLocal() as db:
   初始化或加载 workspace mirror
 - `refresh(db, include_tree=True)`
   丢弃当前运行态 mirror，并从数据库重建
-- `enter_agent_mode(db)`
-  切到 agent 写模式
-- `enter_host_mode(db)`
-  切回 host 模式
-- `bash(db, raw_cmd)`
-  执行虚拟 bash 命令
+- `bash(db, raw_cmd, agent=None)`
+  执行虚拟 bash 命令；给了名字就以该 agent 的身份执行。不保存
+- `enter_agent_mode(db)` / `enter_host_mode(db)`
+  已弃用。模式已不存在，这两个调用只发出警告并保存
 - `read_file(db, path)`
   读取文件内容
 - `write_file(db, path, content)`

@@ -151,16 +151,27 @@ configure_vfs_dependencies(
 5. 宿主侧文件访问使用 `workspace.write(...)`、`workspace.edit(...)`、`workspace.read_file(...)`、`workspace.read_directory(...)`、`workspace.file_tree(...)`
 6. 在 turn 结束或明确持久化边界调用 `workspace.flush()`
 
-访问模式由高层 API 内部处理：`run` 会在执行命令前把 workspace 切到 `agent` 模式，执行后切回 `host` 模式，每次切换都会 flush。偶尔跑一条命令这样没问题。一个 agent 回合要跑很多条命令时，用会话把 agent 模式保持到整批结束，切换和 flush 只发生一次：
+`run` 执行命令并保存 workspace。偶尔跑一条命令这样没问题。一个 agent 回合要跑很多条命令时，用会话，整批结束时只保存一次：
 
 ```python
 with workspace.agent_session(db) as shell:
     shell.run("cat /workspace/files/document_123.md")
     shell.run("edit /workspace/files/document_123.md --find foo --replace bar")
-# 到这里已回到 host 模式，代码块抛异常时也一样
+# 到这里已保存，代码块抛异常时也一样
 ```
 
-如果一个 agent 回合跨越多个请求或多个 DB session，无法用一个 `with` 块包住，就使用显式写法：`workspace.enter_agent_mode(db)` → 每条命令 `workspace.bash(db, "...")` → `workspace.enter_host_mode(db)`，此时由宿主负责切回。见 [docs/api-upgrade-guide.zh-CN.md](docs/api-upgrade-guide.zh-CN.md)。
+如果一个 agent 回合跨越多个请求或多个 DB session，无法用一个 `with` 块包住，就每条命令调用 `workspace.bash(db, "...")`（它不保存），回合结束时调用 `workspace.flush()`。见 [docs/api-upgrade-guide.zh-CN.md](docs/api-upgrade-guide.zh-CN.md)。
+
+多个 agent 可以共用一个 workspace。给每个 agent 一个名字，它就有自己的当前目录和任务引导，文件是同一份：
+
+```python
+workspace.run(db, "cd drafts && ls", agent="writer")
+workspace.run(db, "grep -rn TODO .", agent="reviewer")      # 仍在 /workspace
+with workspace.agent_session(db, agent="writer") as shell:  # 回到 /workspace/drafts
+    shell.run("cat outline.md")
+```
+
+所有 agent 的命令和宿主的写入都在 workspace 锁下逐条执行，先到先执行；多个线程或进程可以同时调用。访问模式已经不存在：`enter_agent_mode` / `enter_host_mode` 只会发出弃用警告并保存。
 
 对 host 路径来说，`workspace.ensure(db)` 也会顺带初始化 `workspace.flush()` 所需的 checkpoint 持久化前置条件。正常先执行一次 `ensure(db)` 后，宿主不需要再手工初始化 checkpoint worker 状态。
 
@@ -210,12 +221,11 @@ create_workspace(...)
   -> VirtualWorkspace
 
 VirtualWorkspace.run(...)
-  -> service.set_workspace_access_mode(mode="agent")
   -> service.run_virtual_bash(...)
   -> integrations.agent.shell.run_virtual_bash(...)
   -> mirror.mutation.execute_workspace_mirror_transaction(...)
   -> runtime.executor.run_command_chain(...)
-  -> service.set_workspace_access_mode(mode="host")
+  -> VirtualWorkspace.flush(db)
 
 VirtualWorkspace.flush(db=None)
   -> service.flush_workspace(...)
@@ -254,12 +264,12 @@ result = workspace.run(db, "cat /workspace/files/document_123.md")
 workspace.flush()
 ```
 
-这个 facade 是轻量对象。它可以在同一个 agent / workspace 身份下跨 turn 复用，但不应该被多个请求并发调用。
+这个 facade 是轻量对象。它可以跨 turn 复用，也可以被多个线程同时调用（每个线程用自己的数据库会话）。
 
 在 Redis profile 下，Redis 是运行态唯一事实来源。进程内 mirror 对象只是在单次事务或单条命令链期间使用的短生命周期工作对象。
 ### 持续写入与销毁
 
-`write` 和 `edit` 需要 `host` 模式，所以 agent 会话打开期间不能调用。`append` 是例外：它在两种模式下都可用，也不会切换模式，宿主可以在 agent 工作的同时持续往文件里追加内容。
+agent 工作期间宿主可以写入：`write`、`edit`、`append` 各自在 workspace 锁内执行，不会和正在执行的命令交错。`append` 专门用来持续往文件里追加，因为它把读取、拼接、写回放在一步里完成。
 
 ```python
 with workspace.agent_session(db) as shell:
@@ -360,7 +370,7 @@ stop()
 落盘（checkpoint）用自己的数据库连接写库，后台线程和 `flush()` 都是如此。所以请求会话和落盘不能同时占着同一批行。
 
 - **`ensure()` / `bootstrap_snapshot()` 之后、执行第一条命令之前，请提交请求会话**。初始化是通过你的会话插入 workspace 的行的；在你提交之前，落盘看不到这些行（它会记录 `checkpoint postponed` 并重试；在 PostgreSQL 上，这类重试要过了 `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS`（默认 10 分钟）才开始计入死信次数）。引用 shell 会话的命令日志会留在内存里等提交，最长 `VFS_COMMAND_LOG_RETRY_SECONDS`（默认 120 秒），超过后丢弃并记一条 WARNING。
-- 在那之后，库不再通过你的会话写任何东西：文件变更、当前目录、访问模式都由落盘负责持久化。一个执行很多条命令的长请求不需要中途提交。
+- 在那之后，库不再通过你的会话写任何东西：文件变更、当前目录、workspace 元数据都由落盘负责持久化。一个执行很多条命令的长请求不需要中途提交。
 - 在 PostgreSQL 上，落盘等待其他事务持有的行锁最多 `VFS_CHECKPOINT_DB_LOCK_TIMEOUT_MS`（默认 3000，`0` 表示不限）。超时后它会在 `iruka_vfs.mirror.checkpoint` 记录一条 `checkpoint postponed` 并稍后重试，而不是卡住整个 workspace。看到这条日志，说明有请求占着这个 workspace 的行还没提交。
 - 一次写入会把落盘排在 `VFS_CHECKPOINT_DEBOUNCE_SECONDS`（默认 0.2）之后，这个窗口内的后续写入并入同一次落盘。一阵连续写入只落盘一次，持续不断的写入也仍然每 0.2 秒落盘一次。`flush()` 立即落盘。
 
@@ -376,12 +386,12 @@ stop()
 | 对 200 个文件 `grep -l` | 2.4 | 8.1 |
 | `workspace.append`（宿主） | 0.06 | 6.7 |
 | `workspace.write` 一个新文件 | 0.11 | 20 |
-| `workspace.run`（一条命令，两次模式切换） | 0.44 | 27 |
+| `workspace.run`（一条命令，之后一次无内容可存的保存） | 0.12 | 4.5 |
 
-以上是 `guidance="compact"` 的数字；默认的 `"full"` 在 Redis 上每条命令多约 2 毫秒，用来生成目录概览。1001 个文件（2 MB）时，Redis 一列大约是每条命令 15 毫秒、`workspace.run` 65 毫秒。
+以上是 `guidance="compact"` 的数字；默认的 `"full"` 在 Redis 上每条命令多约 2 毫秒，用来生成目录概览。1001 个文件（2 MB）时，Redis 一列大约是每条命令 15 毫秒，`workspace.run` 也是。
 
-- 使用 Redis 时整个镜像存成一份文档，所以每条命令读取并解码整个 workspace 一次，有变更时再写回。开销随 workspace 的总大小增长，而不是随被改动文件的大小增长。查询访问模式、判断有没有未保存的修改，只读一个很小的元数据键。
-- `workspace.run` 切换两次模式、落盘一次（在切回 `host` 时）；没有东西要保存时，落盘什么都不做。要执行多条命令时，`agent_session` 只付一次切换的开销。
+- 使用 Redis 时整个镜像存成一份文档，所以每条命令读取并解码整个 workspace 一次，有变更时再写回。开销随 workspace 的总大小增长，而不是随被改动文件的大小增长。判断有没有未保存的修改，只读一个很小的元数据键。
+- `workspace.run` 执行命令并保存；没有东西要保存时，保存什么都不做。要执行多条命令时，`agent_session` 只在结束时保存一次。
 - `python scripts/bench_operations.py [--store redis --redis-url …] [--files N] [--guidance full]` 可以在你的机器上重现这张表，不需要数据库。
 - `python -m benchmarks.agent_tasks --provider … --model …` 衡量一个模型在这个 shell 里干活的表现（通过率、干净通过率、失败命令的类别）。见 [docs/model-benchmark.zh-CN.md](docs/model-benchmark.zh-CN.md)。
 - `VFS_REDIS_LOCK_RETRY_SECONDS`（默认 0.01）是锁被别的调用方（通常是落盘）占着时，两次尝试之间的等待时间。
@@ -422,7 +432,7 @@ for entry in iruka_vfs.list_dead_letter_workspaces():
 - 进程崩溃后，它还没保存的修改由别的进程保存。落盘逾期超过 `VFS_CHECKPOINT_ORPHAN_SECONDS`（默认 15 秒）的 workspace 会被任意一个后台线程放回队列；设为 `0` 关闭这项检查。
 - 解释器正常退出时，后台线程最多有 `VFS_CHECKPOINT_EXIT_WAIT_SECONDS`（默认 5 秒）写完手头的落盘，不会把 workspace 锁留到过期。被强杀的进程做不到这一点，它的锁要等 `VFS_REDIS_LOCK_TIMEOUT_SECONDS` 过期。
 - `flush()` 通过调用方所在进程自己的数据库连接写入。还没有用该数据库的会话做过任何 workspace 调用的进程需要传入会话：`workspace.flush(db)`。不会通过 `db` 写入任何内容，它只用来确定是哪个数据库。不传时 `flush()` 在这种进程里返回 `False`，并在日志里说明原因。
-- 同一个 workspace 上的调用仍需由宿主串行化。`append` 是唯一设计为与 agent 回合并行的调用，可以来自任意进程。
+- 同一个 workspace 上的调用可以同时来自多个线程或进程，它们依次拿 workspace 锁。库不替你做的是合并意图：两个 agent 都用 `>|` 重写同一个文件时，留下的是后写的内容（先写的在文件历史里）；`edit` 和 `patch` 在找不到预期的原文时会失败。
 
 ### 多个数据库
 
@@ -449,8 +459,7 @@ for entry in iruka_vfs.list_dead_letter_workspaces():
 - `edit(...)` 默认要求 `old_text` 恰好匹配一次，传 `replace_all=True` 才替换全部，返回 `{operation, path, version, replacements}`
 - `read_directory(...)` 返回 `{virtual_path: content}` 映射
 - `file_tree(...)` 返回嵌套的 `{path, name, type, children}` 节点，目录排在文件前
-- `read_file(...)`、`read_directory(...)`、`file_tree(...)` 在 `host` 和 `agent` 模式都可读
-- `write(...)`、`edit(...)`、`run(...)` 内部自行切换访问模式，结束后 workspace 处于 `host` 模式
+- 以上每一个都可以随时调用，agent 正在执行命令时也可以
 
 覆盖确认规则：
 
@@ -460,12 +469,12 @@ for entry in iruka_vfs.list_dead_letter_workspaces():
 
 ## Workspace 生命周期
 
-建议把一个虚拟 workspace 视为一个 agent 的执行上下文。同一个 workspace id 可以跨多个 turn 复用，但不要从多个请求或 worker 并发调用同一个 `workspace.run(db, "...")`。
+一个虚拟 workspace 是一棵文件树。可以由一个 agent 独占，也可以由多个 agent 共用，每个 agent 用自己的 `agent=` 名字；它们的命令逐条生效。
 
 推荐约束：
 
-- 一个 agent 对应一个 workspace
-- 同一个 workspace 不并发执行命令
+- 多个 agent 共用一个 workspace 时：每个 agent 用自己的 `agent` 名字，每个线程用自己的数据库会话
+- 用同一个名字（或都不传名字）的调用方共用一个当前目录：如果它们用 `cd` 和相对路径，就不要并发执行
 - 数据库 `Session` 按请求创建和传入，不要长期保存在 workspace 对象里
 - 同一个 workspace handle 的持久层目标应保持稳定；首次使用后不要再切换到另一套数据库
 - 在 turn 结束或明确的持久化边界调用 `workspace.flush()`

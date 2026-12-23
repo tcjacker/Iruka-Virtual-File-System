@@ -4,6 +4,7 @@
 
 ### 新增
 
+- **多个 agent 共用一个 workspace。** `run`、`bash`、`agent_session`、`run_virtual_bash` 接受 `agent="名字"`。每个名字有自己的当前目录和任务引导，文件是同一份；结果里带 `"agent"`。不传名字的调用和以前一样共用一个当前目录。所有 agent 的命令和宿主写入在 workspace 锁下逐条生效，线程和进程可以同时调用。agent 的状态只存在镜像里：镜像从仓储重建后，每个 agent 都从 `/workspace` 开始；当前目录被删掉的 agent 也回到那里。
 - **`cmd || other`**：只在 `cmd` 失败时执行 `other`，可以和 `&&`、`;` 像在 shell 里一样连用。以前除了 `|| true`、`|| :`、`|| help`、`|| echo text` 之外都是解析错误；这四种写法的行为和 artifacts 不变。
 - **分组：** `( a; b )` 和 `{ a; b; }` 把里面的命令当作一步执行，后面可以接 `| cmd`、`> file` 或 `>> file`。`( ... )` 里的 `cd` 不会带到分组外面。分组里的控制流仍然会在执行任何命令之前被拒绝。
 - **`awk`** 在 `print` 之外只多支持这几种固定写法：`{gsub(/re/, "text"); print}`（以及 `sub`，`&` 表示匹配到的内容）、`{n[$3]++} END {for (k in n) print k, n[k]}`（或 `n[$1] += $2`）、`{s += $2} END {print s}`。键按第一次出现的顺序输出。
@@ -13,6 +14,9 @@
 
 ### 变更
 
+- **访问模式已移除。** workspace 不再有 `host` / `agent` 模式，也不会再因为模式不对抛 `PermissionError`：`bash` 之前不需要 `enter_agent_mode`，`write`、`edit`、`restore` 在 agent 工作期间也能执行，排在两条命令之间。`enter_agent_mode`、`enter_host_mode`、`set_workspace_access_mode`、`get_workspace_access_mode` 作为已弃用的调用保留，会发出警告；前三个会保存（除非 `flush=False`），最后一个恒返回 `"host"`。`virtual_access_mode` 不再写入 workspace 元数据，旧值在下一次 `ensure` 时移除。
+- **`run` 和 `agent_session` 只在结束时保存一次**，`write` / `edit` / `restore` 自己不再保存（以前需要离开 `agent` 模式时会保存）。以前切到 `agent` 模式时也会保存，所以第一条命令执行前宿主的写入已经在数据库里。保存抛异常时：如果代码块本身也抛了异常，抛出代码块的异常并把保存的异常附为备注；代码块成功时抛出保存的异常。日志内容是 `saving the workspace after <action> failed`，取代原来的 `workspace mode recovery failed`。
+- `workspace.run` 不再付两次模式切换的开销：一条没有内容要保存的命令在本地内存上约 0.12 毫秒（原 0.44），在 Redis 上约 4.5 毫秒（原 27）。
 - **`find` 按起点的写法输出路径**，和真实的 find 一致：`find src` 输出 `src/app.py`，`find .`（或不写路径）输出 `./src/app.py`，只有起点是绝对路径时才输出绝对路径。以前一律输出绝对路径，所以 `find chapters -name '*.md' | sed 's#^chapters/##'` 什么都没改。`-path` 按输出的形式匹配。`find -delete` 仍然报告它删掉的绝对路径。宿主如果从相对起点的 `find` 输出里读路径，现在拿到的是相对路径。
 - `python`、`perl`、`sh`、`bash`、`node` 等被拒绝时会给出该用哪些命令，不再只是 "Try: help"。
 - 进程替换 `<( ... )` 有了自己的解析错误（`unsupported_process_substitution`）；以前会被当成名为 `(sort` 的文件。

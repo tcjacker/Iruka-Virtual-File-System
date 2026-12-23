@@ -119,16 +119,6 @@ class EphemeralRedisFlowTest(unittest.TestCase):
             )
             self.assertEqual(snapshot["workspace_id"], 401)
 
-            mode = self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
-            self.assertEqual(mode, "agent")
-
             first = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -409,14 +399,6 @@ class EphemeralRedisFlowTest(unittest.TestCase):
 
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -440,14 +422,6 @@ class EphemeralRedisFlowTest(unittest.TestCase):
         with self.SessionLocal() as db:
             scope_key = self.workspace_mirror.workspace_scope_for_db(db)
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             self.file_api.run_virtual_bash(
                 db,
                 workspace,

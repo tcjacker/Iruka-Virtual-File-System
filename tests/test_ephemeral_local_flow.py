@@ -105,14 +105,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
     def _prepare_agent_workspace(self, db: Session, workspace_id: int, *, initial_text: str = "hello") -> tuple[VFSWorkspace, RuntimeSeed]:
         workspace, runtime_seed = self._make_workspace(workspace_id, initial_text=initial_text)
         self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-        self.access_mode.set_workspace_access_mode(
-            db,
-            workspace,
-            workspace_seed=runtime_seed,
-            mode="agent",
-            tenant_id="test-tenant",
-            flush=False,
-        )
         return workspace, runtime_seed
 
     def test_ephemeral_local_flow_bootstrap_edit_and_command_logging(self) -> None:
@@ -129,16 +121,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                 tenant_id="test-tenant",
             )
             self.assertEqual(snapshot["workspace_id"], 301)
-
-            mode = self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
-            self.assertEqual(mode, "agent")
 
             first = self.file_api.run_virtual_bash(
                 db,
@@ -213,14 +195,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         with self.SessionLocal() as db:
             scope_key = self.workspace_mirror.workspace_scope_for_db(db)
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -275,14 +249,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
 
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             conflict = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -331,14 +297,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
 
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -363,14 +321,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         with self.SessionLocal() as db:
             scope_key = self.workspace_mirror.workspace_scope_for_db(db)
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             conflict_patch = "@@ -1,1 +1,1 @@\n-wrong\n+patched"
             result = self.file_api.run_virtual_bash(
                 db,
@@ -538,14 +488,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -594,14 +536,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -634,14 +568,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -722,14 +648,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -787,51 +705,33 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         self.assertEqual(file_node.content_text, "hello")
         self.assertEqual(int(file_node.version_no), 1)
 
-    def test_run_virtual_bash_requires_agent_mode(self) -> None:
-        workspace, runtime_seed = self._make_workspace(304)
+    def test_commands_and_host_writes_need_no_mode(self) -> None:
+        workspace, runtime_seed = self._make_workspace(304, initial_text="hello-agent")
 
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            with self.assertRaises(PermissionError):
-                self.file_api.run_virtual_bash(
-                    db,
-                    workspace,
-                    "cat /workspace/files/demo.txt",
-                    workspace_seed=runtime_seed,
-                    tenant_id="test-tenant",
-                )
-
-    def test_host_read_is_allowed_in_agent_mode_but_host_write_is_not(self) -> None:
-        with self.SessionLocal() as db:
-            workspace, runtime_seed = self._prepare_agent_workspace(db, 315, initial_text="hello-agent")
-
-            content = self.file_api.read_workspace_file(
+            shown = self.file_api.run_virtual_bash(
+                db, workspace, "cat /workspace/files/demo.txt", workspace_seed=runtime_seed, tenant_id="test-tenant"
+            )
+            self.assertEqual((shown["exit_code"], shown["stdout"]), (0, "hello-agent"))
+            self.file_api.write_workspace_file(
                 db,
                 workspace,
                 "/workspace/files/demo.txt",
+                "host-write",
                 workspace_seed=runtime_seed,
                 tenant_id="test-tenant",
+                overwrite=True,
             )
-            directory = self.file_api.read_workspace_directory(
-                db,
-                workspace,
-                "/workspace/files",
-                workspace_seed=runtime_seed,
-                tenant_id="test-tenant",
+            again = self.file_api.run_virtual_bash(
+                db, workspace, "cat /workspace/files/demo.txt", workspace_seed=runtime_seed, tenant_id="test-tenant"
             )
-
-            self.assertEqual(content, "hello-agent")
-            self.assertIn("/workspace/files/demo.txt", directory)
-
-            with self.assertRaises(PermissionError):
-                self.file_api.write_workspace_file(
-                    db,
-                    workspace,
-                    "/workspace/files/demo.txt",
-                    "host-write",
-                    workspace_seed=runtime_seed,
-                    tenant_id="test-tenant",
-                )
+            self.assertEqual(again["stdout"], "host-write")
+            content = self.file_api.read_workspace_file(
+                db, workspace, "/workspace/files/demo.txt", workspace_seed=runtime_seed, tenant_id="test-tenant"
+            )
+            self.assertEqual(content, "host-write")
+            self.assertNotIn("virtual_access_mode", workspace.metadata_json)
 
     def test_high_level_flush_workspace_uses_active_scope(self) -> None:
         self.addCleanup(_no_background_checkpoints(self.SessionLocal).close)
@@ -994,14 +894,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -1052,14 +944,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             first = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -1114,14 +998,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -1154,14 +1030,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             first = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -1206,14 +1074,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -1253,14 +1113,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -1305,14 +1157,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -1363,14 +1207,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -1429,14 +1265,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -1465,14 +1293,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -1500,14 +1320,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -1537,14 +1349,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -1570,14 +1374,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -1671,14 +1467,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -1704,14 +1492,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -1737,14 +1517,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -1770,14 +1542,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -1803,14 +1567,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -1859,14 +1615,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,
@@ -2103,14 +1851,6 @@ class EphemeralLocalFlowTest(unittest.TestCase):
         )
         with self.SessionLocal() as db:
             self.bootstrap.ensure_virtual_workspace(db, workspace, runtime_seed, include_tree=False, tenant_id="test-tenant")
-            self.access_mode.set_workspace_access_mode(
-                db,
-                workspace,
-                workspace_seed=runtime_seed,
-                mode="agent",
-                tenant_id="test-tenant",
-                flush=False,
-            )
             result = self.file_api.run_virtual_bash(
                 db,
                 workspace,

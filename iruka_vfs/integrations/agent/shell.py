@@ -9,7 +9,6 @@ from sqlalchemy.orm import Session
 from iruka_vfs.command_parser import split_chain
 from iruka_vfs.constants import (
     ASYNC_COMMAND_LOGGING,
-    VFS_ACCESS_MODE_AGENT,
     VFS_COMMAND_LOG_MAX_ARTIFACT_CHARS,
     VFS_COMMAND_LOG_MAX_STDERR_CHARS,
     VFS_COMMAND_LOG_MAX_STDOUT_CHARS,
@@ -43,7 +42,13 @@ from iruka_vfs.workspace_mirror import (
     workspace_scope_for_db,
     ensure_workspace_checkpoint_worker,
 )
-from iruka_vfs.integrations.agent.access_mode import assert_workspace_access_mode
+from iruka_vfs.mirror.context import (
+    agent_state,
+    mirror_cwd_node_id,
+    normalize_agent_name,
+    set_active_agent,
+    set_mirror_cwd_node_id,
+)
 from iruka_vfs import constants
 from iruka_vfs.limits import cap_output, shorten_for_log
 from iruka_vfs.timeutil import utc_now
@@ -76,8 +81,13 @@ def run_virtual_bash(
     workspace_seed: WorkspaceSeed,
     tenant_id: str | None = None,
     guidance: str = GUIDANCE_FULL,
+    agent: str | None = None,
 ) -> dict[str, Any]:
     """Run one command line.
+
+    ``agent`` names the caller when several agents share the workspace: each name has its
+    own working directory and its own task guidance. Commands of all agents run one at a
+    time, in the order they arrive.
 
     ``guidance="full"`` (default) attaches the workspace outline and path hints to the
     result; ``guidance="compact"`` leaves them out, which keeps the result small and
@@ -87,24 +97,20 @@ def run_virtual_bash(
 
     if guidance not in GUIDANCE_MODES:
         raise ValueError(f"unsupported guidance mode: {guidance!r}; use one of {sorted(GUIDANCE_MODES)}")
+    agent = normalize_agent_name(agent)
     scope_key = workspace_scope_for_db(db)
     try:
         tenant_key = assert_workspace_tenant(workspace, tenant_id)
         set_active_workspace_tenant(tenant_key)
         set_active_workspace_scope(scope_key)
+        set_active_agent(agent)
         bind = db.get_bind()
         repositories = _repositories()
         ensure_async_log_worker(bind, repositories, scope_key)
         ensure_workspace_checkpoint_worker(bind, scope_key)
         ensure_mem_cache_worker(bind)
         ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
-        assert_workspace_access_mode(
-            workspace,
-            tenant_key=tenant_key,
-            required_mode=VFS_ACCESS_MODE_AGENT,
-            scope_key=scope_key,
-        )
-        transaction = _execute_virtual_bash_transaction(db, workspace, tenant_key, scope_key, raw_cmd)
+        transaction = _execute_virtual_bash_transaction(db, workspace, tenant_key, scope_key, raw_cmd, agent)
         if transaction is None:
             raise ValueError(f"workspace mirror missing for workspace {workspace.id}")
         mirror = transaction["mirror"]
@@ -171,7 +177,7 @@ def run_virtual_bash(
             "tenant_id": tenant_key,
             "session_id": session.id,
             "raw_cmd": raw_cmd,
-            "parsed_json": {"segments": split_chain(raw_cmd)},
+            "parsed_json": {"segments": split_chain(raw_cmd), **({"agent": agent} if agent else {})},
             "exit_code": result.exit_code,
             "stdout_text": log_stdout,
             "stderr_text": log_stderr,
@@ -191,8 +197,10 @@ def run_virtual_bash(
         set_active_workspace_mirror(None)
         set_active_workspace_tenant(None)
         set_active_workspace_scope(None)
+        set_active_agent(None)
 
     return {
+        **({"agent": agent} if agent else {}),
         "session_id": int(mirror.session_id),
         "command_id": command_id,
         "stdout": returned_stdout,
@@ -204,27 +212,30 @@ def run_virtual_bash(
     }
 
 
-def _execute_virtual_bash_transaction(db: Session, workspace: Any, tenant_key: str, scope_key: str | None, raw_cmd: str):
+def _execute_virtual_bash_transaction(
+    db: Session, workspace: Any, tenant_key: str, scope_key: str | None, raw_cmd: str, agent: str | None = None
+):
     from iruka_vfs.service_ops.state import workspace_state_uses_redis
 
     redis_runtime = workspace_state_uses_redis()
 
     def execute(mirror, _workspace_ref):
         from iruka_vfs.mirror.serialization import get_workspace_mirror, set_workspace_metadata, set_workspace_mirror
+
         session = _session_model()(
             id=int(mirror.session_id),
             tenant_id=tenant_key,
             workspace_id=workspace.id,
-            cwd_node_id=int(mirror.cwd_node_id),
+            cwd_node_id=mirror_cwd_node_id(mirror, agent),
             env_json={"PWD": VFS_ROOT},
             status="active",
         )
         started_at = utc_now()
         set_active_workspace_tenant(tenant_key)
         set_active_workspace_scope(mirror.scope_key)
+        set_active_agent(agent)
         if not redis_runtime:
             set_active_workspace_mirror(mirror)
-        original_cwd_node_id = int(mirror.cwd_node_id)
         original_revision = int(mirror.revision)
         result = run_command_chain(db, session, raw_cmd)
         if redis_runtime:
@@ -234,39 +245,35 @@ def _execute_virtual_bash_transaction(db: Session, workspace: Any, tenant_key: s
                 raise ValueError(f"workspace mirror missing for workspace {workspace.id}")
         else:
             target = mirror
-        previous_guidance_state = dict((target.workspace_metadata or {}).get(GUIDANCE_STATE_KEY) or {})
+        # Task guidance follows what one caller did, so each named agent has its own state.
+        if agent is None:
+            previous_guidance_state = dict((target.workspace_metadata or {}).get(GUIDANCE_STATE_KEY) or {})
+        else:
+            previous_guidance_state = dict((target.agents.get(agent) or {}).get("guidance") or {})
         task_guidance = build_task_guidance(previous_guidance_state, dict(result.artifacts or {}))
         changed_here = False
         if task_guidance.state != previous_guidance_state:
-            metadata = dict(target.workspace_metadata or {})
-            metadata[GUIDANCE_STATE_KEY] = task_guidance.state
-            target.workspace_metadata = metadata
-            target.dirty_workspace_metadata = True
+            if agent is None:
+                metadata = dict(target.workspace_metadata or {})
+                metadata[GUIDANCE_STATE_KEY] = task_guidance.state
+                target.workspace_metadata = metadata
+                target.dirty_workspace_metadata = True
+            else:
+                agent_state(target, agent)["guidance"] = task_guidance.state
             target.revision += 1
             changed_here = True
-        next_cwd_node_id = int(session.cwd_node_id or mirror.cwd_node_id)
+        if session.cwd_node_id and set_mirror_cwd_node_id(target, agent, int(session.cwd_node_id)):
+            changed_here = True
         if redis_runtime:
-            current = target
-            if next_cwd_node_id != int(current.cwd_node_id):
-                current.cwd_node_id = next_cwd_node_id
-                current.dirty_session = True
-                current.revision += 1
-                changed_here = True
             # Only what this function changed needs storing. Writing whenever the mirror is
             # dirty would re-serialize the whole workspace after every read-only command.
             if changed_here:
                 # Guidance state and working directory live in the metadata; no node changed.
-                set_workspace_metadata(current)
-            cwd_source = current
-        else:
-            if next_cwd_node_id != original_cwd_node_id:
-                mirror.cwd_node_id = next_cwd_node_id
-                mirror.dirty_session = True
-                mirror.revision += 1
-            if int(mirror.revision) != original_revision or mirror_has_dirty_state(mirror):
-                set_workspace_mirror(mirror)
-            cwd_source = mirror
-        cwd_node = cwd_source.nodes.get(int(cwd_source.cwd_node_id)) or must_get_node(db, int(cwd_source.cwd_node_id))
+                set_workspace_metadata(target)
+        elif int(mirror.revision) != original_revision or mirror_has_dirty_state(mirror):
+            set_workspace_mirror(mirror)
+        cwd_node_id = mirror_cwd_node_id(target, agent)
+        cwd_node = target.nodes.get(cwd_node_id) or must_get_node(db, cwd_node_id)
         return {
             "mirror": mirror,
             "session": session,

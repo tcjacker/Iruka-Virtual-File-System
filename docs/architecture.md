@@ -15,7 +15,7 @@ iruka_vfs/
     workspace_handle.py      # VirtualWorkspace: converged API, explicit tier, deprecated aliases
   integrations/agent/
     shell.py                 # run_virtual_bash
-    access_mode.py           # host / agent mode
+    access_mode.py           # deprecated shims; access modes are gone
     guidance.py              # outline and next-step fields attached to results
   service_ops/
     access_mode.py
@@ -112,7 +112,7 @@ Implementation Layers
 
 - `service_ops/`
   Owns high-level orchestration:
-  workspace bootstrap, host/agent access mode, flush flow, bash entry, and host-side file APIs.
+  workspace bootstrap, flush flow, bash entry, and host-side file APIs.
 
 - `runtime/`
   Owns command execution details:
@@ -168,7 +168,8 @@ Stable host-facing entry points are:
 - `workspace.history(db, path)` / `workspace.restore(db, path, version)` / `workspace.on_change(callback)`
 - `workspace.refresh(db)` / `workspace.flush()` / `workspace.close(db)`
 - `iruka_vfs.add_change_listener(...)`, `iruka_vfs.list_dead_letter_workspaces()`, `iruka_vfs.retry_dead_letter_workspace(...)`
-- explicit tier, for an agent turn that spans requests: `workspace.enter_agent_mode(db)`, `workspace.bash(db, "...")`, `workspace.enter_host_mode(db)`
+- explicit tier, for an agent turn that spans requests: `workspace.bash(db, "...")` per command, `workspace.flush()` at the end
+- `agent="name"` on `run`, `bash` and `agent_session` when several agents share the workspace
 
 `workspace.write_file`, `workspace.tree`, `workspace.access_mode`, `create_workspace_handle` and
 `VirtualWorkspaceHandle` were removed in 0.3.0; `docs/api-upgrade-guide.md` lists what replaces each.
@@ -191,11 +192,11 @@ iruka_vfs.create_workspace(...)
 
 ```text
 VirtualWorkspace.run(...)
-  -> VirtualWorkspace._mode_scope: switch to agent mode (flush), run the body, switch back to host (flush)
+  -> VirtualWorkspace._saved_scope: run the body, then flush (also when the body raised)
   -> VirtualWorkspace.bash(...)                                     # see below
 ```
 
-`agent_session` is the same scope held open for several commands.
+`agent_session` is the same scope held open for several commands. There are no access modes: commands of every agent and host writes each take the workspace lock in turn.
 
 ### `workspace.bash(db, "...")`
 
@@ -204,7 +205,7 @@ VirtualWorkspace.bash(...)
   -> iruka_vfs.service.run_virtual_bash(...)
   -> iruka_vfs.integrations.agent.shell.run_virtual_bash(...)
   -> iruka_vfs.mirror.mutation.execute_workspace_mirror_transaction(...)
-  -> iruka_vfs.service_ops.access_mode.workspace_access_mode_for_runtime(...)
+  -> iruka_vfs.mirror.context.set_active_agent(...)                 # whose working directory the command uses
   -> iruka_vfs.service_ops.bootstrap.ensure_virtual_workspace(...)   # when needed
   -> iruka_vfs.runtime.executor.run_command_chain(...)
   -> iruka_vfs.runtime.executor.run_single_command(...)

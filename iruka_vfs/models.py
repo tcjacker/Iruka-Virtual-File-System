@@ -48,6 +48,10 @@ class WorkspaceMirror:
     # the database. If that process dies before its transaction commits, the rows are gone
     # and the checkpoint puts them back (see _restore_missing_rows).
     bootstrap_owner: str = ""
+    # Named agents sharing this workspace: name -> {"cwd": node id, "guidance": state}. Each has
+    # its own working directory; the unnamed caller uses cwd_node_id. Kept in the store with
+    # the mirror and never written to the repository, so a rebuilt mirror starts them at /workspace.
+    agents: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Earlier versions of files: node id -> [{version, content, replaced_at}], oldest first.
     file_history: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     # True until the history has been written to the store once, so a newly built

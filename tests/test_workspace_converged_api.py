@@ -41,88 +41,54 @@ class ConvergedApiTestBase(unittest.TestCase):
         self._handles.append(handle)
         return handle
 
-    def _mode(self, db, handle) -> str:
-        return self.access_mode.get_workspace_access_mode(
-            db,
-            handle.workspace,
-            workspace_seed=handle.workspace_seed,
-            tenant_id="test-tenant",
-        )
-
 
 class RunTest(ConvergedApiTestBase):
-    def test_run_works_from_host_mode_and_restores_host(self) -> None:
+    def test_run_runs_a_command(self) -> None:
         handle = self._handle(901)
         with self.SessionLocal() as db:
             result = handle.run(db, "cat /workspace/files/demo.txt")
             self.assertEqual(result["exit_code"], 0)
             self.assertEqual(result["stdout"], "line1\nline2\nline3\nline4\n")
-            self.assertEqual(self._mode(db, handle), "host")
 
-    def test_run_restores_host_even_when_entered_in_agent_mode(self) -> None:
-        handle = self._handle(902)
-        with self.SessionLocal() as db:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", DeprecationWarning)
-                handle.enter_agent_mode(db)
-            handle.run(db, "pwd")
-            self.assertEqual(self._mode(db, handle), "host")
-
-    def test_run_restores_host_when_action_raises(self) -> None:
+    def test_run_passes_the_error_of_the_command_on(self) -> None:
         handle = self._handle(903)
         with self.SessionLocal() as db:
             handle.ensure(db, include_tree=False)
-            import iruka_vfs.integrations.agent.access_mode as access_mode
             import iruka_vfs.integrations.agent.shell as shell
 
             with patch.object(shell, "run_virtual_bash", side_effect=RuntimeError("boom")):
                 with self.assertRaisesRegex(RuntimeError, "boom"):
                     handle.run(db, "pwd")
-            self.assertEqual(self._mode(db, handle), "host")
+            self.assertEqual(handle.run(db, "pwd")["stdout"], "/workspace")
 
-    def test_action_error_wins_and_carries_recovery_note(self) -> None:
+    def test_action_error_wins_and_carries_the_save_error_as_a_note(self) -> None:
         handle = self._handle(904)
         with self.SessionLocal() as db:
             handle.ensure(db, include_tree=False)
-            import iruka_vfs.integrations.agent.access_mode as access_mode
             import iruka_vfs.integrations.agent.shell as shell
-
-            real_set_mode = access_mode.set_workspace_access_mode
-
-            def flaky_set_mode(*args, **kwargs):
-                if kwargs.get("mode") == "host":
-                    raise TimeoutError("lock busy")
-                return real_set_mode(*args, **kwargs)
+            import iruka_vfs.service_ops.file_api as file_api
 
             with patch.object(shell, "run_virtual_bash", side_effect=RuntimeError("boom")), patch.object(
-                access_mode, "set_workspace_access_mode", side_effect=flaky_set_mode
+                file_api, "flush_workspace", side_effect=TimeoutError("lock busy")
             ), self.assertLogs("iruka_vfs.sdk.workspace_handle", level="ERROR"):
                 with self.assertRaises(RuntimeError) as ctx:
                     handle.run(db, "pwd")
             notes = "\n".join(getattr(ctx.exception, "__notes__", []))
-            self.assertIn("workspace mode recovery failed", notes)
+            self.assertIn("saving the workspace afterwards failed too", notes)
             self.assertIn("TimeoutError: lock busy", notes)
 
-    def test_successful_action_with_failed_recovery_raises_recovery_error(self) -> None:
+    def test_successful_action_with_failed_save_raises_the_save_error(self) -> None:
         handle = self._handle(905)
         with self.SessionLocal() as db:
             handle.ensure(db, include_tree=False)
-            import iruka_vfs.integrations.agent.access_mode as access_mode
-            import iruka_vfs.integrations.agent.shell as shell
+            import iruka_vfs.service_ops.file_api as file_api
 
-            real_set_mode = access_mode.set_workspace_access_mode
-
-            def flaky_set_mode(*args, **kwargs):
-                if kwargs.get("mode") == "host":
-                    raise TimeoutError("lock busy")
-                return real_set_mode(*args, **kwargs)
-
-            with patch.object(access_mode, "set_workspace_access_mode", side_effect=flaky_set_mode), self.assertLogs(
+            with patch.object(file_api, "flush_workspace", side_effect=TimeoutError("lock busy")), self.assertLogs(
                 "iruka_vfs.sdk.workspace_handle", level="ERROR"
             ):
                 with self.assertRaises(TimeoutError) as ctx:
                     handle.run(db, "pwd")
-            self.assertIn("succeeded but post-condition failed", "\n".join(ctx.exception.__notes__))
+            self.assertIn("succeeded but saving workspace 905 failed", "\n".join(ctx.exception.__notes__))
 
     def test_failed_command_is_logged(self) -> None:
         handle = self._handle(906)
@@ -135,30 +101,27 @@ class RunTest(ConvergedApiTestBase):
 
 
 class AgentSessionTest(ConvergedApiTestBase):
-    def test_session_switches_mode_once_and_restores_host(self) -> None:
+    def test_session_saves_once_at_the_end(self) -> None:
         handle = self._handle(961)
         with self.SessionLocal() as db:
             handle.ensure(db, include_tree=False)
-            import iruka_vfs.integrations.agent.access_mode as access_mode
-            import iruka_vfs.integrations.agent.shell as shell
+            import iruka_vfs.service_ops.file_api as file_api
 
-            real_set_mode = access_mode.set_workspace_access_mode
-            switches: list[tuple[str, bool]] = []
+            real_flush = file_api.flush_workspace
+            saves: list[int] = []
 
-            def recording_set_mode(*args, **kwargs):
-                switches.append((kwargs["mode"], kwargs["flush"]))
-                return real_set_mode(*args, **kwargs)
+            def recording_flush(*args, **kwargs):
+                saves.append(1)
+                return real_flush(*args, **kwargs)
 
-            with patch.object(access_mode, "set_workspace_access_mode", side_effect=recording_set_mode):
+            with patch.object(file_api, "flush_workspace", side_effect=recording_flush):
                 with handle.agent_session(db) as shell:
-                    self.assertEqual(self._mode(db, handle), "agent")
                     shell.run("edit /workspace/files/demo.txt --find line1 --replace LINE1")
                     shell.run("edit /workspace/files/demo.txt --find line2 --replace LINE2")
                     result = shell.run("sed -n '1,2p' /workspace/files/demo.txt")
-                    self.assertEqual(self._mode(db, handle), "agent")
+                    self.assertEqual(saves, [])
             self.assertEqual(result["stdout"], "LINE1\nLINE2\n")
-            self.assertEqual(switches, [("agent", True), ("host", True)])
-            self.assertEqual(self._mode(db, handle), "host")
+            self.assertEqual(saves, [1])
             self.assertEqual(handle.read_file(db, "/workspace/files/demo.txt"), "LINE1\nLINE2\nline3\nline4\n")
 
     def test_session_restores_host_when_body_raises(self) -> None:
@@ -168,7 +131,6 @@ class AgentSessionTest(ConvergedApiTestBase):
                 with handle.agent_session(db) as shell:
                     shell.run("pwd")
                     raise RuntimeError("boom")
-            self.assertEqual(self._mode(db, handle), "host")
             handle.write(db, "/workspace/after.txt", "host can write again")
 
     def test_shell_is_unusable_after_the_session_ends(self) -> None:
@@ -186,16 +148,16 @@ class AgentSessionTest(ConvergedApiTestBase):
                 with self.SessionLocal() as other_db:
                     result = shell.run("cat /workspace/files/demo.txt", db=other_db)
             self.assertEqual(result["exit_code"], 0)
-            self.assertEqual(self._mode(db, handle), "host")
 
-    def test_host_write_inside_session_ends_agent_mode(self) -> None:
+    def test_host_write_inside_a_session_is_seen_by_the_next_command(self) -> None:
         handle = self._handle(965)
         with self.SessionLocal() as db:
             with handle.agent_session(db) as shell:
                 handle.write(db, "/workspace/n.md", "n")
-                with self.assertRaises(PermissionError):
-                    shell.run("pwd")
-            self.assertEqual(self._mode(db, handle), "host")
+                handle.edit(db, "/workspace/n.md", "n", "edited")
+                self.assertEqual(shell.run("cat /workspace/n.md")["stdout"], "edited")
+                self.assertEqual(handle.run(db, "pwd")["exit_code"], 0)
+                self.assertEqual(shell.run("pwd")["exit_code"], 0)
 
 
 class AppendTest(ConvergedApiTestBase):
@@ -220,20 +182,17 @@ class AppendTest(ConvergedApiTestBase):
                 handle.read_file(db, "/workspace/meeting/transcript.md"),
                 "[00:01] A: 你好\n[00:02] B: hi\n",
             )
-            self.assertEqual(self._mode(db, handle), "host")
 
     def test_append_works_while_an_agent_session_is_open(self) -> None:
         handle = self._handle(972)
         with self.SessionLocal() as db:
             with handle.agent_session(db) as shell:
                 handle.append(db, "/workspace/meeting/transcript.md", "line a\n")
-                self.assertEqual(self._mode(db, handle), "agent")
                 self.assertEqual(shell.run("cat /workspace/meeting/transcript.md")["stdout"], "line a\n")
                 shell.run("edit /workspace/meeting/transcript.md --find 'line a' --replace 'LINE A'")
                 handle.append(db, "/workspace/meeting/transcript.md", "line b\n")
                 self.assertEqual(shell.run("tail -n 1 /workspace/meeting/transcript.md")["stdout"], "line b\n")
             self.assertEqual(handle.read_file(db, "/workspace/meeting/transcript.md"), "LINE A\nline b\n")
-            self.assertEqual(self._mode(db, handle), "host")
 
     def test_append_from_another_thread_during_an_agent_session(self) -> None:
         handle = self._handle(973)
@@ -314,7 +273,7 @@ class AppendTest(ConvergedApiTestBase):
 
 
 class RunLeavesNothingUnsavedTest(ConvergedApiTestBase):
-    def test_run_saves_the_command_and_the_restored_mode_together(self) -> None:
+    def test_run_saves_what_the_command_wrote(self) -> None:
         from iruka_vfs.service_ops.state import get_workspace_state_store
         from tests.support import without_background_checkpoints
 
@@ -326,7 +285,7 @@ class RunLeavesNothingUnsavedTest(ConvergedApiTestBase):
             self.assertEqual(handle.run(db, "echo saved > /workspace/files/new.txt")["exit_code"], 0)
             state = get_workspace_state_store().peek_workspace(981, tenant_key="test-tenant")
             self.assertFalse(state.dirty)
-            self.assertEqual(state.workspace_metadata["virtual_access_mode"], "host")
+            self.assertNotIn("virtual_access_mode", state.workspace_metadata)
             repositories = self.dependency_resolution.resolve_vfs_repositories()
             stored = {
                 node.name: node.content_text
@@ -335,7 +294,7 @@ class RunLeavesNothingUnsavedTest(ConvergedApiTestBase):
             }
             self.assertEqual(stored.get("new.txt"), "saved\n")
 
-    def test_agent_session_saves_host_writes_before_the_agent_starts(self) -> None:
+    def test_agent_session_saves_host_and_agent_writes_when_it_ends(self) -> None:
         from tests.support import without_background_checkpoints
 
         handle = self._handle(982)
@@ -354,9 +313,9 @@ class RunLeavesNothingUnsavedTest(ConvergedApiTestBase):
 
             self.assertNotIn("host.txt", stored())
             with handle.agent_session(db) as shell:
-                self.assertEqual(stored().get("host.txt"), "from host")
                 shell.run("echo agent > /workspace/files/agent.txt")
-            self.assertEqual(stored().get("agent.txt"), "agent\n")
+                self.assertNotIn("agent.txt", stored())
+            self.assertEqual((stored().get("host.txt"), stored().get("agent.txt")), ("from host", "agent\n"))
 
 
 class TailTest(ConvergedApiTestBase):
@@ -507,7 +466,6 @@ class LimitsTest(ConvergedApiTestBase):
                 self.assertIn("workspace_outline", shell.run("pwd", guidance="full"))
             with self.assertRaisesRegex(ValueError, "unsupported guidance mode"):
                 handle.run(db, "pwd", guidance="tiny")
-            self.assertEqual(self._mode(db, handle), "host")
 
     def test_outline_is_cut_at_the_entry_limit(self) -> None:
         from iruka_vfs import constants
@@ -565,7 +523,6 @@ class LimitsTest(ConvergedApiTestBase):
             self.assertEqual(grow["exit_code"], 1)
             self.assertIn("limit is 64 bytes", grow["stderr"])
             self.assertEqual(handle.read_file(db, "/workspace/log.txt"), "x" * 60)
-            self.assertEqual(self._mode(db, handle), "host")
 
     def test_nested_repetition_patterns_are_rejected_quickly(self) -> None:
         import time
@@ -916,7 +873,6 @@ class WriteEditTest(ConvergedApiTestBase):
             replaced = handle.write(db, "/workspace/notes/new.md", "second!")
             self.assertEqual((replaced["created"], replaced["version"], replaced["bytes_written"]), (False, 2, 7))
             self.assertEqual(handle.read_file(db, "/workspace/notes/new.md"), "second!")
-            self.assertEqual(self._mode(db, handle), "host")
 
     def test_write_without_overwrite_refuses_existing_file(self) -> None:
         handle = self._handle(925)
@@ -926,7 +882,6 @@ class WriteEditTest(ConvergedApiTestBase):
             with self.assertRaisesRegex(FileExistsError, "/workspace/notes/new.md"):
                 handle.write(db, "/workspace/notes/new.md", "second", overwrite=False)
             self.assertEqual(handle.read_file(db, "/workspace/notes/new.md"), "first")
-            self.assertEqual(self._mode(db, handle), "host")
 
     def test_write_rejects_paths_outside_workspace(self) -> None:
         handle = self._handle(922)
@@ -1172,23 +1127,37 @@ class RemovedApiTest(ConvergedApiTestBase):
             with handle.agent_session(db) as shell:
                 shell.run("pwd")
 
-    def test_explicit_mode_tier_is_kept(self) -> None:
+    def test_bash_needs_no_mode_and_the_mode_methods_only_warn_and_save(self) -> None:
+        from tests.support import without_background_checkpoints
+
         handle = self._handle(944)
-        with self.SessionLocal() as db, warnings.catch_warnings():
-            warnings.simplefilter("error", DeprecationWarning)
-            self.assertEqual(handle.enter_agent_mode(db), "agent")
-            self.assertEqual(handle.bash(db, "pwd")["stdout"], "/workspace")
-            self.assertEqual(handle.bash(db, "pwd")["exit_code"], 0)
-            self.assertEqual(self._mode(db, handle), "agent")
-            self.assertEqual(handle.enter_host_mode(db), "host")
+        stack = without_background_checkpoints(self.SessionLocal)
+        self.addCleanup(stack.close)
+        with self.SessionLocal() as db:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", DeprecationWarning)
+                self.assertEqual(handle.bash(db, "echo x > /workspace/files/x.txt")["exit_code"], 0)
+                self.assertEqual(handle.bash(db, "pwd")["stdout"], "/workspace")
+            from iruka_vfs.service_ops.state import get_workspace_state_store
+
+            self.assertTrue(get_workspace_state_store().peek_workspace(944, tenant_key="test-tenant").dirty)
+            with self.assertWarnsRegex(DeprecationWarning, "access modes no longer exist") as caught:
+                self.assertEqual(handle.enter_agent_mode(db, flush=False), "agent")
+            self.assertEqual(caught.filename, __file__)
+            self.assertTrue(get_workspace_state_store().peek_workspace(944, tenant_key="test-tenant").dirty)
+            with self.assertWarns(DeprecationWarning):
+                self.assertEqual(handle.enter_host_mode(db), "host")
+            self.assertFalse(get_workspace_state_store().peek_workspace(944, tenant_key="test-tenant").dirty)
+            handle.write(db, "/workspace/files/y.txt", "host write, no switch")
+            self.assertEqual(handle.bash(db, "cat /workspace/files/y.txt")["stdout"], "host write, no switch")
 
 
 class RequestSessionStaysCleanTest(ConvergedApiTestBase):
-    def test_mode_switches_do_not_write_through_the_request_session(self) -> None:
-        # Access mode is persisted by the checkpoint, on its own connection. A write through
-        # the request session would become a row lock in the caller's open transaction, and
-        # the checkpoint would wait on it while holding the workspace lock (see the
-        # PostgreSQL integration test for the real thing).
+    def test_commands_do_not_write_through_the_request_session(self) -> None:
+        # Workspace metadata is persisted by the checkpoint, on its own connection. A write
+        # through the request session would become a row lock in the caller's open
+        # transaction, and the checkpoint would wait on it while holding the workspace lock
+        # (see the PostgreSQL integration test for the real thing).
         from iruka_vfs.dependency_resolution import resolve_vfs_repositories
 
         handle = self._handle(1301, {"/workspace/files/demo.txt": "one"})
@@ -1205,13 +1174,11 @@ class RequestSessionStaysCleanTest(ConvergedApiTestBase):
             with patch.object(repository_type, "update_workspace_metadata", recording):
                 handle.run(db, "cat /workspace/files/demo.txt")
                 with handle.agent_session(db) as shell:
-                    self.assertEqual(self._mode(db, handle), "agent")
                     shell.run("echo two > /workspace/files/demo.txt")
+                    shell.run("cat /workspace/files/demo.txt")
                 self.assertTrue(handle.flush())
             self.assertTrue(sessions_used, "the checkpoint should have written the metadata")
             self.assertFalse([used for used in sessions_used if used is db])
-            self.assertEqual(self._mode(db, handle), "host")
-            self.assertEqual(handle.workspace.metadata_json["virtual_access_mode"], "host")
 
 
 if __name__ == "__main__":

@@ -226,7 +226,6 @@ class DemoApp:
             "iruka_vfs.dependency_resolution",
             "iruka_vfs.service_ops.state",
             "iruka_vfs.service_ops.bootstrap",
-            "iruka_vfs.service_ops.access_mode",
             "iruka_vfs.workspace_mirror",
             "iruka_vfs.service",
         ):
@@ -340,7 +339,6 @@ class DemoApp:
                     ),
                 )
                 self.workspace_handle.ensure(db, include_tree=False)
-                self.workspace_handle.enter_agent_mode(db)
             return self.get_state()
 
     def run_command(self, command: str) -> dict[str, Any]:

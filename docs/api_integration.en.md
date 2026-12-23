@@ -1,6 +1,6 @@
 ## Iruka VFS API Integration
 
-> **Scope of this document**: it covers the explicit mode tier (`enter_agent_mode` / `bash` / `enter_host_mode`) and the configuration of the three runtime profiles, all still supported. The converged API recommended since 0.2 (`run`, `agent_session`, `write`, `edit`, `append`, `close`, `history`, `restore`, `on_change`), the limits, dead letters and installation are described in the [README](../README.md) and the [upgrade guide](api-upgrade-guide.md). `write_file`, used below, is deprecated and will be removed in 0.3: use `workspace.write(db, path, content, overwrite=False)`, and note that `overwrite` defaults to `True` for `write`. With a database backend, commit the request session after `ensure()` before running commands.
+> **Scope of this document**: it covers the explicit tier (`bash` per command, `flush()` at the end) and the configuration of the three runtime profiles, all still supported. Access modes no longer exist: `enter_agent_mode` / `enter_host_mode` are deprecated and only save. The converged API recommended since 0.2 (`run`, `agent_session`, `write`, `edit`, `append`, `close`, `history`, `restore`, `on_change`), the limits, dead letters and installation are described in the [README](../README.md) and the [upgrade guide](api-upgrade-guide.md). `write_file`, used below, is deprecated and will be removed in 0.3: use `workspace.write(db, path, content, overwrite=False)`, and note that `overwrite` defaults to `True` for `write`. With a database backend, commit the request session after `ensure()` before running commands.
 
 This document describes how to integrate `iruka_vfs` into a host system and how to choose between the three runtime profiles:
 
@@ -157,11 +157,10 @@ Host-side persistence note:
 - after a normal `ensure(db)`, the host path does not need to manually prepare checkpoint worker state
 - after the first successful operation with a real DB session, the same workspace handle is bound to that persistence target and must not be reused with another database target
 
-### 4.4 Switch to Agent Mode and Run Commands
+### 4.4 Run Commands
 
 ```python
 with SessionLocal() as db:
-    workspace_handle.enter_agent_mode(db)
     result = workspace_handle.bash(
         db,
         "cd /workspace/files && pwd && cat demo.md",
@@ -339,26 +338,19 @@ Notes:
 - its goal is to realign runtime state with database state
 - unflushed dirty changes in the mirror are discarded
 
-### 4.7 Access Modes
+### 4.7 Commands and Host Writes Together
 
-Workspaces have two explicit access modes:
+There are no access modes. Every call takes the workspace lock for its own duration:
 
-- `host`
-- `agent`
-
-Rules:
-
-- `workspace.bash(...)` requires `agent` mode
-- host writes (`workspace.write(...)`, `workspace.edit(...)`) happen in `host` mode; from `agent` mode they switch to `host`, flushing on the switch
-- `workspace.read_file(...)` and `workspace.read_directory(...)` are allowed in both modes
+- `workspace.bash(...)` runs at any time; pass `agent="name"` when several agents share the workspace, and each name gets its own working directory
+- host writes (`workspace.write(...)`, `workspace.edit(...)`, `workspace.append(...)`) run at any time, between two commands
+- `workspace.bash(...)` and the host writes do not save; call `workspace.flush()` at the end of the turn
 
 Typical sequence:
 
 ```python
 workspace.ensure(db)
-workspace.enter_agent_mode(db)
 workspace.bash(db, "cat /workspace/files/demo.md")
-workspace.enter_host_mode(db)
 try:
     workspace.write(db, "/workspace/files/demo.md", "host-side update", overwrite=False)
 except FileExistsError:
@@ -517,7 +509,6 @@ with SessionLocal() as db:
     )
 
     workspace.ensure(db)
-    workspace.enter_agent_mode(db)
     workspace.bash(
         db,
         "edit /workspace/files/demo.md --find hello --replace hello-world",
@@ -534,12 +525,10 @@ Common methods are defined in `iruka_vfs/sdk/workspace_handle.py`:
   Initialize or load the workspace mirror.
 - `refresh(db, include_tree=True)`
   Discard the current runtime mirror and rebuild from the database.
-- `enter_agent_mode(db)`
-  Switch to agent mode.
-- `enter_host_mode(db)`
-  Switch back to host mode.
-- `bash(db, raw_cmd)`
-  Run one virtual bash command.
+- `bash(db, raw_cmd, agent=None)`
+  Run one virtual bash command, as the named agent if one is given. Does not save.
+- `enter_agent_mode(db)` / `enter_host_mode(db)`
+  Deprecated. There are no modes; these warn and save.
 - `read_file(db, path)`
   Read one file.
 - `write_file(db, path, content)`

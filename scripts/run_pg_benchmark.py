@@ -396,7 +396,6 @@ def prepare_workspace(
             ),
         )
         handle.ensure(db, include_tree=False)
-        handle.enter_agent_mode(db)
         db.commit()
 
     return BenchmarkWorkspace(

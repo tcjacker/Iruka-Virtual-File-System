@@ -1,56 +1,44 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
 from sqlalchemy.orm import Session
 
-from iruka_vfs.constants import VFS_ACCESS_MODE_AGENT, VFS_ACCESS_MODE_HOST, VFS_ROOT
+from iruka_vfs.constants import VFS_ROOT
 from iruka_vfs.runtime_seed import WorkspaceSeed
 
 logger = logging.getLogger(__name__)
 
 
-def _append_recovery_note(
-    exc: Exception,
-    *,
-    workspace_id: int,
-    tenant_id: str,
-    original_mode: str | None,
-    recovery_exc: Exception,
-) -> None:
+def _append_save_note(exc: Exception, *, workspace_id: int, tenant_id: str, save_exc: Exception) -> None:
     exc.add_note(
-        "workspace mode recovery failed: "
+        "saving the workspace afterwards failed too: "
         f"workspace_id={workspace_id} tenant_id={tenant_id} "
-        f"original_mode={original_mode!r} recovery_target_mode={VFS_ACCESS_MODE_HOST!r} "
-        f"recovery_error={type(recovery_exc).__name__}: {recovery_exc}"
+        f"save_error={type(save_exc).__name__}: {save_exc}"
     )
 
 
-def _log_recovery_failure(
+def _log_save_failure(
     *,
     workspace_id: int,
     tenant_id: str,
-    original_mode: str | None,
-    target_mode: str,
     action_name: str,
     action_exc: Exception | None,
-    recovery_exc: Exception,
+    save_exc: Exception,
 ) -> None:
     logger.error(
-        "workspace mode recovery failed",
+        "saving the workspace after %s failed",
+        action_name,
         extra={
             "workspace_id": workspace_id,
             "tenant_id": tenant_id,
-            "original_mode": original_mode,
-            "target_mode": target_mode,
-            "attempted_recovery_mode": VFS_ACCESS_MODE_HOST,
             "action_name": action_name,
             "action_exception_type": None if action_exc is None else type(action_exc).__name__,
-            "recovery_exception_type": type(recovery_exc).__name__,
+            "save_exception_type": type(save_exc).__name__,
             "action_succeeded": action_exc is None,
         },
     )
@@ -60,13 +48,14 @@ def _log_recovery_failure(
 class AgentShell:
     """Command runner handed out by ``VirtualWorkspace.agent_session``.
 
-    The workspace stays in agent mode for the life of the session, so commands run
-    without a mode switch or flush in between.
+    Commands run without a save in between; the workspace is saved once when the
+    session ends. ``agent`` names the caller: each name has its own working directory.
     """
 
     workspace: "VirtualWorkspace"
     db: Session
     guidance: str = "full"
+    agent: str | None = None
     closed: bool = field(default=False, init=False)
 
     def run(self, raw_cmd: str, *, db: Session | None = None, guidance: str | None = None) -> dict[str, Any]:
@@ -88,6 +77,7 @@ class AgentShell:
             workspace_seed=self.workspace.workspace_seed,
             tenant_id=self.workspace.tenant_id,
             guidance=guidance if guidance is not None else self.guidance,
+            agent=self.agent,
         )
 
 
@@ -144,30 +134,29 @@ class VirtualWorkspace:
         )
 
     # ------------------------------------------------------------------
-    # Converged host-facing API. These methods own the access-mode
-    # transitions; callers never switch modes themselves.
+    # Converged host-facing API. Commands and host writes may be called at any
+    # time, from several threads: each runs under the workspace lock.
     # ------------------------------------------------------------------
 
-    def run(self, db: Session, raw_cmd: str, *, guidance: str = "full") -> dict[str, Any]:
-        """Run one virtual shell command line and leave the workspace in host mode.
+    def run(self, db: Session, raw_cmd: str, *, guidance: str = "full", agent: str | None = None) -> dict[str, Any]:
+        """Run one virtual shell command line and save the workspace.
 
         ``guidance="compact"`` leaves the workspace outline and path hints out of the result.
+        ``agent`` names the caller when several agents share the workspace: each name keeps
+        its own working directory and task guidance.
         """
         from iruka_vfs.integrations.agent.shell import run_virtual_bash
 
-        return self._run_with_mode(
-            db,
-            action_name="run",
-            target_mode=VFS_ACCESS_MODE_AGENT,
-            action=lambda: run_virtual_bash(
+        with self._saved_scope(db, action_name="run"):
+            return run_virtual_bash(
                 db,
                 self.workspace,
                 raw_cmd,
                 workspace_seed=self.workspace_seed,
                 tenant_id=self.tenant_id,
                 guidance=guidance,
-            ),
-        )
+                agent=agent,
+            )
 
     def write(self, db: Session, path: str, content: str, *, overwrite: bool = True) -> dict[str, Any]:
         """Create ``path`` or replace its whole content.
@@ -176,27 +165,22 @@ class VirtualWorkspace:
         """
         from iruka_vfs.service_ops.file_api import tool_write_workspace_file
 
-        return self._run_with_mode(
+        self._assert_bound_db(db)
+        return tool_write_workspace_file(
             db,
-            action_name="write",
-            target_mode=VFS_ACCESS_MODE_HOST,
-            action=lambda: tool_write_workspace_file(
-                db,
-                self.workspace,
-                path,
-                content,
-                workspace_seed=self.workspace_seed,
-                tenant_id=self.tenant_id,
-                overwrite=overwrite,
-            ),
+            self.workspace,
+            path,
+            content,
+            workspace_seed=self.workspace_seed,
+            tenant_id=self.tenant_id,
+            overwrite=overwrite,
         )
 
     def append(self, db: Session, path: str, content: str) -> dict[str, Any]:
         """Append ``content`` to ``path``, creating the file if needed.
 
-        Works in both access modes and never switches mode, so the host can keep feeding
-        a file (a live transcript, an event log) while an agent session is open. The
-        append is atomic with respect to commands running on the workspace.
+        The host can keep feeding a file (a live transcript, an event log) while agents
+        work. The append is atomic with respect to commands running on the workspace.
         """
         from iruka_vfs.service_ops.file_api import append_workspace_file
 
@@ -239,20 +223,16 @@ class VirtualWorkspace:
         """Replace ``old_text`` with ``new_text``; the match must be unique unless ``replace_all``."""
         from iruka_vfs.service_ops.file_api import tool_edit_workspace_file
 
-        return self._run_with_mode(
+        self._assert_bound_db(db)
+        return tool_edit_workspace_file(
             db,
-            action_name="edit",
-            target_mode=VFS_ACCESS_MODE_HOST,
-            action=lambda: tool_edit_workspace_file(
-                db,
-                self.workspace,
-                path,
-                old_text,
-                new_text,
-                replace_all=replace_all,
-                workspace_seed=self.workspace_seed,
-                tenant_id=self.tenant_id,
-            ),
+            self.workspace,
+            path,
+            old_text,
+            new_text,
+            replace_all=replace_all,
+            workspace_seed=self.workspace_seed,
+            tenant_id=self.tenant_id,
         )
 
     def history(self, db: Session, path: str, *, include_content: bool = False) -> list[dict[str, Any]]:
@@ -277,18 +257,14 @@ class VirtualWorkspace:
         """Write an earlier version back as the newest one. The restore can itself be undone."""
         from iruka_vfs.service_ops.file_api import restore_workspace_file
 
-        return self._run_with_mode(
+        self._assert_bound_db(db)
+        return restore_workspace_file(
             db,
-            action_name="restore",
-            target_mode=VFS_ACCESS_MODE_HOST,
-            action=lambda: restore_workspace_file(
-                db,
-                self.workspace,
-                path,
-                version,
-                workspace_seed=self.workspace_seed,
-                tenant_id=self.tenant_id,
-            ),
+            self.workspace,
+            path,
+            version,
+            workspace_seed=self.workspace_seed,
+            tenant_id=self.tenant_id,
         )
 
     def on_change(self, callback) -> Any:
@@ -314,111 +290,66 @@ class VirtualWorkspace:
         )
 
     @contextmanager
-    def agent_session(self, db: Session, *, guidance: str = "full") -> Iterator[AgentShell]:
-        """Hold the workspace in agent mode for a batch of commands.
+    def agent_session(self, db: Session, *, guidance: str = "full", agent: str | None = None) -> Iterator[AgentShell]:
+        """A batch of commands, saved once at the end.
 
         ::
 
-            with workspace.agent_session(db) as shell:
-                shell.run("cat /workspace/files/a.md")
-                shell.run("edit /workspace/files/a.md --find x --replace y")
+            with workspace.agent_session(db, agent="reviewer") as shell:
+                shell.run("cd /workspace/files")
+                shell.run("edit a.md --find x --replace y")
 
-        The mode is switched once on entry and restored to host once on exit, also when
-        the block raises. Do not call ``run``, ``write`` or ``edit`` on the workspace
-        inside the block: they put it back in host mode and the next ``shell.run`` fails.
-        ``guidance`` sets the default for every command in the session; ``"compact"``
-        leaves the workspace outline and path hints out of each result.
+        The workspace is saved when the block ends, also when it raises. Other agents and
+        the host may use the workspace meanwhile. ``agent`` gives this session its own
+        working directory and task guidance; sessions that share a name (or pass none)
+        share them. ``guidance`` sets the default for every command in the session;
+        ``"compact"`` leaves the workspace outline and path hints out of each result.
         """
-        with self._mode_scope(db, action_name="agent_session", target_mode=VFS_ACCESS_MODE_AGENT):
-            shell = AgentShell(workspace=self, db=db, guidance=guidance)
+        with self._saved_scope(db, action_name="agent_session"):
+            shell = AgentShell(workspace=self, db=db, guidance=guidance, agent=agent)
             try:
                 yield shell
             finally:
                 shell.closed = True
 
-    def _run_with_mode(
-        self,
-        db: Session,
-        *,
-        action_name: str,
-        target_mode: str,
-        action: Callable[[], Any],
-    ) -> Any:
-        with self._mode_scope(db, action_name=action_name, target_mode=target_mode):
-            return action()
-
     @contextmanager
-    def _mode_scope(self, db: Session, *, action_name: str, target_mode: str) -> Iterator[None]:
-        """Run the body in ``target_mode`` and always restore host mode afterwards.
+    def _saved_scope(self, db: Session, *, action_name: str) -> Iterator[None]:
+        """Run the body, then save the workspace, also when the body raised.
 
-        A failed body wins over a failed restore (the restore failure is attached as a
-        note); a successful body whose restore fails raises the restore error, because
-        "workspace is back in host mode" is part of the contract.
+        A failed body wins over a failed save (the save failure is attached as a note); a
+        successful body whose save raises gets the save error. A save that could not be
+        completed yet (``flush`` returned False) is left to the background checkpoint.
         """
-        from iruka_vfs.integrations.agent.access_mode import get_workspace_access_mode
-
         self._assert_bound_db(db)
-        original_mode = get_workspace_access_mode(
-            db,
-            self.workspace,
-            workspace_seed=self.workspace_seed,
-            tenant_id=self.tenant_id,
-        )
         action_exc: Exception | None = None
         try:
-            if original_mode != target_mode:
-                self._set_mode(db, target_mode, flush=True)
             yield
         except Exception as exc:
             action_exc = exc
         try:
-            self._set_mode(db, VFS_ACCESS_MODE_HOST, flush=target_mode != VFS_ACCESS_MODE_HOST)
-        except Exception as recovery_exc:
-            _log_recovery_failure(
+            self.flush(db)
+        except Exception as save_exc:
+            _log_save_failure(
                 workspace_id=self.workspace_id,
                 tenant_id=self.tenant_id,
-                original_mode=original_mode,
-                target_mode=target_mode,
                 action_name=action_name,
                 action_exc=action_exc,
-                recovery_exc=recovery_exc,
+                save_exc=save_exc,
             )
             if action_exc is None:
-                recovery_exc.add_note(
-                    f"action {action_name!r} succeeded but post-condition failed: "
-                    f"workspace {self.workspace_id} original_mode={original_mode!r} was not restored to host mode"
-                )
+                save_exc.add_note(f"action {action_name!r} succeeded but saving workspace {self.workspace_id} failed")
                 raise
-            _append_recovery_note(
-                action_exc,
-                workspace_id=self.workspace_id,
-                tenant_id=self.tenant_id,
-                original_mode=original_mode,
-                recovery_exc=recovery_exc,
-            )
+            _append_save_note(action_exc, workspace_id=self.workspace_id, tenant_id=self.tenant_id, save_exc=save_exc)
         if action_exc is not None:
             raise action_exc
 
-    def _set_mode(self, db: Session, mode: str, *, flush: bool) -> str:
-        from iruka_vfs.integrations.agent.access_mode import set_workspace_access_mode
-
-        return set_workspace_access_mode(
-            db,
-            self.workspace,
-            workspace_seed=self.workspace_seed,
-            mode=mode,
-            tenant_id=self.tenant_id,
-            flush=flush,
-        )
-
     # ------------------------------------------------------------------
-    # Explicit access-mode tier: enter_agent_mode / bash / enter_host_mode are
-    # for an agent turn that spans several requests or DB sessions, where no
-    # single `with agent_session(...)` block can stay open. The caller is then
-    # responsible for switching back to host mode.
+    # Explicit tier: bash runs a command without saving, for an agent turn that
+    # spans several requests or DB sessions, where no single `with
+    # agent_session(...)` block can stay open. The caller calls flush() at the end.
     # ------------------------------------------------------------------
 
-    def bash(self, db: Session, raw_cmd: str, *, guidance: str = "full") -> dict[str, Any]:
+    def bash(self, db: Session, raw_cmd: str, *, guidance: str = "full", agent: str | None = None) -> dict[str, Any]:
         from iruka_vfs.integrations.agent.shell import run_virtual_bash
         self._assert_bound_db(db)
 
@@ -429,6 +360,7 @@ class VirtualWorkspace:
             workspace_seed=self.workspace_seed,
             tenant_id=self.tenant_id,
             guidance=guidance,
+            agent=agent,
         )
 
     def refresh(self, db: Session, *, include_tree: bool = True) -> dict[str, Any]:
@@ -465,29 +397,25 @@ class VirtualWorkspace:
         return flush_workspace(self.workspace_id, tenant_id=self.tenant_id, scope_key=scope_key)
 
     def enter_agent_mode(self, db: Session, *, flush: bool = True) -> str:
-        from iruka_vfs.integrations.agent.access_mode import set_workspace_access_mode
-        self._assert_bound_db(db)
-
-        return set_workspace_access_mode(
-            db,
-            self.workspace,
-            workspace_seed=self.workspace_seed,
-            mode="agent",
-            tenant_id=self.tenant_id,
-            flush=flush,
-        )
+        """Deprecated: there are no access modes. Saves if ``flush``; ``bash`` needs no call first."""
+        return self._deprecated_mode_switch(db, "agent", flush)
 
     def enter_host_mode(self, db: Session, *, flush: bool = True) -> str:
-        from iruka_vfs.integrations.agent.access_mode import set_workspace_access_mode
-        self._assert_bound_db(db)
+        """Deprecated: there are no access modes. Saves if ``flush``; call ``flush()`` instead."""
+        return self._deprecated_mode_switch(db, "host", flush)
 
+    def _deprecated_mode_switch(self, db: Session, mode: str, flush: bool) -> str:
+        from iruka_vfs.integrations.agent.access_mode import set_workspace_access_mode
+
+        self._assert_bound_db(db)
         return set_workspace_access_mode(
             db,
             self.workspace,
             workspace_seed=self.workspace_seed,
-            mode="host",
+            mode=mode,
             tenant_id=self.tenant_id,
             flush=flush,
+            _stacklevel=5,
         )
 
     def read_file(self, db: Session, path: str) -> str:

@@ -148,16 +148,27 @@ The recommended way to integrate with an agent runtime is:
 5. Use `workspace.write(...)`, `workspace.edit(...)`, `workspace.read_file(...)`, `workspace.read_directory(...)`, and `workspace.file_tree(...)` for host-side file access
 6. Call `workspace.flush()` at an explicit durability boundary
 
-Access modes are handled for you: `run` switches the workspace to `agent` mode for the command and puts it back in `host` mode afterwards, flushing on each switch. That is fine for an occasional command. For an agent turn with many commands, hold agent mode for the whole batch so the switch and flush happen once:
+`run` executes the command and saves the workspace. That is fine for an occasional command. For an agent turn with many commands, use a session, which saves once at the end:
 
 ```python
 with workspace.agent_session(db) as shell:
     shell.run("cat /workspace/files/document_123.md")
     shell.run("edit /workspace/files/document_123.md --find foo --replace bar")
-# back in host mode here, also if the block raised
+# saved here, also if the block raised
 ```
 
-When one agent turn spans several requests or DB sessions and no single `with` block can stay open, use the explicit sequence `workspace.enter_agent_mode(db)` → `workspace.bash(db, "...")` per command → `workspace.enter_host_mode(db)`; the host is then responsible for switching back. See [docs/api-upgrade-guide.md](docs/api-upgrade-guide.md).
+When one agent turn spans several requests or DB sessions and no single `with` block can stay open, call `workspace.bash(db, "...")` per command, which does not save, and `workspace.flush()` at the end. See [docs/api-upgrade-guide.md](docs/api-upgrade-guide.md).
+
+Several agents can share one workspace. Give each a name and it gets its own working directory and task guidance, on the same files:
+
+```python
+workspace.run(db, "cd drafts && ls", agent="writer")
+workspace.run(db, "grep -rn TODO .", agent="reviewer")      # still in /workspace
+with workspace.agent_session(db, agent="writer") as shell:  # back in /workspace/drafts
+    shell.run("cat outline.md")
+```
+
+Commands of all agents, and host writes, run one at a time under the workspace lock, in the order they arrive; threads and processes may call at the same time. There are no access modes any more: `enter_agent_mode` / `enter_host_mode` only warn and save.
 
 For host-side durability, `workspace.ensure(db)` also initializes the checkpoint persistence precondition used by `workspace.flush()`. After a normal `ensure(db)`, the host path does not need to initialize checkpoint worker state manually.
 
@@ -207,12 +218,11 @@ create_workspace(...)
   -> VirtualWorkspace
 
 VirtualWorkspace.run(...)
-  -> service.set_workspace_access_mode(mode="agent")
   -> service.run_virtual_bash(...)
   -> integrations.agent.shell.run_virtual_bash(...)
   -> mirror.mutation.execute_workspace_mirror_transaction(...)
   -> runtime.executor.run_command_chain(...)
-  -> service.set_workspace_access_mode(mode="host")
+  -> VirtualWorkspace.flush(db)
 
 VirtualWorkspace.flush(db=None)
   -> service.flush_workspace(...)
@@ -258,7 +268,7 @@ This facade is intentionally lightweight. It can be reused across turns for the 
 In Redis-backed profiles, Redis is the runtime source of truth. In-process mirror objects are only short-lived working objects inside one transaction or command chain.
 ### Live Feeds And Teardown
 
-`write` and `edit` need `host` mode, so they cannot run while an agent session is open. `append` is the exception: it works in both modes and never switches mode, so the host can keep feeding a file while the agent works on the same workspace.
+The host can write while agents work: `write`, `edit` and `append` each run under the workspace lock, so none of them interleaves with a running command. `append` is the one made for feeding a file, because it reads, joins and writes back in one step.
 
 ```python
 with workspace.agent_session(db) as shell:
@@ -359,7 +369,7 @@ stop()
 Checkpoints write to the database on a connection of their own, in the background and inside `flush()`. The request's session and the checkpoint therefore must not hold the same rows.
 
 - **Commit the request session after `ensure()` / `bootstrap_snapshot()`** and before the first command. Bootstrap inserts the workspace's rows through your session; until you commit, a checkpoint cannot see them (it logs `checkpoint postponed` and is retried; on PostgreSQL those retries only start counting towards the dead-letter limit after `VFS_CHECKPOINT_BLOCKED_GRACE_SECONDS`, 10 minutes by default). Command logs that reference the shell session wait in memory for the commit, for up to `VFS_COMMAND_LOG_RETRY_SECONDS` (default 120), and are dropped with a warning after that.
-- After that the library writes nothing through your session: file changes, the working directory and the access mode are all persisted by the checkpoint. A long request with many commands does not have to commit in between.
+- After that the library writes nothing through your session: file changes, the working directory and the workspace metadata are all persisted by the checkpoint. A long request with many commands does not have to commit in between.
 - On PostgreSQL a checkpoint waits at most `VFS_CHECKPOINT_DB_LOCK_TIMEOUT_MS` (default 3000, `0` = no limit) for a row another transaction holds. It then logs `checkpoint postponed` on `iruka_vfs.mirror.checkpoint` and is retried, instead of blocking the workspace. If you see that message, a request is holding rows of the workspace it has not committed.
 - A write schedules its checkpoint `VFS_CHECKPOINT_DEBOUNCE_SECONDS` (default 0.2) ahead, and further writes in that window join it. A burst is saved once, and a steady stream is still saved every 0.2 s. `flush()` saves immediately.
 
@@ -375,12 +385,12 @@ Measured on one machine with a 201-file, 500 KB workspace (median, milliseconds)
 | `grep -l` over 200 files | 2.4 | 8.1 |
 | `workspace.append` (host) | 0.06 | 6.7 |
 | `workspace.write` of a new file | 0.11 | 20 |
-| `workspace.run` (one command, two mode switches) | 0.44 | 27 |
+| `workspace.run` (one command, then a save with nothing to save) | 0.12 | 4.5 |
 
-These are with `guidance="compact"`; the default `"full"` adds about 2 ms per command on Redis for the outline. With 1,001 files (2 MB) the Redis column is roughly 15 ms per command and 65 ms for `workspace.run`.
+These are with `guidance="compact"`; the default `"full"` adds about 2 ms per command on Redis for the outline. With 1,001 files (2 MB) the Redis column is roughly 15 ms per command, `workspace.run` included.
 
-- With Redis the whole mirror is stored as one document, so each command reads and decodes the workspace once and writes it back if it changed. The cost grows with the size of the workspace, not of the file touched. Checking the access mode or whether anything is unsaved reads only a small metadata key.
-- `workspace.run` switches mode twice and saves once, on the way back to `host`; a flush with nothing to save does no work. For more than one command, `agent_session` pays the switches once.
+- With Redis the whole mirror is stored as one document, so each command reads and decodes the workspace once and writes it back if it changed. The cost grows with the size of the workspace, not of the file touched. Checking whether anything is unsaved reads only a small metadata key.
+- `workspace.run` runs the command and saves; a save with nothing to save does no work. For more than one command, `agent_session` saves once at the end.
 - `python scripts/bench_operations.py [--store redis --redis-url …] [--files N] [--guidance full]` reproduces the table on your machine. It needs no database.
 - `python -m benchmarks.agent_tasks --provider … --model …` measures how well a model works in the shell (pass rate, clean rate, kinds of failed commands). See [docs/model-benchmark.md](docs/model-benchmark.md).
 - `VFS_REDIS_LOCK_RETRY_SECONDS` (default 0.01) is how long a caller sleeps between attempts while another caller, usually a checkpoint, holds the lock.
@@ -421,7 +431,7 @@ Several processes may share one Redis and one database (the `persistent` profile
 - If a process dies, another one saves the changes it had not saved yet. A workspace whose checkpoint is more than `VFS_CHECKPOINT_ORPHAN_SECONDS` (default 15) overdue is put back into the queue by any worker; `0` turns that off.
 - At a normal interpreter exit the worker gets up to `VFS_CHECKPOINT_EXIT_WAIT_SECONDS` (default 5) to finish the checkpoint it is writing, so it does not leave the workspace locked until the lock expires. A killed process cannot do that; its lock runs out after `VFS_REDIS_LOCK_TIMEOUT_SECONDS`.
 - `flush()` writes through the calling process's own database connection. A process that has made no workspace call with a session on that database yet passes one: `workspace.flush(db)`. Nothing is written through `db`; it only tells which database. Without it `flush()` returns `False` there and logs why.
-- The host still serializes calls on one workspace. `append` is the one call meant to run alongside an agent turn, from any process.
+- Calls on one workspace may come from several threads or processes at once; they take the workspace lock in turn. What the library does not do for you is merge intent: two agents that both rewrite the same file with `>|` leave the later one's text (the earlier is in the file history), while `edit` and `patch` fail when the text they expect is no longer there.
 
 ### More than one database
 
@@ -448,8 +458,7 @@ Rules:
 - `edit(...)` requires `old_text` to match exactly once unless `replace_all=True`, and returns `{operation, path, version, replacements}`
 - `read_directory(...)` returns a `{virtual_path: content}` mapping
 - `file_tree(...)` returns nested `{path, name, type, children}` nodes, directories first
-- `read_file(...)`, `read_directory(...)`, and `file_tree(...)` work in both `host` and `agent` mode
-- `write(...)`, `edit(...)`, and `run(...)` switch access mode internally and leave the workspace in `host` mode
+- every one of these may be called at any time, also while agents run commands
 
 Overwrite confirmation rules:
 
@@ -459,12 +468,12 @@ Overwrite confirmation rules:
 
 ## Workspace Lifecycle
 
-Treat one virtual workspace as the execution context for one agent. Reuse the same underlying workspace id across turns if needed, but do not issue concurrent `workspace.run(db, "...")` calls against the same workspace from multiple requests or workers.
+One virtual workspace is one tree of files. One agent can own it, or several can share it, each under its own `agent=` name; their commands are applied one at a time.
 
 Recommended rules:
 
-- one agent -> one workspace
-- no concurrent command execution on the same workspace
+- several agents on one workspace: give each its own `agent` name, and its own database session per thread
+- callers that share a name (or pass none) share one working directory: do not run those concurrently if they use `cd` and relative paths
 - keep database sessions request-scoped rather than storing a long-lived `Session` inside a reusable workspace object
 - treat the persistence target as stable for one workspace handle; after first use, do not switch that handle to a different database
 - call `workspace.flush()` explicitly at turn end or another clear durability boundary

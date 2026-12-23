@@ -271,7 +271,7 @@ def _finalize_workspace_bootstrap(
     metadata["tenant_id"] = tenant_key
     metadata["virtual_writable_roots"] = [VFS_ROOT]
     metadata["virtual_readonly_roots"] = []
-    metadata["virtual_access_mode"] = workspace_access_mode_from_metadata(metadata)
+    metadata.pop("virtual_access_mode", None)  # modes are gone; drop what an older version stored
     metadata["virtual_workspace_files"] = sorted(
         normalize_workspace_path(path, require_file=True) for path in workspace_seed.workspace_files
     )

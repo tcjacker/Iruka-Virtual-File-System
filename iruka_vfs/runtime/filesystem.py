@@ -16,7 +16,7 @@ def get_or_create_session(db: Session, workspace_id: int):
     from iruka_vfs import constants
     from iruka_vfs.dependencies import get_vfs_dependencies
     from iruka_vfs.dependency_resolution import resolve_vfs_repositories
-    from iruka_vfs.mirror.context import effective_tenant_key
+    from iruka_vfs.mirror.context import active_agent, effective_tenant_key, mirror_cwd_node_id
     from iruka_vfs.mirror.serialization import get_workspace_mirror
 
     tenant_key = effective_tenant_key()
@@ -27,7 +27,7 @@ def get_or_create_session(db: Session, workspace_id: int):
                 id=int(mirror.session_id),
                 tenant_id=tenant_key,
                 workspace_id=int(mirror.workspace_id),
-                cwd_node_id=int(mirror.cwd_node_id),
+                cwd_node_id=mirror_cwd_node_id(mirror, active_agent()),
                 env_json={"PWD": constants.VFS_ROOT},
                 status="active",
             )
