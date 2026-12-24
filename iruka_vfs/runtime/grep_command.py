@@ -17,14 +17,14 @@ from iruka_vfs.models import VirtualCommandResult
 from iruka_vfs.runtime.char_classes import expand_char_classes
 from iruka_vfs.runtime.search import collect_files_for_search, find_paths, search_display_path
 
-_FLAGS = set("lLcnvirRwoEFhHqxsINSU")
+_FLAGS = set("lLcnvirRwoEFhHqxsINSUb")
 _VALUED = {"A": "after", "B": "before", "C": "context", "m": "max_count", "e": "pattern", "g": "glob", "t": "type", "f": None}
 _LONG = {
     "--ignore-case": "i", "--line-number": "n", "--count": "c", "--files-with-matches": "l", "--files-without-match": "L",
     "--invert-match": "v", "--word-regexp": "w", "--only-matching": "o", "--extended-regexp": "E", "--fixed-strings": "F",
     "--recursive": "r", "--no-filename": "h", "--with-filename": "H", "--quiet": "q", "--line-regexp": "x",
     "--no-messages": "s", "--hidden": "", "--no-heading": "", "--no-line-number": "", "--smart-case": "S", "--no-ignore": "",
-    "--text": "", "--binary-files=text": "",
+    "--byte-offset": "b", "--text": "", "--binary-files=text": "",
 }
 _LONG_VALUED = {
     "--include": "include", "--exclude": "exclude", "--glob": "glob", "--type": "type", "--max-count": "max_count",
@@ -41,8 +41,8 @@ _TYPES = {
 
 def _supported(name: str) -> str:
     if name == "rg":
-        return "-i -n -l -c -v -w -o -F -e -m N -A/-B/-C N -g GLOB -t TYPE --files"
-    return "-i -n -l -L -c -v -w -o -x -E -F -h -q -r -e -m N -A/-B/-C N --include=GLOB --exclude=GLOB"
+        return "-i -n -l -c -v -w -o -b -F -e -m N -A/-B/-C N -g GLOB -t TYPE --files"
+    return "-i -n -l -L -c -v -w -o -b -x -E -F -h -q -r -e -m N -A/-B/-C N --include=GLOB --exclude=GLOB"
 
 
 def _unsupported(name: str, flag: str) -> VirtualCommandResult:
@@ -211,10 +211,10 @@ def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: s
         found = bool(regex.search(line)) if regex else needle in line.lower()
         return found != invert
 
-    def parts(line: str) -> list[str]:
+    def parts(line: str) -> list[tuple[int, str]]:
         if regex is None:
-            return [pattern]
-        return [found.group(0) for found in regex.finditer(line) if found.group(0)]
+            return [(max(0, line.lower().find(needle)), pattern)]
+        return [(found.start(), found.group(0)) for found in regex.finditer(line) if found.group(0)]
 
     if not targets and (input_text or name == "grep" and not flags & {"r", "R"}):
         return _search_stdin(input_text, flags, hit, parts, before, after, max_count, shown_flags)
@@ -244,7 +244,8 @@ def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: s
                 continue
             seen.add(path)
             files_searched += 1
-            lines = get_node_content(db, item).splitlines()
+            content = get_node_content(db, item)
+            lines = content.splitlines()
             matched = [number for number, line in enumerate(lines, start=1) if hit(line)]
             if max_count:
                 matched = matched[:max_count]
@@ -262,7 +263,10 @@ def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: s
                     outputs.append(f"{path}:{len(matched)}" if with_path else str(len(matched)))
             elif "q" not in flags:
                 label = path if with_path else ""
-                outputs.extend(_render(lines, matched, label, "n" in flags or bool(label), "o" in flags, parts, before, after, bool(outputs)))
+                starts = _line_starts(content) if "b" in flags else None
+                outputs.extend(
+                    _render(lines, matched, label, "n" in flags or bool(label), "o" in flags, parts, before, after, bool(outputs), starts)
+                )
     artifacts = {"match_count": match_count, "pattern": pattern, "flags": shown_flags, "targets": list(targets)}
     if "L" in flags:
         return VirtualCommandResult("\n".join(outputs), "", 0 if outputs else 1, artifacts)
@@ -271,13 +275,26 @@ def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: s
     return VirtualCommandResult("\n".join(outputs), "", 0, artifacts)
 
 
-def _render(lines, matched, label, numbered, only_matching, parts, before, after, separate) -> list[str]:
-    def prefix(number: int, mark: str) -> str:
+def _line_starts(content: str) -> list[int]:
+    """The byte offset of every line, for -b."""
+    starts, offset = [], 0
+    for line in content.splitlines(keepends=True):
+        starts.append(offset)
+        offset += len(line.encode("utf-8"))
+    return starts
+
+
+def _render(lines, matched, label, numbered, only_matching, parts, before, after, separate, starts=None) -> list[str]:
+    def prefix(number: int, mark: str, column: int = 0) -> str:
         head = f"{label}{mark}" if label else ""
-        return f"{head}{number}{mark}" if numbered else head
+        if numbered:
+            head += f"{number}{mark}"
+        if starts is not None:  # with -o the offset is that of the match, else that of the line
+            head += f"{starts[number - 1] + len(lines[number - 1][:column].encode('utf-8'))}{mark}"
+        return head
 
     if only_matching:
-        return [f"{prefix(number, ':')}{piece}" for number in matched for piece in parts(lines[number - 1])]
+        return [f"{prefix(number, ':', column)}{piece}" for number in matched for column, piece in parts(lines[number - 1])]
     if not before and not after:
         return [f"{prefix(number, ':')}{lines[number - 1]}" for number in matched]
     wanted: dict[int, str] = {}
@@ -311,7 +328,8 @@ def _search_stdin(input_text, flags, hit, parts, before, after, max_count, shown
         return VirtualCommandResult("stdin", "", 0, {**artifacts, "match_count": 1})
     if "q" in flags:
         return VirtualCommandResult("", "", 0, artifacts)
-    rendered = _render(lines, matched, "", "n" in flags, "o" in flags, parts, before, after, False)
+    rendered = _render(lines, matched, "", "n" in flags, "o" in flags, parts, before, after, False,
+                       _line_starts(input_text) if "b" in flags else None)
     return VirtualCommandResult("\n".join(rendered), "", 0, artifacts)
 
 

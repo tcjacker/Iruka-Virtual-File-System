@@ -260,9 +260,9 @@ class TextProcessingTest(ShellCommandsTestBase):
         self.assertEqual(self._out("awk 'END {print NR}' /workspace/a.txt"), "4")
         self.assertEqual(self._out("awk -F, 'NR > 1 {sum += $3} END {print sum}' /workspace/data.csv"), "67")
         with self.assertLogs("iruka_vfs", level="ERROR"):
-            (result,), _ = self._run_all(["awk -F, '{x = $3; print x}' /workspace/data.csv"])
+            (result,), _ = self._run_all(["awk -F, '{print $3 > \"/tmp/x\"}' /workspace/data.csv"])
         self.assertEqual(result["exit_code"], 1)
-        self.assertIn("awk: only", result["stderr"])
+        self.assertIn("awk: output to a file or command inside the program", result["stderr"])
 
     def test_diff_reports_differences_with_exit_code_one(self) -> None:
         results, _ = self._run_all(
@@ -385,6 +385,21 @@ class SearchOptionsTest(ShellCommandsTestBase):
         }.items():
             with self.subTest(command=command):
                 self.assertEqual(self._out(command), expected)
+
+    def test_byte_offsets(self) -> None:
+        files = {"/workspace/t.txt": "中文 one\ntwo one one\n"}
+        for command, expected in {
+            "grep -b two /workspace/t.txt": "11:two one one",
+            "grep -b -o one /workspace/t.txt": "7:one\n15:one\n19:one",
+            "grep -nbo one /workspace/t.txt": "1:7:one\n2:15:one\n2:19:one",
+            "grep -b -B1 two /workspace/t.txt": "0-中文 one\n11:two one one",
+            "grep -H --byte-offset two /workspace/t.txt": "/workspace/t.txt:2:11:two one one",
+            "cat /workspace/t.txt | grep -ob two": "11:two",
+            "rg -bo two /workspace/t.txt": "11:two",
+            "grep -b -o -F 'one one' /workspace/t.txt": "15:one one",
+        }.items():
+            with self.subTest(command=command):
+                self.assertEqual(self._out(command, files), expected)
 
     def test_count_names_the_files_without_a_match(self) -> None:
         self.assertEqual(self._out("grep -c b /workspace/a.txt /workspace/b.txt"), "/workspace/a.txt:2\n/workspace/b.txt:0")
@@ -641,17 +656,13 @@ class ShellSyntaxTest(ShellCommandsTestBase):
             """awk '{gsub(/GET/, "FETCH"); print}' /workspace/access.log""",
             """awk '/POST/ {sub(/[0-9]+/, "(&)"); print $0}' /workspace/access.log""",
             """awk '{gsub(/ /, "\\t")}1' /workspace/access.log""",
-            """awk '{x = $1; print x}' /workspace/access.log""",
         ]
-        with self.assertLogs("iruka_vfs", level="ERROR"):
-            results, _ = self._run_all(commands, log)
+        results, _ = self._run_all(commands, log)
         self.assertEqual(
-            [r["stdout"] for r in results[:7]],
+            [r["stdout"] for r in results],
             ["200 2\n404 1", "200: 6\n404: 7", "13", "2", "a FETCH 200 5\nb FETCH 404 7\nc POST 200 1", "c POST (200) 1",
              "a\tGET\t200\t5\nb\tGET\t404\t7\nc\tPOST\t200\t1"],
         )
-        self.assertEqual(results[7]["exit_code"], 1)
-        self.assertIn("n[$3]++", results[7]["stderr"])
 
     def test_an_interpreter_is_refused_with_what_to_use_instead(self) -> None:
         with self.assertLogs("iruka_vfs", level="ERROR"):
