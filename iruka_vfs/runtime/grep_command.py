@@ -1,8 +1,9 @@
 """grep and rg.
 
-One implementation for both names. Directories are always searched recursively. A match in
-a file is printed as ``path:line:text`` (the line number is always there, as it was before
-this module), context lines as ``path-line-text``; piped input is printed without a prefix.
+One implementation for both names. Directories are always searched recursively. A match is
+printed as ``path:line:text`` (with the line number, asked for or not), a context line as
+``path-line-text``. When the only target is one file, or the input is piped, there is no
+path, and a line number only with ``-n``, as in a shell; ``-H`` brings the path back.
 """
 from __future__ import annotations
 
@@ -216,7 +217,6 @@ def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: s
     outputs: list[str] = []
     match_count = 0
     files_searched = 0
-    single_file = False
     for target in targets:
         node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
         if not node:
@@ -225,8 +225,10 @@ def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: s
             return VirtualCommandResult(
                 "", format_missing_path_error(name, target, directory_style=True, db=db, session=session), 1, {}
             )
-        single_file = len(targets) == 1 and node.node_type == "file"
-        prefilter = regex if not invert and "L" not in flags and "w" not in flags and "x" not in flags and "F" not in flags else None
+        with_path = "h" not in flags and ("H" in flags or len(targets) > 1 or node.node_type != "file")
+        # grep -c names the files without a match too, with a 0; rg leaves them out.
+        count_zero = name == "grep" and "c" in flags
+        prefilter = regex if not invert and not count_zero and "L" not in flags and "w" not in flags and "x" not in flags and "F" not in flags else None
         candidates = collect_files_for_search(db, session.workspace_id, node, pattern=pattern if prefilter else "", regex=prefilter or re.compile(""))
         for item in candidates:
             path = search_display_path(db, item)
@@ -243,20 +245,21 @@ def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: s
                 if not matched:
                     outputs.append(path)
                 continue
-            if not matched:
+            if not matched and not count_zero:
                 continue
             if "l" in flags:
                 outputs.append(path)
             elif "c" in flags:
-                outputs.append(str(len(matched)) if single_file else f"{path}:{len(matched)}")
+                if "q" not in flags:
+                    outputs.append(f"{path}:{len(matched)}" if with_path else str(len(matched)))
             elif "q" not in flags:
-                label = "" if "h" in flags else path
+                label = path if with_path else ""
                 outputs.extend(_render(lines, matched, label, "n" in flags or bool(label), "o" in flags, parts, before, after, bool(outputs)))
     artifacts = {"match_count": match_count, "pattern": pattern, "flags": shown_flags, "targets": list(targets)}
     if "L" in flags:
         return VirtualCommandResult("\n".join(outputs), "", 0 if outputs else 1, artifacts)
     if not match_count:
-        return VirtualCommandResult("", "", 1, {"match_count": 0})
+        return VirtualCommandResult("\n".join(outputs), "", 1, {"match_count": 0})
     return VirtualCommandResult("\n".join(outputs), "", 0, artifacts)
 
 

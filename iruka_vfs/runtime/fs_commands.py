@@ -319,7 +319,7 @@ def _exec_head_or_tail(db: Session, session, args: list[str], *, input_text: str
     from iruka_vfs.pathing.resolution import node_path, resolve_path
 
     line_count = 10
-    from_start = all_but = False
+    from_start = all_but = quiet = False
     targets: list[str] = []
     idx = 0
     while idx < len(args):
@@ -338,6 +338,10 @@ def _exec_head_or_tail(db: Session, session, args: list[str], *, input_text: str
             continue
         if token.startswith("-") and len(token) > 1 and token[1:].isdigit():
             line_count = int(token[1:])
+            idx += 1
+            continue
+        if token == "-q":
+            quiet = True
             idx += 1
             continue
         if token.startswith("-"):
@@ -368,13 +372,14 @@ def _exec_head_or_tail(db: Session, session, args: list[str], *, input_text: str
         node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
         if not node or node.node_type != "file":
             return VirtualCommandResult("", format_missing_path_error(name, target, db=db, session=session), 1, {})
-        if gathered and not gathered[-1].endswith("\n"):
-            gathered[-1] += "\n"  # the next file starts on a line of its own
-        gathered.extend(get_node_content(db, node).splitlines(keepends=True))
+        # Each file gives its own lines, under a header when there are several.
+        if len(targets) > 1 and not quiet:
+            gathered.append(("\n" if gathered else "") + f"==> {target} <==\n")
+        gathered.extend(take(get_node_content(db, node).splitlines(keepends=True)))
         files.append(node_path(db, node))
     # Lines keep their own endings, so the output shows whether the file ends with a newline.
     return VirtualCommandResult(
-        "".join(take(gathered)),
+        "".join(gathered),
         "",
         0,
         {"files": files, "line_count": line_count, "no_trailing_newline": True},

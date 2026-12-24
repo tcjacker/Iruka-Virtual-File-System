@@ -27,7 +27,8 @@ Supported commands:
 - rg [-i] [-l|-c|-n] <pattern> [path...]   (directories are searched recursively)
   also: -w -o -F -e <pattern> -m <n> -A/-B/-C <n> -g <glob> -t <type> --files
 - grep [-i] [-l|-c|-v|-n] <pattern> [path...]   (recursive too; -r is accepted)
-  also: -w -o -x -E -F -h -q -L -e <pattern> -m <n> -A/-B/-C <n> --include=<glob> --exclude=<glob>
+  also: -w -o -x -E -F -h -H -q -L -e <pattern> -m <n> -A/-B/-C <n> --include=<glob> --exclude=<glob>
+  one file given: matching lines only, add -n for line numbers; otherwise path:line:text
 - status
 - verify [path...]
 - wc [-l] [-w] [-c] [file...]

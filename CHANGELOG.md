@@ -11,6 +11,7 @@
 - **`find -printf`** with `%p`, `%P`, `%f`, `%h`, and **`find -type l`**, which matches nothing because the workspace has no links, so `-type f -o -type l` is the files.
 - **`test` and `[ ... ]`** with `-e`, `-f`, `-d`, `-s`, `-n`, `-z`, `=`, `!=` and a leading `!`: exit 0 or 1 and no output, for `test -f log && cat log || echo missing`.
 - **`mv -t DIR SOURCE...`** and `cp -t DIR SOURCE...`.
+- **Performance benchmark:** `python -m benchmarks.performance` times 18 commands in the virtual shell and in bash, measures larger workspaces and several threads, and compares the behaviour of 77 commands on both sides. See `docs/performance-benchmark.md`.
 
 ### Changed
 
@@ -32,6 +33,11 @@
 
 ### Fixed
 
+- **In-memory repositories with several threads:** a command could raise `dictionary changed size during iteration` while another thread added files to another workspace. Rows are now added under the lock, and searches go over a copy.
+- **`head` and `tail` with several files** take the lines from each file, under a `==> name <==` header; `-q` leaves the header out. They used to treat the files as one text, so `head -n 1 a b` silently left out `b`.
+- **`find` exits 0 when it finds nothing**, as the real one does, so `find ... && next` goes on. It used to exit 1.
+- **`grep` / `rg` on a single file** print the matching lines without the path, and the line number only with `-n`, so `grep x f | cut -d, -f3` cuts the right column. `-H` brings the path back. Directories and several files still give `path:line:text`.
+- **`grep -c`** also names the files without a match, with a `0`; `rg -c` leaves them out, as the real one does.
 - **With the database repositories, `rm` raised `InvalidRequestError` and nothing was ever deleted from the database.** The same went for `rmdir`, `find -delete` and `mv` onto an existing file. The command tests all ran on the in-memory repositories, which took another path. A removal is now recorded in the live workspace and the rows are deleted by the save, on the library's own connection, like every other change; a custom `NodeRepository` may offer `delete_nodes` (without it each row is loaded and deleted through the save's session).
 - `mv` no longer writes the moved row through the request session as well. That write sat in the request's transaction as a row lock the save could then wait on.
 - **`flush()` returned `True` with changes still unsaved** when more than 64 files had changed: it wrote one batch and left the rest to the background worker. It now goes on until everything is written.

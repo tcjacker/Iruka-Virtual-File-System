@@ -1328,7 +1328,7 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                 tenant_id="test-tenant",
             )
             self.assertEqual(result["exit_code"], 0)
-            self.assertEqual(result["stdout"], "/workspace/docs/a.md:2:TODO beta")
+            self.assertEqual(result["stdout"], "2:TODO beta")
 
     def test_grep_c_counts_matches_per_file(self) -> None:
         workspace = VFSWorkspace(
@@ -1357,7 +1357,7 @@ class EphemeralLocalFlowTest(unittest.TestCase):
                 tenant_id="test-tenant",
             )
             self.assertEqual(result["exit_code"], 0)
-            self.assertEqual(result["stdout"], "/workspace/docs/a.md:2\n/workspace/docs/b.md:1")
+            self.assertEqual(result["stdout"], "/workspace/docs/a.md:2\n/workspace/docs/b.md:1\n/workspace/docs/c.txt:0")
 
     def test_rg_c_counts_matches_per_file(self) -> None:
         workspace = VFSWorkspace(
