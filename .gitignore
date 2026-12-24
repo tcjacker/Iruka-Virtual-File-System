@@ -7,6 +7,7 @@ dist/
 build/
 *.egg-info/
 benchmark_reports/
+benchmark_data/
 
 # Local credentials for the benchmarks; never commit.
 .env

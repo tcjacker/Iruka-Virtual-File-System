@@ -35,11 +35,12 @@ def summarise(results: list[RunResult]) -> dict[str, Any]:
     }
 
 
-def to_markdown(model: str, results: list[RunResult], *, guidance: str, repeats: int) -> str:
+def to_markdown(model: str, results: list[RunResult], *, guidance: str, repeats: int, suite: str = "core") -> str:
     summary = summarise(results)
     lines = [
         f"# Agent task benchmark: {model}",
         "",
+        f"- Suite: `{suite}`",
         f"- Runs: {summary['runs']} ({repeats} per task), guidance: `{guidance}`",
         f"- Passed: {summary['passed']} / {summary['runs']} ({summary['pass_rate']:.0%})",
         f"- Clean (passed with no failed command): {summary['clean']} / {summary['runs']} "

@@ -17,7 +17,19 @@ from benchmarks.agent_tasks.providers import (
 )
 from benchmarks.agent_tasks.report import summarise, to_markdown
 from benchmarks.agent_tasks.runner import RunResult, run_suite
-from benchmarks.agent_tasks.tasks import TASKS, TASKS_BY_ID
+from benchmarks.agent_tasks.tasks import TASKS
+
+SUITES = ("core", "mcpmark", "mcpmark-easy", "mcpmark-standard")
+
+
+def suite_tasks(suite: str) -> list:
+    """The tasks of a suite. The MCPMark ones need their data; see mcpmark.py."""
+    if suite == "core":
+        return list(TASKS)
+    from benchmarks.agent_tasks.mcpmark import load_tasks
+
+    _, _, level = suite.partition("-")
+    return [task for task in load_tasks() if not level or task.category == f"mcpmark {level}"]
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -35,6 +47,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--base-url", default="", help="for openai-compatible: the URL before /chat/completions")
     parser.add_argument("--api-key-env", default="", help="for openai-compatible: variable holding the key")
     parser.add_argument("--effort", default="", help="anthropic and openai: the reasoning effort, as the provider names its levels")
+    parser.add_argument(
+        "--suite", choices=SUITES, default="core",
+        help="core: this repository's own tasks; mcpmark: the 40 filesystem tasks of MCPMark, or only one level",
+    )
     parser.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--guidance", choices=["full", "compact"], default="full")
@@ -46,12 +62,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    try:
+        available = suite_tasks(args.suite)
+    except RuntimeError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     if args.list:
-        for task in TASKS:
+        for task in available:
             print(f"{task.id:18} {task.category:16} {task.prompt.splitlines()[0][:80]}")
         return 0
+    by_id = {task.id: task for task in available}
     try:
-        tasks = [TASKS_BY_ID[name.strip()] for name in args.tasks.split(",") if name.strip()] or list(TASKS)
+        tasks = [by_id[name.strip()] for name in args.tasks.split(",") if name.strip()] or available
     except KeyError as exc:
         print(f"unknown task {exc}; --list shows the ids", file=sys.stderr)
         return 2
@@ -87,16 +109,17 @@ def main(argv: list[str] | None = None) -> int:
     model = args.model or "reference"
     summary = summarise(results)
     print(
-        f"\n{model}: passed {summary['passed']}/{summary['runs']}, clean {summary['clean']}/{summary['runs']}, "
+        f"\n{model}, {args.suite}: passed {summary['passed']}/{summary['runs']}, clean {summary['clean']}/{summary['runs']}, "
         f"failed commands {summary['failed_commands']}/{summary['commands']}"
     )
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    name = re.sub(r"[^A-Za-z0-9._-]+", "_", f"agent_tasks_{model}_{stamp}")
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", f"agent_tasks_{model}_{stamp}" if args.suite == "core" else f"{args.suite}_{model}_{stamp}")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     report = {
         "model": model,
         "provider": args.provider,
+        "suite": args.suite,
         "guidance": args.guidance,
         "repeats": args.repeats,
         "summary": summary,
@@ -104,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     (out / f"{name}.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     (out / f"{name}.md").write_text(
-        to_markdown(model, results, guidance=args.guidance, repeats=args.repeats), encoding="utf-8"
+        to_markdown(model, results, guidance=args.guidance, repeats=args.repeats, suite=args.suite), encoding="utf-8"
     )
     print(f"report: {out / name}.md")
     return 0 if args.provider != "reference" or summary["passed"] == summary["runs"] else 1

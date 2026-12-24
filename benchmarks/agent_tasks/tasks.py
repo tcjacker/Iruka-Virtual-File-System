@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 
 Files = dict[str, str]
 Check = Callable[[Files, str, Files], list[str]]
@@ -26,6 +27,9 @@ class Task:
     reference_answer: str = ""
     # Paths the task is allowed to create or change; anything else must stay as it was.
     may_change: tuple[str, ...] = field(default_factory=tuple)
+    # Directories to create besides those the files need, and modification times (naive UTC).
+    directories: tuple[str, ...] = ()
+    modified: dict[str, datetime] = field(default_factory=dict)
 
 
 def _lines(text: str) -> list[str]:
