@@ -4,6 +4,8 @@
 
 ### 新增
 
+- **`awk` 可以运行完整的程序：** 多条规则、`BEGIN`/`END`、变量、数组、算术、`if`、循环、`printf`、`-v name=value`，以及字符串和数学函数。以前只能 print，外加三种固定写法。程序内读写文件、执行命令、`getline`、自定义函数和 `RS` 会被拒绝，并说明原因。运行超过搜索时间上限（`VFS_SEARCH_TIME_BUDGET_SECONDS`），或者文本、输出超过 `VFS_MAX_FILE_BYTES` 时会停止。算出来的非整数按六位有效数字显示，和真实的 `awk` 一样。
+- **`grep -b` / `rg -b`** 显示该行的字节偏移；加 `-o` 时是匹配处的偏移。
 - **模型评测加入 MCPMark：** `python -m benchmarks.agent_tasks --suite mcpmark` 在虚拟 shell 里运行 MCPMark 的 40 道文件系统题，用它自己的验证脚本判分。数据用 `python -m benchmarks.agent_tasks.mcpmark` 下载一次即可。见 `docs/model-benchmark.zh-CN.md`。
 - **多个 agent 共用一个 workspace。** `run`、`bash`、`agent_session`、`run_virtual_bash` 接受 `agent="名字"`。每个名字有自己的当前目录和任务引导，文件是同一份；结果里带 `"agent"`。不传名字的调用和以前一样共用一个当前目录。所有 agent 的命令和宿主写入在 workspace 锁下逐条生效，线程和进程可以同时调用。agent 的状态只存在镜像里：镜像从仓储重建后，每个 agent 都从 `/workspace` 开始；当前目录被删掉的 agent 也回到那里。
 - **`cmd || other`**：只在 `cmd` 失败时执行 `other`，可以和 `&&`、`;` 像在 shell 里一样连用。以前除了 `|| true`、`|| :`、`|| help`、`|| echo text` 之外都是解析错误；这四种写法的行为和 artifacts 不变。

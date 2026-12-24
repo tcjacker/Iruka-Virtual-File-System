@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from iruka_vfs.models import VirtualCommandResult
 from iruka_vfs.runtime import text_tools
+from iruka_vfs.runtime.awk import AWK_HELP, run_awk
 from iruka_vfs.runtime.text_tools import ToolUsageError
 
 
@@ -219,17 +220,44 @@ def exec_tr(db: Session, session, args: list[str], *, input_text: str) -> Virtua
 
 
 def exec_awk(db: Session, session, args: list[str], *, input_text: str) -> VirtualCommandResult:
-    options, rest, error = _split_flags(args, valued="Fv", known="")
-    if error or not rest or "v" in options:
-        return _fail("awk", f"{error or 'missing program'}. {text_tools._AWK_HELP}")
-    texts, files, failure = _read_inputs(db, session, "awk", rest[1:], input_text)
+    words = [str(arg) for arg in args]
+    separator: str | None = None
+    variables: dict[str, str] = {}
+    index = 0
+    while index < len(words) and words[index].startswith("-") and words[index] != "-":
+        word = words[index]
+        index += 1
+        if word == "--":
+            break
+        if word[1] not in "Fv":
+            return _fail("awk", f"unsupported option: {word}. {AWK_HELP}")
+        value = word[2:]
+        if not value:
+            if index >= len(words):
+                return _fail("awk", f"option {word} needs a value. {AWK_HELP}")
+            value = words[index]
+            index += 1
+        if word[1] == "F":
+            separator = value
+            continue
+        name, equals, content = value.partition("=")
+        if not equals or not name.isidentifier():
+            return _fail("awk", f"-v needs name=value, not {value!r}")
+        variables[name] = content
+    if index >= len(words):
+        return _fail("awk", f"missing program. {AWK_HELP}")
+    targets = words[index + 1 :]
+    texts, files, failure = _read_inputs(db, session, "awk", targets, input_text)
     if failure:
         return failure
     try:
-        output = text_tools.run_awk(rest[0], "".join(texts), separator=str(options["F"]) if "F" in options else None)
+        result = run_awk(words[index], list(zip(targets or [""], texts, strict=True)), separator=separator, variables=variables)
     except ToolUsageError as exc:
         return _fail("awk", str(exc))
-    return VirtualCommandResult(output, "", 0, _source(files))
+    artifacts = _source(files)
+    if result.text and not result.text.endswith("\n"):  # printf without a newline at the end
+        return VirtualCommandResult(result.text, "", result.exit_code, {**artifacts, "no_trailing_newline": True})
+    return VirtualCommandResult(result.text[:-1], "", result.exit_code, artifacts)
 
 
 def exec_diff(db: Session, session, args: list[str], *, input_text: str) -> VirtualCommandResult:

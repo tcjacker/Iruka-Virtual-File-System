@@ -46,7 +46,7 @@ Supported commands:
 - uniq [-c] [-d] [-u] [file]
 - cut -d <delim> -f <list> [file...]   (or -c <list>)
 - tr <set1> <set2> | tr -d <set> | tr -s <set>   (reads piped input or < file)
-- awk [-F <sep>] '[condition] {print $1, $2}' [file...]   (fields, NR, NF, comparisons, /re/)
+- awk [-F <sep>] [-v name=value] '[condition] {print $1, $2}' [file...]   (variables, arrays, if, for, printf, string functions)
     also '{gsub(/re/, "text"); print}', '{n[$3]++} END {for (k in n) print k, n[k]}', '{s += $2} END {print s}'; nothing else
 - diff [-u] <file1> <file2>   (only the differing lines; -u adds context; exit code 1 means the files differ)
 - tee [-a] <file>
