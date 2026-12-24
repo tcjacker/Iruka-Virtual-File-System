@@ -322,6 +322,55 @@ class SedTest(ShellCommandsTestBase):
         self.assertEqual(tree["/workspace/bare.txt"], "no newline")
 
 
+class CharacterClassTest(ShellCommandsTestBase):
+    FILES = {"/workspace/t.txt": "a b\nab1\n-]x\n中文\n"}
+
+    def test_named_classes_work_in_every_command_that_takes_a_pattern(self) -> None:
+        for command, expected in {
+            "grep -E 'a[[:space:]]b' /workspace/t.txt": "a b",
+            "grep 'a[[:space:]]\\+b' /workspace/t.txt": "a b",
+            "grep -n '^[^[:alpha:]]' /workspace/t.txt": "3:-]x\n4:中文",
+            "grep -e '[[:digit:]]' -e '[[:punct:]]x' /workspace/t.txt": "ab1\n-]x",
+            "grep '[]_[:digit:]]' /workspace/t.txt": "ab1\n-]x",
+            "grep -c '[^[:print:]]' /workspace/t.txt || true": "0",
+            "rg '[[:digit:]]' /workspace/t.txt": "ab1",
+            "cat /workspace/t.txt | grep '[[:digit:]]'": "ab1",
+            "sed -n '/a[[:blank:]]b/p' /workspace/t.txt": "a b\n",
+            "sed 's/[[:space:][:digit:]]/_/g' /workspace/t.txt | head -n 2": "a_b\nab_\n",
+            "sed -E 's/([[:punct:]]+)x/<\\1>/' /workspace/t.txt | tail -n 2 | head -n 1": "<-]>\n",
+            "awk '/[[:digit:]]/ {print $0}' /workspace/t.txt": "ab1",
+            "awk '$1 ~ /^[[:upper:][:digit:]]/ {print $1}' /workspace/t.txt": "",
+            "awk '{gsub(/[[:space:]]/, \"_\"); print}' /workspace/t.txt | head -n 1": "a_b\n",
+        }.items():
+            with self.subTest(command=command):
+                self.assertEqual(self._out(command, self.FILES), expected)
+
+    def test_text_that_only_looks_like_a_class_is_left_alone(self) -> None:
+        files = {"/workspace/t.txt": "x[[:space:]]y\n"}
+        self.assertEqual(self._out("grep -F '[[:space:]]' /workspace/t.txt", files), "x[[:space:]]y")
+        self.assertEqual(self._out(r"grep -o '\[\[:space' /workspace/t.txt", files), "[[:space")
+
+    def test_a_class_that_does_not_exist_is_an_error_not_an_empty_result(self) -> None:
+        commands = ["grep '[[:letters:]]' /workspace/t.txt", "grep '[:space:]' /workspace/t.txt",
+                    "sed 's/[[:letters:]]//' /workspace/t.txt", "awk '/[[:letters:]]/ {print $1}' /workspace/t.txt"]
+        results, _ = self._run_all(commands, self.FILES)
+        for command, result in zip(commands, results, strict=True):
+            with self.subTest(command=command):
+                self.assertNotEqual(result["exit_code"], 0)
+                self.assertRegex(result["stderr"], r"unknown character class \[:letters:\]|write \[\[:space:\]\]")
+
+    def test_a_nested_repetition_is_still_refused(self) -> None:
+        (result,), _ = self._run_all(["grep -E '([[:alpha:]]+)+$' /workspace/t.txt"], self.FILES)
+        self.assertIn("nested inside another repetition", result["stderr"])
+
+
+class ListingSizeTest(ShellCommandsTestBase):
+    def test_ls_counts_bytes_like_wc(self) -> None:
+        files = {"/workspace/t.txt": "中文 é\n"}
+        self.assertIn("size=10 ", self._out("ls -l /workspace/t.txt", files))
+        self.assertRegex(self._out("wc -c /workspace/t.txt", files), r"^\s*10\b")
+
+
 class SearchOptionsTest(ShellCommandsTestBase):
     def test_one_file_is_searched_without_its_path(self) -> None:
         for command, expected in {

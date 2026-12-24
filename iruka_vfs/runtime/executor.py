@@ -727,7 +727,7 @@ def _format_ls_entry(node, *, long_format: bool) -> str:
     if not long_format:
         return display_name
     type_label = "dir" if node.node_type == "dir" else "file"
-    size_bytes = len(getattr(node, "content_text", "") or "") if node.node_type == "file" else 0
+    size_bytes = len((getattr(node, "content_text", "") or "").encode("utf-8")) if node.node_type == "file" else 0
     version_no = int(getattr(node, "version_no", 1) or 1)
     updated_at = _format_ls_timestamp(getattr(node, "updated_at", None))
     return f"{type_label:<4} size={size_bytes} version={version_no} mtime={updated_at} {display_name}"

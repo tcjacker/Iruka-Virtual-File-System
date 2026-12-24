@@ -12,8 +12,9 @@ import re
 
 from sqlalchemy.orm import Session
 
-from iruka_vfs.limits import check_search_deadline, check_search_pattern
+from iruka_vfs.limits import WorkspaceLimitError, check_search_deadline, check_search_pattern
 from iruka_vfs.models import VirtualCommandResult
+from iruka_vfs.runtime.char_classes import expand_char_classes
 from iruka_vfs.runtime.search import collect_files_for_search, find_paths, search_display_path
 
 _FLAGS = set("lLcnvirRwoEFhHqxsINSU")
@@ -178,7 +179,12 @@ def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: s
 
     pattern = patterns[0] if len(patterns) == 1 else "|".join(f"(?:{item})" for item in patterns)
     for item in patterns:
-        check_search_pattern(item)
+        try:
+            check_search_pattern(item if "F" in flags else expand_char_classes(item))
+        except WorkspaceLimitError:
+            raise
+        except ValueError as exc:
+            return VirtualCommandResult("", f"{name}: {exc}", 2, {})
     if "F" in flags:
         source = "|".join(re.escape(item) for item in patterns)
     elif name == "grep" and "E" not in flags and len(patterns) == 1:
@@ -186,6 +192,8 @@ def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: s
         source = re.sub(r"\\([|()+?{}])", r"\1", pattern) if "\\" in pattern else pattern
     else:
         source = pattern
+    if "F" not in flags:
+        source = expand_char_classes(source)
     if "w" in flags:
         source = rf"\b(?:{source})\b"
     if "x" in flags:

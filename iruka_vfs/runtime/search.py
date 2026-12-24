@@ -9,9 +9,14 @@ from iruka_vfs.constants import REGEX_META_CHARS
 from iruka_vfs.limits import check_search_deadline, check_search_pattern
 from iruka_vfs.integrations.agent.path_guidance import format_missing_path_error
 from iruka_vfs.models import VirtualCommandResult
+from iruka_vfs.runtime.char_classes import expand_char_classes
 
 
 def safe_compile(pattern: str, *, ignore_case: bool = False) -> re.Pattern[str] | None:
+    try:
+        pattern = expand_char_classes(pattern)
+    except ValueError:
+        return None
     check_search_pattern(pattern)
     try:
         return re.compile(pattern, re.IGNORECASE if ignore_case else 0)

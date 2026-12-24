@@ -11,6 +11,8 @@ import difflib
 import re
 from dataclasses import dataclass, field
 
+from iruka_vfs.runtime.char_classes import bracket_end, expand_char_classes
+
 
 class ToolUsageError(ValueError):
     """The command line asks for something this implementation does not do."""
@@ -277,18 +279,27 @@ def basic_to_extended(pattern: str) -> str:
             index += 2
             continue
         if char == "[":  # a bracket expression is copied as it is
-            end = pattern.find("]", index + 2)
+            end = bracket_end(pattern, index)
             if end != -1:
-                out.append(pattern[index : end + 1])
-                index = end + 1
+                out.append(pattern[index:end])
+                index = end
                 continue
         out.append("\\" + char if char in "(){}|+?" else char)
         index += 1
     return "".join(out)
 
 
+def _named_classes(pattern: str) -> str:
+    try:
+        return expand_char_classes(pattern)
+    except ValueError as exc:
+        raise ToolUsageError(f"invalid regular expression {pattern!r}: {exc}") from None
+
+
 def _compile(pattern: str, *, extended: bool, ignore_case: bool = False) -> re.Pattern[str]:
-    source = pattern if extended else basic_to_extended(pattern)
+    source = _named_classes(pattern)
+    if not extended:
+        source = basic_to_extended(source)
     try:
         return re.compile(source, re.IGNORECASE if ignore_case else 0)
     except re.error as exc:
@@ -611,9 +622,9 @@ def _awk_condition(tokens: list[tuple[str, str]], fields: list[str], line: str, 
             negate = not negate
             part = part[1:]
         if len(part) == 1 and part[0][0] == "regex":
-            result = bool(re.search(part[0][1][1:-1], line))
+            result = bool(re.search(_named_classes(part[0][1][1:-1]), line))
         elif len(part) == 3 and part[1][0] == "op" and part[1][1] in ("~", "!~") and part[2][0] == "regex":
-            hit = bool(re.search(part[2][1][1:-1], str(_awk_value(part[0], fields, line, number))))
+            hit = bool(re.search(_named_classes(part[2][1][1:-1]), str(_awk_value(part[0], fields, line, number))))
             result = hit if part[1][1] == "~" else not hit
         elif len(part) == 3 and part[1][0] == "op" and part[1][1] in ("==", "!=", "<", "<=", ">", ">="):
             result = _awk_compare(_awk_value(part[0], fields, line, number), part[1][1], _awk_value(part[2], fields, line, number))
@@ -699,7 +710,7 @@ def _awk_idiom(source: str, lines: list[str], separator: str | None) -> str | No
                 for kind, pattern, replacement in edits:
                     text = re.sub(r"\\(.)|&", lambda m: {"t": "\t", "n": "\n"}.get(m.group(1), m.group(1)) if m.group(1) else "\0", replacement)
                     try:
-                        line = re.sub(pattern, lambda m, text=text: text.replace("\0", m.group(0)), line, count=0 if kind == "gsub" else 1)
+                        line = re.sub(_named_classes(pattern), lambda m, text=text: text.replace("\0", m.group(0)), line, count=0 if kind == "gsub" else 1)
                     except re.error as exc:
                         raise ToolUsageError(f"invalid regular expression in awk {kind}: {exc}") from None
             if matched or found.group("one") == "1":
