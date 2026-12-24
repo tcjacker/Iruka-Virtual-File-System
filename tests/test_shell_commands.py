@@ -78,7 +78,7 @@ class CatTest(ShellCommandsTestBase):
                 "pwd && cat /workspace/b.txt",
                 "cat /workspace/b.txt && pwd",
                 "cat /workspace/b.txt | grep B1",
-                "head -n 1 /workspace/bare.txt /workspace/b.txt",
+                "head -n 1 /workspace/b.txt /workspace/bare.txt",
             ]
         )
         self.assertEqual(
@@ -93,10 +93,17 @@ class CatTest(ShellCommandsTestBase):
                 "/workspace\nB1\n",
                 "B1\n/workspace",  # only the last command's end is kept
                 "B1",  # grep prints lines; those come without the final newline
-                "no newline\n",
+                "==> /workspace/b.txt <==\nB1\n\n==> /workspace/bare.txt <==\nno newline",
             ],
         )
         self.assertEqual(tree, FILES)
+
+    def test_head_and_tail_take_lines_from_every_file(self) -> None:
+        self.assertEqual(
+            self._out("cd /workspace && tail -n 1 a.txt data.csv"), "==> a.txt <==\nc\n\n==> data.csv <==\n3,cy,30\n"
+        )
+        self.assertEqual(self._out("head -q -n 1 /workspace/a.txt /workspace/b.txt"), "b\nB1\n")
+        self.assertEqual(self._out("cat /workspace/a.txt | head -n 2"), "b\na\n")
 
     def test_line_numbers_and_visible_line_ends(self) -> None:
         self.assertEqual(self._out("cat -n /workspace/b.txt /workspace/bare.txt"), "     1\tB1\n     2\tno newline")
@@ -316,21 +323,51 @@ class SedTest(ShellCommandsTestBase):
 
 
 class SearchOptionsTest(ShellCommandsTestBase):
+    def test_one_file_is_searched_without_its_path(self) -> None:
+        for command, expected in {
+            "grep -n b /workspace/a.txt": "1:b\n3:b",
+            "grep -n -A1 a /workspace/a.txt": "2:a\n3-b",
+            "rg b /workspace/a.txt": "b\nb",
+            "grep -H b /workspace/b.txt /workspace/a.txt": "/workspace/a.txt:1:b\n/workspace/a.txt:3:b",
+            "grep -H c /workspace/a.txt": "/workspace/a.txt:4:c",
+            "grep B1 /workspace/a.txt /workspace/b.txt": "/workspace/b.txt:1:B1",
+            "grep ann /workspace/data.csv | cut -d, -f3": "30",
+            "find /workspace/src -name app.py -exec grep -n TODO {} \\;": "3:# TODO fix",
+        }.items():
+            with self.subTest(command=command):
+                self.assertEqual(self._out(command), expected)
+
+    def test_count_names_the_files_without_a_match(self) -> None:
+        self.assertEqual(self._out("grep -c b /workspace/a.txt /workspace/b.txt"), "/workspace/a.txt:2\n/workspace/b.txt:0")
+        self.assertEqual(self._out("rg -c b /workspace/a.txt /workspace/b.txt"), "/workspace/a.txt:2")
+        self.assertEqual(
+            self._out("find /workspace -name '?.txt' -exec grep -c b {} \\;"), "2\n0"
+        )
+        self.assertEqual(self._out("grep -c zzz /workspace/a.txt | cat"), "0\n")
+        with self.assertLogs("iruka_vfs", level="ERROR"):
+            (none, quiet), _ = self._run_all(["grep -c zzz /workspace/a.txt", "grep -qc zzz /workspace/a.txt"])
+        self.assertEqual((none["exit_code"], none["stdout"]), (1, "0"))
+        self.assertEqual((quiet["exit_code"], quiet["stdout"]), (1, ""))
+
+    def test_find_without_a_match_is_not_a_failure(self) -> None:
+        self.assertEqual(self._out("find /workspace -name '*.zip'"), "")
+        self.assertEqual(self._out("find /workspace -name '*.zip' && echo done"), "done")
+
     def test_grep_options(self) -> None:
         self.assertEqual(self._out("grep -rn -w TODO /workspace"), "/workspace/src/app.py:3:# TODO fix")
         self.assertEqual(
             self._out("grep -ri todo /workspace --include='*.py'"),
             "/workspace/src/app.py:3:# TODO fix\n/workspace/src/util/helpers.py:1:def todo_list():",
         )
-        self.assertEqual(self._out("grep -o 'T[A-Z]*' /workspace/src/app.py"), "/workspace/src/app.py:3:TODO")
+        self.assertEqual(self._out("grep -o 'T[A-Z]*' /workspace/src/app.py"), "TODO")
         self.assertEqual(self._out("grep -h -A1 import /workspace/src/app.py"), "import os\nx = 1")
-        self.assertEqual(self._out("grep -E '^(a|c)$' /workspace/a.txt"), "/workspace/a.txt:2:a\n/workspace/a.txt:4:c")
-        self.assertEqual(self._out("grep 'a\\|c' /workspace/a.txt"), "/workspace/a.txt:2:a\n/workspace/a.txt:4:c")
+        self.assertEqual(self._out("grep -E '^(a|c)$' /workspace/a.txt"), "a\nc")
+        self.assertEqual(self._out("grep 'a\\|c' /workspace/a.txt"), "a\nc")
         self.assertEqual(self._out("grep -F 'x = 1' /workspace/src"), "/workspace/src/app.py:2:x = 1")
         self.assertEqual(self._out("grep -L -i todo /workspace/a.txt /workspace/src"), "/workspace/a.txt")
         self.assertEqual(self._out("grep -q b /workspace/a.txt"), "")
-        self.assertEqual(self._out("grep -e a -e c /workspace/a.txt"), "/workspace/a.txt:2:a\n/workspace/a.txt:4:c")
-        self.assertEqual(self._out("grep -m1 b /workspace/a.txt"), "/workspace/a.txt:1:b")
+        self.assertEqual(self._out("grep -e a -e c /workspace/a.txt"), "a\nc")
+        self.assertEqual(self._out("grep -m1 b /workspace/a.txt"), "b")
         self.assertEqual(self._out("grep -x -c b /workspace/a.txt"), "2")
 
     def test_grep_on_piped_input_numbers_the_real_lines(self) -> None:
@@ -346,7 +383,7 @@ class SearchOptionsTest(ShellCommandsTestBase):
         self.assertEqual(self._out("rg -n import -g '*.py' /workspace"), "/workspace/src/app.py:1:import os")
         self.assertEqual(self._out("cd /workspace/src && rg -t md todo"), "/workspace/src/notes.md:2:todo later")
         self.assertEqual(self._out("rg -i -l todo /workspace -g '!*.md'"), "/workspace/src/app.py\n/workspace/src/util/helpers.py")
-        self.assertEqual(self._out("rg -C1 'x = 1' /workspace/src/app.py"), "/workspace/src/app.py-1-import os\n/workspace/src/app.py:2:x = 1\n/workspace/src/app.py-3-# TODO fix")
+        self.assertEqual(self._out("rg -C1 'x = 1' /workspace/src/app.py"), "import os\nx = 1\n# TODO fix")
 
     def test_find_predicates_and_delete(self) -> None:
         self.assertEqual(self._out("find /workspace -iname '*.PY'"), "/workspace/src/app.py\n/workspace/src/util/helpers.py")

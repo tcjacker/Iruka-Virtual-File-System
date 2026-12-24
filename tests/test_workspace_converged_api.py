@@ -678,7 +678,7 @@ class PipeLineCountTest(ConvergedApiTestBase):
                 self.assertEqual(shell.run("ls /workspace/src | sort | tail -n 1")["stdout"], "db.py\n")
                 self.assertEqual(
                     shell.run("grep -n TODO /workspace/src/app.py | head -n 1")["stdout"],
-                    "/workspace/src/app.py:1:# TODO one\n",
+                    "1:# TODO one\n",
                 )
                 counted = shell.run("find /workspace/src -name 'app.py' | xargs grep -c TODO")
                 self.assertEqual((counted["exit_code"], counted["stdout"]), (0, "2"))
@@ -802,7 +802,7 @@ class CommonShellFormsTest(ConvergedApiTestBase):
                 )
                 self.assertEqual(shell.run("rg -l todo /workspace/src")["stdout"], "/workspace/src/app.py")
                 self.assertEqual(shell.run("cat /workspace/src/app.py | grep -i todo | wc -l")["stdout"], "2")
-                self.assertEqual(shell.run("grep -iv todo /workspace/src/app.py")["stdout"], "/workspace/src/app.py:2:x = 1")
+                self.assertEqual(shell.run("grep -iv todo /workspace/src/app.py")["stdout"], "x = 1")
 
     def test_grep_accepts_the_recursive_flag_it_does_not_need(self) -> None:
         handle = self._handle(1515, self.FILES)

@@ -55,6 +55,17 @@ class _InMemoryRepoState:
         if self.lock is None:
             self.lock = Lock()
 
+    # The dicts are shared by every workspace of the process, so no workspace lock covers
+    # them: another thread may add a row while this one looks through them. Rows are added
+    # and removed under ``lock``, and loops go over a copy taken under it.
+    def all_sessions(self) -> list[Any]:
+        with self.lock:
+            return list(self.sessions.values())
+
+    def all_nodes(self) -> list[Any]:
+        with self.lock:
+            return list(self.nodes.values())
+
 
 @dataclass(frozen=True)
 class InMemoryWorkspaceRepository:
@@ -131,7 +142,7 @@ class InMemorySessionRepository:
     def get_active_session(self, db, workspace_id: int, tenant_key: str) -> Any | None:
         sessions = [
             session
-            for session in self.state.sessions.values()
+            for session in self.state.all_sessions()
             if int(getattr(session, "workspace_id", 0)) == int(workspace_id)
             and str(getattr(session, "tenant_id", "") or "") == tenant_key
             and str(getattr(session, "status", "")) == "active"
@@ -165,7 +176,8 @@ class InMemorySessionRepository:
             session.created_at = utc_now()
         if hasattr(session, "updated_at"):
             session.updated_at = utc_now()
-        self.state.sessions[int(session_id)] = session
+        with self.state.lock:
+            self.state.sessions[int(session_id)] = session
         return session
 
     def update_session_cwd(
@@ -193,7 +205,7 @@ class InMemoryNodeRepository:
         return next(
             (
                 node
-                for node in self.state.nodes.values()
+                for node in self.state.all_nodes()
                 if str(getattr(node, "tenant_id", "") or "") == tenant_key
                 and int(getattr(node, "workspace_id", 0)) == int(workspace_id)
                 and getattr(node, "parent_id", None) is None
@@ -215,7 +227,7 @@ class InMemoryNodeRepository:
         return next(
             (
                 node
-                for node in self.state.nodes.values()
+                for node in self.state.all_nodes()
                 if str(getattr(node, "tenant_id", "") or "") == tenant_key
                 and int(getattr(node, "workspace_id", 0)) == int(workspace_id)
                 and int(getattr(node, "parent_id", -1) or -1) == int(parent_id)
@@ -254,7 +266,8 @@ class InMemoryNodeRepository:
             created_at=now,
             updated_at=now,
         )
-        self.state.nodes[int(node_id)] = node
+        with self.state.lock:
+            self.state.nodes[int(node_id)] = node
         return node
 
     def bulk_create_nodes(
@@ -288,7 +301,7 @@ class InMemoryNodeRepository:
     def list_workspace_nodes(self, db, workspace_id: int, tenant_key: str) -> list[Any]:
         nodes = [
             node
-            for node in self.state.nodes.values()
+            for node in self.state.all_nodes()
             if str(getattr(node, "tenant_id", "") or "") == tenant_key
             and int(getattr(node, "workspace_id", 0)) == int(workspace_id)
         ]

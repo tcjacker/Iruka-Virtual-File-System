@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib
+import sys
+import threading
 import unittest
 from types import SimpleNamespace
 
@@ -42,6 +44,39 @@ class InMemoryRepositoriesTest(unittest.TestCase):
         self.assertIsInstance(self.repositories.session, InMemorySessionRepository)
         self.assertIsInstance(self.repositories.node, InMemoryNodeRepository)
         self.assertIsInstance(self.repositories.command_log, InMemoryCommandLogRepository)
+
+    def test_a_workspace_is_read_while_another_one_grows(self) -> None:
+        node, session = self.repositories.node, self.repositories.session
+        errors: list[Exception] = []
+        done = threading.Event()
+
+        def read() -> None:
+            try:
+                while not done.is_set():
+                    node.get_root(None, 1, "tenant-a")
+                    node.list_workspace_nodes(None, 1, "tenant-a")
+                    session.get_active_session(None, 1, "tenant-a")
+            except Exception as exc:  # noqa: BLE001 - reported by the main thread
+                errors.append(exc)
+
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        self.addCleanup(sys.setswitchinterval, interval)
+        readers = [threading.Thread(target=read) for _ in range(3)]
+        for reader in readers:
+            reader.start()
+        for number in range(400):
+            node.create_node(
+                None, tenant_key="tenant-a", workspace_id=2, parent_id=None, name=f"n{number}",
+                node_type="file", content_text="", version_no=1,
+            )
+            session.create_session(
+                None, tenant_key="tenant-a", workspace_id=2, cwd_node_id=1, env_json={}, status="active"
+            )
+        done.set()
+        for reader in readers:
+            reader.join()
+        self.assertEqual(errors, [])
 
     def test_workspace_repository_get_and_update_metadata(self) -> None:
         missing = self.repositories.workspace.get_workspace(None, 11, "tenant-a")

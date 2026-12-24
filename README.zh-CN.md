@@ -395,6 +395,7 @@ stop()
 - `workspace.run` 执行命令并保存；没有东西要保存时，保存什么都不做。要执行多条命令时，`agent_session` 只在结束时保存一次。
 - `python scripts/bench_operations.py [--store redis --redis-url …] [--files N] [--guidance full]` 可以在你的机器上重现这张表，不需要数据库。
 - `python -m benchmarks.agent_tasks --provider … --model …` 衡量一个模型在这个 shell 里干活的表现（通过率、干净通过率、失败命令的类别）。见 [docs/model-benchmark.zh-CN.md](docs/model-benchmark.zh-CN.md)。
+- `python -m benchmarks.performance` 把这个 shell 和你电脑上的 bash 对比耗时，测它随文件数和线程数的变化，并列出同一条命令在两边表现不同的地方。见 [docs/performance-benchmark.zh-CN.md](docs/performance-benchmark.zh-CN.md)。
 - `VFS_REDIS_LOCK_RETRY_SECONDS`（默认 0.01）是锁被别的调用方（通常是落盘）占着时，两次尝试之间的等待时间。
 
 ### 死信的落盘

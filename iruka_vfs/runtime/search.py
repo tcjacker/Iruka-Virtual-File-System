@@ -310,7 +310,7 @@ def exec_find(db: Session, session, args: list[str]) -> VirtualCommandResult:
         return VirtualCommandResult(
             "",
             "",
-            1,
+            0,  # finding nothing is not a failure for find, so `find ... && next` goes on
             {
                 "path": _node_path(db, node),
                 "match_count": 0,
@@ -405,6 +405,7 @@ def _run_find_exec(
         # Exit 1 with nothing on stderr is "no match in this file". Exit 1 with a message is
         # an error (an option the command does not have), and must not pass for no match.
         if result.exit_code == 1 and not result.stderr and argv and argv[0] in {"grep", "rg"}:
+            stdout_lines.extend(line for line in result.stdout.splitlines() if line)  # grep -c prints 0
             continue
         return VirtualCommandResult(
             result.stdout,

@@ -29,6 +29,8 @@ A test that asserts on dirty state or key TTLs must keep the checkpoint worker f
 
 `benchmarks/agent_tasks` is the model benchmark (`python -m benchmarks.agent_tasks`, `docs/model-benchmark.md`): tasks with a check and a reference solution in `tasks.py`, model adapters in `providers.py`. `tests/test_model_benchmark.py` runs every reference solution, so a change to the command set that breaks one must fix the task in the same change. A real run calls a paid external API: ask first.
 
+`benchmarks/performance` (`python -m benchmarks.performance`, `docs/performance-benchmark.md`) times the shell against bash on this computer and compares behaviour; no model, no Redis, about half a minute. Commands for the computer come only from its `cases.py` and run in a temporary directory: never feed it commands from model reports. A difference that is intended gets a `by_design` reason there.
+
 `scripts/` holds PostgreSQL benchmarks and profilers that need a real database and Redis, plus `bench_operations.py`, which needs neither (`--store redis --redis-url …` for the Redis numbers); run it before and after a change to the mirror or store hot path. `sql/virtual_fs_pg_search_indexes.sql` is the optional Postgres search index DDL.
 
 ## Architecture
@@ -128,6 +130,8 @@ There are no access modes (removed after 0.3.0). Commands and host writes may be
 - The checkpoint worker crashing is invisible to the tests that flush explicitly; a jump in pytest's warning count (`PytestUnhandledThreadExceptionWarning`) is the sign.
 - Commands that print lines (`ls`, `grep`, `find`, `sort`, `echo`, …) return stdout without the final newline. `_text_for_redirect` in `runtime/executor.py` adds it when the output goes to a file or to the next command of a pipe, except when the result carries `artifacts["no_trailing_newline"]`: `cat` (and heredocs, which run as `cat`), `head`, `tail`, `tr`, `sed`, `tee`, `printf` and `echo -n` pass their text on as it is. `cat a b` is the files end to end, nothing added between them. For those pass-through commands `_join_chain_stdout` also keeps the end of the text in the result when the command is the last of its line, so `cat f` returns `"a\n"` for a file that ends with a newline and `"a"` for one that does not; a model that cannot see the difference appends with `printf '\nline' >>` and leaves a blank line.
 - In a pipe, a command that exits non-zero without writing to stderr (`diff` found differences, `grep` matched nothing) is a status: the rest of the pipe runs and the last command decides the exit code. One that fails with a message stops the pipe, so the agent sees the message (`_run_single_command`).
+- `grep` / `rg` print `path:line:text`, except for a single file or piped input: no path (`-H` brings it back) and a line number only with `-n`. `grep -c` lists files with 0 matches, `rg -c` does not. `find` exits 0 without a match.
+- The in-memory repositories' dicts are shared by all workspaces, so the workspace lock does not cover them: add and remove rows under `state.lock`, and loop over `state.all_nodes()` / `all_sessions()`, never over the dict.
 - `mv` onto an existing file replaces it (`mv_single`: the target node takes the content, so its history keeps the old text, then the source node is deleted; `-n` keeps the file). `cp` and `>` still refuse; `>|` overwrites.
 - A heredoc body is content: the lexer keeps it on the heredoc token, apart from the words that `_unsupported_syntax` checks. Several heredocs in one command, and commands after a terminator, run in turn like any other lines.
 - `_run_find_exec` treats exit 1 from `grep`/`rg` as "no match" only when stderr is empty. `find` prints each path the way the start was written (`shown` in `exec_find`: `find src` → `src/a`, `find .` → `./a`); `-delete` works on the absolute paths, because the root checks compare against them.
@@ -146,7 +150,7 @@ One workspace is one tree; any number of callers may use it at once. Every comma
 - Host-specific concepts (conversations, documents, seed builders) stay out of this package; see `HOST_ADAPTER.md`.
 - Prefer absolute imports. Package `__init__.py` files re-export through explicit `__all__`.
 - Tests are `unittest.TestCase` classes run under pytest. End-to-end behaviour is tested through the `ephemeral-local` profile with an in-memory SQLite engine; flush handles you create in `tearDown` so nothing is left queued for the shared checkpoint worker.
-- User-facing docs come in English and Chinese pairs (`README`, `HOST_ADAPTER`, `docs/api-upgrade-guide`, `docs/api_integration`, `docs/model-benchmark`); update both.
+- User-facing docs come in English and Chinese pairs (`README`, `HOST_ADAPTER`, `docs/api-upgrade-guide`, `docs/api_integration`, `docs/model-benchmark`, `docs/performance-benchmark`); update both.
 - `docs/api_integration*.md` cover only the explicit tier and profile configuration (a note at the top says so); the converged API is documented in the README and the upgrade guide.
 - Timestamps are naive UTC: use `iruka_vfs.timeutil.utc_now()`, not `datetime.utcnow()` (deprecated; the suite should stay free of that warning).
 - A version bump goes in `pyproject.toml` and both `CHANGELOG` files.
