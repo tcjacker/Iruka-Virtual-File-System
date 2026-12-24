@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import itertools
+import shlex
+from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -44,8 +46,21 @@ def reset_configuration() -> None:
     _configured = False
 
 
+class Snapshot(dict):
+    """Path -> content of every file, and in ``directories`` the path of every directory."""
+
+    directories: tuple[str, ...] = ()
+
+
 class TaskEnvironment:
-    def __init__(self, files: dict[str, str], *, guidance: str = "full") -> None:
+    def __init__(
+        self,
+        files: dict[str, str],
+        *,
+        guidance: str = "full",
+        directories: tuple[str, ...] = (),
+        modified: dict[str, datetime] | None = None,
+    ) -> None:
         _configure()
         from iruka_vfs import build_workspace_seed, create_workspace
         from iruka_vfs.sqlalchemy_models import VFSWorkspace
@@ -57,15 +72,48 @@ class TaskEnvironment:
         self.guidance = guidance
         self._db = _session_factory()
         self._workspace = create_workspace(workspace=row, tenant_id="benchmark", workspace_seed=seed)
+        self._workspace_id = workspace_id
         self._workspace.ensure(self._db)
+        if directories:
+            made = self.run("mkdir -p " + " ".join(shlex.quote(path) for path in directories))
+            if made["exit_code"]:
+                raise RuntimeError(f"cannot prepare the workspace: {made['stderr']}")
+        if modified:
+            self._set_modified(modified)
 
     def run(self, command: str) -> dict[str, Any]:
         return self._workspace.bash(self._db, command, guidance=self.guidance)
 
-    def snapshot(self) -> dict[str, str]:
-        """Path -> content of every file under /workspace."""
+    def _transaction(self, execute):
+        from iruka_vfs.mirror.mutation import execute_workspace_mirror_transaction
+
+        return execute_workspace_mirror_transaction(self._workspace_id, tenant_key="benchmark", execute=execute)
+
+    def _set_modified(self, modified: dict[str, datetime]) -> None:
+        """No command sets a file's time, so the starting state is written to the mirror itself."""
+
+        def apply(mirror, _ref) -> None:
+            for path, moment in modified.items():
+                mirror.nodes[mirror.path_to_id[path]].updated_at = moment
+
+        self._transaction(apply)
+
+    def snapshot(self) -> Snapshot:
+        """Every file and directory under /workspace."""
         found = self._workspace.read_directory(self._db, "/workspace", recursive=True)
-        return {str(path): str(content) for path, content in found.items()}
+        snapshot = Snapshot({str(path): str(content) for path, content in found.items()})
+        snapshot.directories = tuple(
+            sorted(
+                self._transaction(
+                    lambda mirror, _ref: [
+                        path
+                        for path, node_id in mirror.path_to_id.items()
+                        if mirror.nodes[node_id].node_type == "dir" and path.startswith("/workspace")
+                    ]
+                )
+            )
+        )
+        return snapshot
 
     def close(self) -> None:
         try:

@@ -4,6 +4,7 @@
 
 ### Added
 
+- **MCPMark in the model benchmark:** `python -m benchmarks.agent_tasks --suite mcpmark` runs the 40 filesystem tasks of MCPMark in the virtual shell, scored by its own verification scripts. The data is downloaded once with `python -m benchmarks.agent_tasks.mcpmark`. See `docs/model-benchmark.md`.
 - **Several agents on one workspace.** `run`, `bash`, `agent_session` and `run_virtual_bash` take `agent="name"`. Each name has its own working directory and its own task guidance, on the same files; the result carries `"agent"`. Calls without a name share one working directory, as before. Commands of all agents and host writes are applied one at a time under the workspace lock, so threads and processes may call at the same time. Agent state lives in the mirror only: after the mirror is rebuilt from the repository every agent starts in `/workspace`, and an agent whose directory was removed is back there too.
 - **`cmd || other`** runs `other` only when `cmd` failed, and chains with `&&` and `;` as in a shell. It used to be a parse error except for `|| true`, `|| :`, `|| help` and `|| echo text`; those four keep their behaviour and artifacts.
 - **Groups:** `( a; b )` and `{ a; b; }` run their commands as one step, and may be followed by `| cmd`, `> file` or `>> file`. A `cd` inside `( ... )` does not outlive the group. Control flow inside a group is still refused before anything runs.
@@ -33,6 +34,8 @@
 
 ### Fixed
 
+- **Named character classes** (`[[:space:]]`, `[[:digit:]]`, `[[:alpha:]]`, …) work in `grep`, `rg`, `sed` and `awk`. They were taken for a set of letters, so the pattern matched nothing and no error was shown. The letters are the ASCII ones, as in `tr`. A class that does not exist, or `[:space:]` with one pair of brackets, is an error.
+- **`ls -l` shows the size in bytes,** like `wc -c`. It showed the number of characters, which is less for text that is not ASCII.
 - **In-memory repositories with several threads:** a command could raise `dictionary changed size during iteration` while another thread added files to another workspace. Rows are now added under the lock, and searches go over a copy.
 - **`head` and `tail` with several files** take the lines from each file, under a `==> name <==` header; `-q` leaves the header out. They used to treat the files as one text, so `head -n 1 a b` silently left out `b`.
 - **`find` exits 0 when it finds nothing**, as the real one does, so `find ... && next` goes on. It used to exit 1.

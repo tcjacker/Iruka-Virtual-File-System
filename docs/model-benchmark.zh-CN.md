@@ -27,9 +27,28 @@ python -m benchmarks.agent_tasks --provider openai-compatible --model <id> \
 | `openrouter`、`deepseek` | 带工具调用的 `/chat/completions`，只用标准库 | `OPENROUTER_API_KEY`、`DEEPSEEK_API_KEY` |
 | `openai-compatible` | 同一协议，地址由 `--base-url` 指定 | `--api-key-env` 指定的环境变量 |
 
-其他参数：`--tasks a,b`（只跑部分题目）、`--repeats N`、`--max-turns N`（默认 30）、`--effort`（Anthropic 和 OpenAI）、`--out DIR`（默认 `benchmark_reports/`，已被 git 忽略）、`--guidance full|compact`。`full` 时模型能看到 workspace 目录概览、回读提示，以及命令失败后的路径提示；`compact` 时只有退出码、stdout、stderr 和 cwd。两种都跑一遍，就能看出这些提示对某个模型值多少。
+其他参数：`--suite`（选哪套题，见 [MCPMark](#mcpmark)）、`--tasks a,b`（只跑部分题目）、`--repeats N`、`--max-turns N`（默认 30）、`--effort`（Anthropic 和 OpenAI）、`--out DIR`（默认 `benchmark_reports/`，已被 git 忽略）、`--guidance full|compact`。`full` 时模型能看到 workspace 目录概览、回读提示，以及命令失败后的路径提示；`compact` 时只有退出码、stdout、stderr 和 cwd。两种都跑一遍，就能看出这些提示对某个模型值多少。
 
-真实运行会把题目文本和命令输出发给模型服务商，并由对方计费。workspace 里只有 `tasks.py` 中虚构的文件。
+真实运行会把题目文本和命令输出发给模型服务商，并由对方计费。workspace 里只有 `tasks.py` 中虚构的文件；用 `--suite mcpmark` 时则是 MCPMark 的文件。
+
+## MCPMark
+
+`--suite mcpmark` 改为运行 [MCPMark](https://github.com/eval-sys/mcpmark)（Apache-2.0）的 40 道文件系统题：10 道 easy、30 道 standard，内容是整理目录、批量读文件、提取数据和在代码库里找代码。`--suite mcpmark-easy` 和 `--suite mcpmark-standard` 只跑其中一档。它们和本仓库自己的题（`--suite core`，默认）分开计分。
+
+```bash
+python -m benchmarks.agent_tasks.mcpmark                   # 只需一次：下载约 53 MB 到 benchmark_data/（已被 git 忽略）
+python -m benchmarks.agent_tasks --suite mcpmark           # 参考运行
+python -m benchmarks.agent_tasks --suite mcpmark-easy --provider openai --model <模型 id>
+```
+
+除了参考解法（里面有预期结果），本仓库不含 MCPMark 的任何内容。`mcpmark_manifest.json` 固定了提交号和每个文件的 SHA-256，对不上的文件会被拒绝。判分时把最终的 workspace 写到临时目录，由 MCPMark 原样的 `verify.py` 决定。
+
+分数不能和 MCPMark 公布的直接比较：
+
+- 模型用的是这个 shell，不是文件系统 MCP 服务；题目前面还加了一句话，说明测试目录在哪里。
+- workspace 只能放文本。二进制文件（图片、视频、`.DS_Store`）换成同样大小的文本，最多 1 MB。没有题目需要读它们的内容。
+- MCPMark 的脚本只检查题目要求的结果，大多不会发现多余的改动，所以这里的 `passed` 比自有题目宽松。
+- 题目和答案都是公开的，模型训练时可能见过。
 
 ## 衡量什么
 
@@ -48,5 +67,7 @@ python -m benchmarks.agent_tasks --provider openai-compatible --model <id> \
 ## 保持题目不过期
 
 每道题都带一份用当前命令集写的参考解法。`tests/test_model_benchmark.py` 会全部跑一遍：只要有一道不能再干净通过，或者某道题的判分会放过一个没动过的 workspace，测试就失败。所以改命令时如果弄坏了某道题，测试套件会报出来，题目在同一次改动里一起修。
+
+MCPMark 的参考解法由 `tests/test_mcpmark_benchmark.py` 运行；没有下载数据时会跳过（CI 就是这样）。
 
 加题目时，在 `benchmarks/agent_tasks/tasks.py` 的 `TASKS` 里追加一个 `Task`：初始文件、指令、返回问题列表的 `check(files, answer, initial)`，以及参考命令。用 `_untouched` 让多余的改动判为失败。

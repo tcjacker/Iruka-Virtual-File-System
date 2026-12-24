@@ -4,6 +4,7 @@
 
 ### 新增
 
+- **模型评测加入 MCPMark：** `python -m benchmarks.agent_tasks --suite mcpmark` 在虚拟 shell 里运行 MCPMark 的 40 道文件系统题，用它自己的验证脚本判分。数据用 `python -m benchmarks.agent_tasks.mcpmark` 下载一次即可。见 `docs/model-benchmark.zh-CN.md`。
 - **多个 agent 共用一个 workspace。** `run`、`bash`、`agent_session`、`run_virtual_bash` 接受 `agent="名字"`。每个名字有自己的当前目录和任务引导，文件是同一份；结果里带 `"agent"`。不传名字的调用和以前一样共用一个当前目录。所有 agent 的命令和宿主写入在 workspace 锁下逐条生效，线程和进程可以同时调用。agent 的状态只存在镜像里：镜像从仓储重建后，每个 agent 都从 `/workspace` 开始；当前目录被删掉的 agent 也回到那里。
 - **`cmd || other`**：只在 `cmd` 失败时执行 `other`，可以和 `&&`、`;` 像在 shell 里一样连用。以前除了 `|| true`、`|| :`、`|| help`、`|| echo text` 之外都是解析错误；这四种写法的行为和 artifacts 不变。
 - **分组：** `( a; b )` 和 `{ a; b; }` 把里面的命令当作一步执行，后面可以接 `| cmd`、`> file` 或 `>> file`。`( ... )` 里的 `cd` 不会带到分组外面。分组里的控制流仍然会在执行任何命令之前被拒绝。
@@ -33,6 +34,8 @@
 
 ### 修复
 
+- **命名字符类**（`[[:space:]]`、`[[:digit:]]`、`[[:alpha:]]` 等）在 `grep`、`rg`、`sed`、`awk` 里可以用了。以前它们被当成一组普通字母，结果什么都匹配不到，也不报错。字母只算 ASCII，和 `tr` 一样。写了不存在的类，或者只写一对方括号的 `[:space:]`，会报错。
+- **`ls -l` 的大小按字节算，** 和 `wc -c` 一致。以前显示的是字符数，非 ASCII 文本会偏小。
 - **多线程下的内存仓储：** 另一个线程往别的 workspace 里加文件时，命令可能抛出 `dictionary changed size during iteration`。现在新增行在锁内进行，查找时遍历的是一份副本。
 - **`head`、`tail` 带多个文件时**，从每个文件各取相应的行，并加上 `==> 名字 <==` 标题；`-q` 不输出标题。以前把几个文件当成一段文本，所以 `head -n 1 a b` 会悄悄漏掉 `b`。
 - **`find` 没找到东西时退出码为 0**，和真实的 find 一致，所以 `find ... && next` 会继续执行。以前是 1。

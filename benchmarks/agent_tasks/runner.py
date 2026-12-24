@@ -78,7 +78,9 @@ def run_task(task: Task, provider: Provider, *, guidance: str = "full", max_turn
     result = RunResult(
         task_id=task.id, category=task.category, model=provider.label, reference_commands=len(task.reference)
     )
-    environment = TaskEnvironment(task.files, guidance=guidance)
+    environment = TaskEnvironment(
+        task.files, guidance=guidance, directories=task.directories, modified=task.modified
+    )
     started = time.time()
     try:
         initial = environment.snapshot()
