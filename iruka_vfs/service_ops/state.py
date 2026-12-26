@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import sqlite3
 import sys
 import threading
 import time
@@ -37,6 +38,8 @@ _log_queue: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue(maxsize=5000)
 _log_worker_started = False
 _log_worker_generation = -1
 _LOG_WORKER_POLL_SECONDS = 1.0
+_LOG_WRITE_ATTEMPTS = 3
+_LOG_RETRY_DELAY_SECONDS = 0.2
 _ephemeral_command_lock = threading.Lock()
 _ephemeral_command_id = 1_000_000_000
 _ephemeral_patch_lock = threading.Lock()
@@ -116,14 +119,31 @@ def enqueue_virtual_command_log(payload: dict[str, Any], scope_key: str | None =
         return
 
 
+def _sqlite_is_busy(exc: BaseException) -> bool:
+    """SQLite has one writer per file: another connection held the write lock past the timeout."""
+    code = getattr(getattr(exc, "orig", None), "sqlite_errorcode", None)
+    return isinstance(code, int) and code & 0xFF == sqlite3.SQLITE_BUSY
+
+
 def _write_command_logs(repositories, session_maker, payloads: list[dict[str, Any]]) -> None:
-    """Insert the logs. They are a record, not state: a batch that cannot be written is dropped."""
+    """Insert the logs. They are a record, not state: a batch that cannot be written is dropped.
+
+    A busy SQLite file is the one failure that passes by itself (a slow save is still being
+    written), so only that is tried again, a few times.
+    """
     db = session_maker()
     try:
-        repositories.command_log.bulk_insert_command_logs(db, payloads)
-    except Exception as exc:
-        db.rollback()
-        logger.warning("dropped %s command log(s): %s: %s", len(payloads), type(exc).__name__, str(exc)[:300])
+        for attempt in range(1, _LOG_WRITE_ATTEMPTS + 1):
+            try:
+                repositories.command_log.bulk_insert_command_logs(db, payloads)
+                return
+            except Exception as exc:
+                db.rollback()
+                if attempt < _LOG_WRITE_ATTEMPTS and _sqlite_is_busy(exc):
+                    time.sleep(_LOG_RETRY_DELAY_SECONDS)
+                    continue
+                logger.warning("dropped %s command log(s): %s: %s", len(payloads), type(exc).__name__, str(exc)[:300])
+                return
     finally:
         db.close()
 

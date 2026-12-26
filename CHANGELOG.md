@@ -36,6 +36,7 @@
 
 ### Fixed
 
+- **SQLite: a slow save no longer costs a command log.** When another connection held the file's write lock past the busy timeout, the background writer dropped the log at once. It now tries a busy file three times before it drops the batch; any other error still drops it right away.
 - **Named character classes** (`[[:space:]]`, `[[:digit:]]`, `[[:alpha:]]`, …) work in `grep`, `rg`, `sed` and `awk`. They were taken for a set of letters, so the pattern matched nothing and no error was shown. The letters are the ASCII ones, as in `tr`. A class that does not exist, or `[:space:]` with one pair of brackets, is an error.
 - **`ls -l` shows the size in bytes,** like `wc -c`. It showed the number of characters, which is less for text that is not ASCII.
 - **In-memory repositories with several threads:** a command could raise `dictionary changed size during iteration` while another thread added files to another workspace. Rows are now added under the lock, and searches go over a copy.

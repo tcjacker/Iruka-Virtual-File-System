@@ -496,7 +496,8 @@ class TwoDatabasesTest(unittest.TestCase):
 
     @staticmethod
     def _wait_for_commands(db, expected: int) -> list[str]:
-        deadline = time.time() + 3.0
+        # Longer than one SQLite busy timeout (5 s): a slow disk can keep the log writer waiting.
+        deadline = time.time() + 20.0
         commands: list[str] = []
         while time.time() < deadline:
             db.rollback()
@@ -987,6 +988,58 @@ class CommandLogFailureTest(unittest.TestCase):
             log_queue.put(("", {"session_id": 7, "raw_cmd": "y"}))
             self.assertTrue(self._wait_for(lambda: len(repositories.written) == 2))
         self.assertIn("disk full", logs.output[0])
+
+    def _file_database(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        # No busy timeout: a locked file fails at once, as it does after 5 s by default.
+        engine = create_engine(f"sqlite+pysqlite:///{directory.name}/logs.db", connect_args={"timeout": 0})
+        self.addCleanup(engine.dispose)
+        with engine.begin() as connection:
+            connection.exec_driver_sql("CREATE TABLE logs (raw_cmd TEXT)")
+        return engine
+
+    def _write_while_locked(self, engine, *, release_on_attempt: int | None) -> int:
+        """Write one log while another connection holds the write lock; returns the attempts."""
+        from types import SimpleNamespace
+
+        from iruka_vfs.service_ops import state
+
+        attempts: list[int] = []
+        with engine.connect() as holder:
+            holder.exec_driver_sql("BEGIN IMMEDIATE")
+
+            def bulk_insert_command_logs(db, payloads) -> None:
+                attempts.append(1)
+                if len(attempts) == release_on_attempt:
+                    holder.rollback()
+                db.connection().exec_driver_sql("INSERT INTO logs VALUES (?)", (payloads[0]["raw_cmd"],))
+                db.commit()
+
+            repositories = SimpleNamespace(
+                command_log=SimpleNamespace(bulk_insert_command_logs=bulk_insert_command_logs)
+            )
+            with patch.object(state, "_LOG_RETRY_DELAY_SECONDS", 0.0):
+                state._write_command_logs(repositories, sessionmaker(bind=engine), [{"raw_cmd": "x"}])
+        return len(attempts)
+
+    @staticmethod
+    def _stored(engine) -> list[str]:
+        with engine.connect() as connection:
+            return [row[0] for row in connection.exec_driver_sql("SELECT raw_cmd FROM logs")]
+
+    def test_a_batch_that_meets_a_busy_sqlite_file_is_written_once_it_is_free(self) -> None:
+        engine = self._file_database()
+        with self.assertNoLogs("iruka_vfs.service_ops.state", level="WARNING"):
+            self.assertEqual(self._write_while_locked(engine, release_on_attempt=2), 2)
+        self.assertEqual(self._stored(engine), ["x"])
+
+    def test_a_sqlite_file_that_stays_busy_costs_the_batch(self) -> None:
+        engine = self._file_database()
+        with self.assertLogs("iruka_vfs.service_ops.state", level="WARNING") as logs:
+            self.assertEqual(self._write_while_locked(engine, release_on_attempt=None), 3)
+        self.assertIn("database is locked", logs.output[0])
+        self.assertEqual(self._stored(engine), [])
 
 
 class CheckpointExitHookTest(unittest.TestCase):
