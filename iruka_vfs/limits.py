@@ -38,40 +38,61 @@ def check_file_size(path_label: str, content: str) -> None:
         )
 
 
-def check_workspace_totals(mirror, *, added_nodes: int = 0, added_chars: int = 0) -> None:
-    """Raise if a change would take the whole workspace past its node or size limit.
+def _utf8_size(text: str) -> int:
+    return len(text) if text.isascii() else len(text.encode("utf-8"))
 
-    Call it before applying a change that adds a node or makes a file longer. A change
-    that shrinks the workspace, or leaves its size alone, is never refused.
+
+def _check_node_count(count: int) -> None:
+    limit = int(constants.VFS_MAX_WORKSPACE_NODES)
+    if limit > 0 and count > limit:
+        raise WorkspaceLimitError(
+            f"workspace too large: it would hold {count} files and directories, "
+            f"limit is {limit} (VFS_MAX_WORKSPACE_NODES)"
+        )
+
+
+def _check_total_bytes(total: int, limit: int) -> None:
+    if total > limit:
+        raise WorkspaceLimitError(
+            f"workspace too large: it would hold {total} bytes of file content, "
+            f"limit is {limit} bytes (VFS_MAX_WORKSPACE_BYTES)"
+        )
+
+
+def check_initial_workspace_size(additions, *, existing=()) -> None:
+    """Check growth from seed files, including any already committed nodes."""
+    if not additions:
+        return
+    _check_node_count(len(existing) + len(additions))
+    limit = int(constants.VFS_MAX_WORKSPACE_BYTES)
+    if limit > 0:
+        added_bytes = sum(_utf8_size(node.content_text) for node in additions)
+        if added_bytes:
+            current = sum(_utf8_size(node.content_text or "") for node in existing)
+            _check_total_bytes(current + added_bytes, limit)
+
+
+def check_workspace_totals(mirror, *, added_nodes: int = 0, content: str = "", previous: str = "") -> int | None:
+    """Validate the change and return the new count to install once the mutation succeeds.
+
+    A mirror loaded without a byte count (e.g. from Redis) needs just one
+    scan on first growth. A shrink, including deletion, is always allowed.
+    The caller holds the mirror lock throughout the change.
     """
-    node_limit = int(constants.VFS_MAX_WORKSPACE_NODES)
-    if node_limit > 0 and added_nodes > 0:
-        node_count = len(mirror.nodes) + int(added_nodes)
-        if node_count > node_limit:
-            raise WorkspaceLimitError(
-                f"workspace too large: it would hold {node_count} files and directories, "
-                f"limit is {node_limit} (VFS_MAX_WORKSPACE_NODES)"
-            )
+    if added_nodes > 0:
+        _check_node_count(len(mirror.nodes) + added_nodes)
     byte_limit = int(constants.VFS_MAX_WORKSPACE_BYTES)
-    if byte_limit <= 0 or added_chars <= 0:
-        return
-    total_chars = sum(len(node.content_text or "") for node in mirror.nodes.values()) + int(added_chars)
-    # A character is at most 4 bytes in UTF-8, so this cheap bound settles most calls.
-    if total_chars * 4 <= byte_limit:
-        return
-    if total_chars <= byte_limit:
-        current_bytes = sum(len((node.content_text or "").encode("utf-8")) for node in mirror.nodes.values())
-        # added_chars is a character count; treat it as bytes at the low end so that an
-        # ASCII workspace is measured exactly and nothing under the limit is refused.
-        if current_bytes + int(added_chars) <= byte_limit:
-            return
-        total = current_bytes + int(added_chars)
-    else:
-        total = total_chars
-    raise WorkspaceLimitError(
-        f"workspace too large: it would hold at least {total} bytes of file content, "
-        f"limit is {byte_limit} bytes (VFS_MAX_WORKSPACE_BYTES)"
-    )
+    if byte_limit <= 0:
+        return None
+    added_bytes = _utf8_size(content) - _utf8_size(previous)
+    if mirror.content_bytes is None:
+        if added_bytes <= 0:
+            return None
+        mirror.content_bytes = sum(_utf8_size(node.content_text or "") for node in mirror.nodes.values())
+    total = mirror.content_bytes + added_bytes
+    if added_bytes > 0:
+        _check_total_bytes(total, byte_limit)
+    return total
 
 
 def cap_output(text: str) -> tuple[str, dict[str, int] | None]:
@@ -126,7 +147,7 @@ def _has_nested_unbounded_repeat(items, inside_repeat: bool) -> bool:
     return False
 
 
-def check_search_pattern(pattern: str) -> None:
+def check_search_pattern(pattern: str, *, literal: bool = False) -> None:
     """Reject patterns that are too long or shaped like the classic backtracking blow-up.
 
     The check is a heuristic: it refuses a repetition nested inside another repetition,
@@ -139,7 +160,7 @@ def check_search_pattern(pattern: str) -> None:
         raise WorkspaceLimitError(
             f"search pattern too long: {len(pattern)} characters, limit is {limit} (VFS_REGEX_MAX_PATTERN_CHARS)"
         )
-    if not constants.VFS_REGEX_REJECT_NESTED_REPEAT:
+    if literal or not constants.VFS_REGEX_REJECT_NESTED_REPEAT:
         return
     try:
         parsed = _sre_parser.parse(pattern)
@@ -176,6 +197,7 @@ __all__ = [
     "WorkspaceLimitError",
     "cap_output",
     "check_file_size",
+    "check_initial_workspace_size",
     "check_workspace_totals",
     "check_search_deadline",
     "check_search_pattern",

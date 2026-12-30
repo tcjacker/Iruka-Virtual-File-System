@@ -26,10 +26,29 @@ Other options: `--documents N` (files in the speed part, default 500), `--repeat
 
 The computer is measured in two ways. *New bash* starts `bash -c` for every command, as the shell tool of a coding agent does. *Open bash* keeps one shell running, which leaves out the start of the shell but not of the programs it calls. The virtual shell starts no process, so it wins on small commands; a pipeline over a large file is work done in Python and can be slower than the real tools.
 
-- The virtual shell runs with the in-process store. Redis adds the time to read and decode the workspace on every command: measure that with `python scripts/bench_operations.py --store redis --redis-url …`.
+- The virtual shell runs with the in-process store. Measure Redis overhead with `python scripts/bench_operations.py --store redis --redis-url …`. Large sharded mirrors can reuse unchanged buckets across commands.
 - Nothing is written to a real database: the `flush` numbers are for the in-memory repositories. `scripts/run_pg_benchmark.py` measures PostgreSQL.
 - The files on the computer are in the operating system's cache. A cold disk is slower.
 - Compare reports from the same computer only.
+
+## Large directories
+
+```bash
+python scripts/bench_large_workspace.py --files 100000 --repeats 10
+export VFS_BENCH_REDIS_URL=redis://localhost:6379/0
+VFS_REDIS_SHARD_MIN_NODES=0 python scripts/bench_large_workspace.py --store redis --files 100000 --repeats 7
+python scripts/bench_large_workspace.py --store redis --files 100000 --repeats 7
+VFS_REDIS_SHARD_MIN_NODES=0 python scripts/bench_large_workspace.py --store redis --files 100000 --repeats 7 --repository sqlite --durability sync
+python scripts/bench_large_workspace.py --store redis --files 100000 --repeats 7 --repository sqlite --durability sync --legacy-shards
+python scripts/bench_large_workspace.py --store redis --files 100000 --repeats 7 --repository sqlite --durability sync
+python scripts/bench_large_workspace.py --store redis --files 100000 --repeats 7 --repository sqlite --durability background
+```
+
+The script reads and appends to the last file in a wide directory, creates siblings and renames a small adjacent subtree. It reports medians and p95 for repeated operations, times bootstrap and the final flush separately, then verifies the changes after a refresh. Use `--ensure` for regular initialization. The default is bulk bootstrap.
+
+The first two Redis runs use an in-memory repository to compare sharding off and on. Each has its own namespace. Each cold sample starts with an empty process cache. `cold_snapshot` measures fetching the Redis snapshot and resolving its last file. `cold_snapshot_ms` reports that median. `cold_read_file` measures the public host call including SQL validation in both persistent modes. Both reuse connections and an existing Redis snapshot. Process launch, a SQL rebuild after Redis loss and cold disk I/O fall outside these measurements. Other repeated operations follow a warm-up. All runs use compact shell output, disable the async log queue and automatic checkpoints, and raise the node limit for the benchmark process only.
+
+The final four runs use a temporary SQLite file with foreign keys and WAL. The first three SQLite runs compare sharding off, plain JSON shards (`--legacy-shards`) and the current lazy decoder with identical history, agent and journal persistence. In synchronous mode each write includes SQL commit and Redis publication. Here `flush_ms` measures only the final check for pending changes. The last run measures foreground recovery records in background mode and times the final checkpoint separately. Both modes include SQL command logging in shell timings. Compare the same file count on the same hardware. Remote PostgreSQL latency needs a separate measurement.
 
 ## Reading the parity results
 

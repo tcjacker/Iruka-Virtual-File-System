@@ -4,10 +4,11 @@ import json
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import Any
 
+from sqlalchemy import Connection, inspect
 from sqlalchemy.orm import Session
+from sqlalchemy.pool import SingletonThreadPool, StaticPool
 
 from iruka_vfs.constants import (
     VFS_ACCESS_MODE_HOST,
@@ -19,13 +20,17 @@ from iruka_vfs.pathing import path_is_under, resolve_path
 from iruka_vfs.runtime.filesystem import (
     get_or_create_child_dir,
     get_or_create_child_file,
+    get_or_create_repository_session,
     get_or_create_root,
     get_or_create_session,
     write_file,
 )
 from iruka_vfs.runtime_seed import WorkspaceSeed
+from iruka_vfs.mirror.durability import (
+    check_engine, durable_background, lock_committed_session, needs_upgrade, require_clean, stamp_rebuilt_tree,
+    synchronous_writes, validate_live_snapshot,
+)
 from iruka_vfs.service_ops.state import (
-    clear_cached_workspace_state,
     get_cached_workspace_state,
     register_runtime_seed,
     set_cached_workspace_state,
@@ -34,8 +39,6 @@ from iruka_vfs.tree_view import render_virtual_tree
 from iruka_vfs.workspace_mirror import (
     assert_workspace_tenant,
     build_workspace_mirror,
-    delete_workspace_mirror,
-    get_workspace_mirror,
     peek_workspace,
     set_active_workspace_scope,
     set_active_workspace_tenant,
@@ -66,6 +69,8 @@ def persistence_binding_for_db(db: Session | None) -> str:
 
 
 def _assert_workspace_persistence_binding(db: Session | None, workspace: Any) -> str:
+    if synchronous_writes() or durable_background():
+        check_engine(_engine_of(db))
     current_binding = persistence_binding_for_db(db)
     if not current_binding:
         return ""
@@ -95,6 +100,21 @@ def _ensure_checkpoint_worker_for_db(db: Session | None) -> None:
         ensure_workspace_checkpoint_worker(engine, workspace_scope_for_db(db))
 
 
+def _shares_open_sqlite_transaction(db: Session | None) -> bool:
+    """A second session on this connection could commit the caller's writes."""
+    engine = _engine_of(db)
+    if engine is None or engine.dialect.name != "sqlite" or not isinstance(engine.pool, (StaticPool, SingletonThreadPool)):
+        return False
+    bind = db.get_bind()
+    if isinstance(bind, Connection):
+        connection = bind
+    elif db.in_transaction():
+        connection = db.connection()
+    else:
+        return False
+    return bool(getattr(connection.connection.driver_connection, "in_transaction", False))
+
+
 @contextmanager
 def _setup_session(db: Session | None):
     """A database session of the library's own for setting a workspace up.
@@ -115,6 +135,11 @@ def _setup_session(db: Session | None):
     if engine is None:
         yield db
         return
+    if _shares_open_sqlite_transaction(db):
+        raise WorkspaceNotCommittedError(
+            "SQLite shares the caller's connection. Commit or roll back its open transaction "
+            "before setting up or refreshing the workspace"
+        )
     own = Session(bind=engine, expire_on_commit=False)
     try:
         # Bounded waits: a row the caller holds locked gives an error, not a hang with the
@@ -146,6 +171,15 @@ def _require_committed_workspace(own, db, workspace: Any, tenant_key: str) -> No
     repository = _repositories().workspace
     if getattr(repository, "creates_missing_workspace", False):
         return  # these repositories keep the row themselves and add it on first use
+    # Setup replaces the caller's metadata with the committed version below.
+    # Never mark an unrelated host edit as clean or commit it on the host's behalf.
+    state = inspect(workspace, raiseerr=False)
+    metadata = state.attrs.get("metadata_json") if state is not None and state.persistent else None
+    if metadata is not None and metadata.history.has_changes():
+        raise WorkspaceNotCommittedError(
+            f"workspace {int(workspace.id)} has pending metadata changes: commit or roll back "
+            "the transaction before ensure(), bootstrap_snapshot() or refresh()"
+        )
     if repository.get_workspace(own, int(workspace.id), tenant_key) is not None:
         return
     raise WorkspaceNotCommittedError(
@@ -181,7 +215,7 @@ def ensure_virtual_workspace(
     scope_key = workspace_scope_for_db(db)
     persistence_binding = _assert_workspace_persistence_binding(db, workspace)
     _ensure_checkpoint_worker_for_db(db)
-    register_runtime_seed(int(workspace.id), tenant_key, workspace_seed)
+    register_runtime_seed(int(workspace.id), tenant_key, workspace_seed, scope_key=scope_key)
     set_active_workspace_tenant(tenant_key)
     set_active_workspace_scope(scope_key)
     try:
@@ -197,11 +231,42 @@ def ensure_virtual_workspace(
                 return live
 
             with _setup_session(db) as own:
+                locked = None
+                if synchronous_writes() or durable_background():
+                    locked = lock_committed_session(own, int(workspace.id), tenant_key, rebuilding=True)
                 _require_committed_workspace(own, db, workspace, tenant_key)
-                root = get_or_create_root(own, workspace.id)
+                if durable_background():
+                    from iruka_vfs.mirror.background import generation, publish_recovered
+
+                    if locked is not None and generation(locked):
+                        # Replay before applying any seed additions. A pending
+                        # deletion or move can refer to one of the seed paths.
+                        _, ref, _ = _bootstrap_ref_key(workspace.id, tenant_key, scope_key)
+                        state = publish_recovered(own, locked, ref)
+                        return _live_state(db, workspace, tenant_key, scope_key, include_tree, state)
+                repositories = _repositories()
+                root = repositories.node.get_root(own, int(workspace.id), tenant_key)
+                seeded = set()
+                files = _normalized_seed_files(workspace_seed)
+                if root is None:
+                    # Validate the complete tree before creating even the root. An
+                    # in-memory repository cannot roll back a partial seed.
+                    _plan_seed_additions(files)
+                    root = get_or_create_root(own, workspace.id)
+                else:
+                    # Reopening a durable tree must not undo an rm or mv. Consult
+                    # the committed seed manifest, even if the host row is stale.
+                    stored = repositories.workspace.get_workspace(own, int(workspace.id), tenant_key)
+                    metadata = getattr(stored, "metadata_json", None) or {}
+                    if metadata.get("virtual_workspace_ready"):
+                        seeded.update(metadata.get("virtual_workspace_files") or ())
+                    files = {path: content for path, content in files.items() if path not in seeded}
+                    if files:
+                        existing = repositories.node.list_workspace_nodes(own, int(workspace.id), tenant_key)
+                        _plan_seed_additions(files, existing=existing)
                 get_or_create_child_dir(own, workspace.id, root.id, "workspace")
 
-                for path, content in workspace_seed.workspace_files.items():
+                for path, content in files.items():
                     seed_workspace_file(
                         own,
                         workspace.id,
@@ -221,6 +286,7 @@ def ensure_virtual_workspace(
                     scope_key=scope_key,
                     persistence_binding=persistence_binding,
                     include_tree=include_tree,
+                    previously_seeded=seeded,
                 )
     finally:
         set_active_workspace_tenant(None)
@@ -231,16 +297,28 @@ def _use_live_mirror(
     db: Session, workspace: Any, *, tenant_key: str, scope_key: str, include_tree: bool
 ) -> dict[str, Any] | None:
     """The workspace's state if its mirror is live in the state store, else None."""
-    # Only whether the mirror is still there matters here, not its contents.
+    # Durable profiles verify the commit identity even on a cache hit.
     mirror = peek_workspace(workspace.id, tenant_key=tenant_key, scope_key=scope_key)
-    cached = get_cached_workspace_state(scope_key, workspace.id)
-    if mirror and not cached and getattr(mirror, "session_id", None) is not None:
+    if mirror is not None and synchronous_writes():
+        mirror = validate_live_snapshot(db, workspace, mirror)
+    elif mirror is not None and durable_background():
+        from iruka_vfs.mirror.background import validate_background
+
+        mirror = validate_background(db, mirror.ref, mirror)
+    return _live_state(db, workspace, tenant_key, scope_key, include_tree, mirror)
+
+
+def _live_state(db, workspace, tenant_key, scope_key, include_tree, mirror):
+    cached = get_cached_workspace_state(scope_key, workspace.id, tenant_key=tenant_key)
+    if mirror and getattr(mirror, "session_id", None) is not None and (
+        not cached or cached.get("session_id") != mirror.session_id
+    ):
         # The mirror is live in the state store but this process has not seen it: another
         # process created it, or this one restarted. The store is the source of truth and
         # may hold changes the repository does not have yet, so use it as it is. Building
         # a new mirror from the repository here would overwrite those changes.
         cached = {"workspace_id": workspace.id, "session_id": int(mirror.session_id)}
-        set_cached_workspace_state(scope_key, workspace.id, cached)
+        set_cached_workspace_state(scope_key, workspace.id, cached, tenant_key=tenant_key)
     if not (cached and mirror):
         return None
     if include_tree:
@@ -315,6 +393,7 @@ def _finalize_workspace_bootstrap(
     scope_key: str,
     persistence_binding: str,
     include_tree: bool,
+    previously_seeded: set[str] | None = None,
 ) -> dict[str, Any]:
     """Write the metadata and the shell session, commit, and only then publish the mirror.
 
@@ -322,19 +401,19 @@ def _finalize_workspace_bootstrap(
     to. A crash between the commit and the publish leaves rows without a mirror, which the
     next ensure() builds from them. The other order would leave a mirror without rows.
     """
-    metadata = dict(workspace.metadata_json or {})
+    stored = _repositories().workspace.get_workspace(own, int(workspace.id), tenant_key)
+    metadata = dict((stored or workspace).metadata_json or {})
+    metadata.update(workspace_seed.metadata)
     metadata["tenant_id"] = tenant_key
     metadata["virtual_writable_roots"] = [VFS_ROOT]
     metadata["virtual_readonly_roots"] = []
     metadata.pop("virtual_access_mode", None)  # modes are gone; drop what an older version stored
-    metadata["virtual_workspace_files"] = sorted(
-        normalize_workspace_path(path, require_file=True) for path in workspace_seed.workspace_files
-    )
+    seed_paths = {normalize_workspace_path(path, require_file=True) for path in workspace_seed.workspace_files}
+    metadata["virtual_workspace_files"] = sorted(seed_paths.union(previously_seeded or ()))
     if persistence_binding:
         metadata[VIRTUAL_PERSISTENCE_BINDING_KEY] = persistence_binding
     metadata["virtual_workspace_ready"] = True
-    metadata.update(workspace_seed.metadata)
-    if workspace.metadata_json != metadata or str(getattr(workspace, "tenant_id", "") or "") != tenant_key:
+    if stored is None or stored.metadata_json != metadata or str(getattr(stored, "tenant_id", "") or "") != tenant_key:
         _repositories().workspace.update_workspace_metadata(
             own,
             workspace_id=int(workspace.id),
@@ -345,6 +424,9 @@ def _finalize_workspace_bootstrap(
     session = get_or_create_session(own, workspace.id)
     mirror = build_workspace_mirror(own, workspace, session=session)
     mirror.scope_key = scope_key
+    if synchronous_writes() or durable_background():
+        stamp_rebuilt_tree(own, session, mirror)
+        _keep_bootstrap_lock(int(workspace.id), tenant_key, scope_key)
     session_id = int(session.id)
     _commit_setup(own, db)
     _set_loaded_value(workspace, "metadata_json", dict(metadata))
@@ -356,7 +438,7 @@ def _finalize_workspace_bootstrap(
         "workspace_id": workspace.id,
         "session_id": session_id,
     }
-    set_cached_workspace_state(scope_key, workspace.id, snapshot)
+    set_cached_workspace_state(scope_key, workspace.id, snapshot, tenant_key=tenant_key)
     if include_tree:
         snapshot["tree"] = render_virtual_tree(own, workspace.id)
     return snapshot
@@ -373,14 +455,30 @@ class PlannedBootstrapNode:
 
 def plan_workspace_snapshot(workspace_seed: WorkspaceSeed) -> list[PlannedBootstrapNode]:
     """Return every node the seed implies, parents before children."""
+    nodes = _plan_seed_additions(_normalized_seed_files(workspace_seed))
+    return sorted(nodes, key=lambda item: (_planned_path_depth(item.path), item.path))
+
+
+def _normalized_seed_files(workspace_seed: WorkspaceSeed) -> dict[str, str]:
+    files = {}
+    for path, content in workspace_seed.workspace_files.items():
+        normalized = normalize_workspace_path(path, require_file=True)
+        if normalized in files:
+            raise ValueError(f"duplicate workspace seed path: {normalized}")
+        files[normalized] = str(content)
+    return files
+
+
+def _plan_seed_additions(files: dict[str, str], *, existing=()) -> list[PlannedBootstrapNode]:
+    """Check the proposed additions against the tree that will actually be retained."""
+    from iruka_vfs.limits import check_file_size, check_initial_workspace_size
+
     nodes: dict[str, PlannedBootstrapNode] = {
         "/": PlannedBootstrapNode(parent_path=None, path="/", name="", node_type="dir", content_text=""),
     }
     _plan_dir_node(nodes, VFS_ROOT)
-    for raw_path, content in workspace_seed.workspace_files.items():
-        normalized = normalize_workspace_path(raw_path, require_file=True)
-        existing = nodes.get(normalized)
-        if existing is not None and existing.node_type == "dir":
+    for normalized, content in files.items():
+        if normalized in nodes:
             raise ValueError(f"workspace path exists as directory: {normalized}")
         parent_path, _, name = normalized.rpartition("/")
         _plan_dir_node(nodes, parent_path or "/")
@@ -389,9 +487,27 @@ def plan_workspace_snapshot(workspace_seed: WorkspaceSeed) -> list[PlannedBootst
             path=normalized,
             name=name,
             node_type="file",
-            content_text=str(content),
+            content_text=content,
         )
-    return sorted(nodes.values(), key=lambda item: (_planned_path_depth(item.path), item.path))
+    # Parents were inserted first. Follow only seed paths through the committed
+    # tree, counting shared directories once and keeping files the host changed.
+    by_parent = {(node.parent_id, node.name): node for node in existing}
+    retained_ids: dict[str | None, int | None] = {None: None}
+    additions = []
+    for node in nodes.values():
+        if node.parent_path in retained_ids:
+            retained = by_parent.get((retained_ids[node.parent_path], node.name))
+            if retained is not None:
+                if retained.node_type != node.node_type:
+                    kind = "directory" if retained.node_type == "dir" else "file"
+                    raise ValueError(f"workspace path exists as {kind}: {node.path}")
+                retained_ids[node.path] = retained.id
+                continue
+        if node.node_type == "file":
+            check_file_size(node.path, node.content_text)
+        additions.append(node)
+    check_initial_workspace_size(additions, existing=existing)
+    return additions
 
 
 def _plan_dir_node(nodes: dict[str, PlannedBootstrapNode], path: str) -> None:
@@ -492,7 +608,7 @@ def bootstrap_workspace_snapshot(
     scope_key = workspace_scope_for_db(db)
     persistence_binding = _assert_workspace_persistence_binding(db, workspace)
     _ensure_checkpoint_worker_for_db(db)
-    register_runtime_seed(int(workspace.id), tenant_key, workspace_seed)
+    register_runtime_seed(int(workspace.id), tenant_key, workspace_seed, scope_key=scope_key)
     set_active_workspace_tenant(tenant_key)
     set_active_workspace_scope(scope_key)
     try:
@@ -501,8 +617,12 @@ def bootstrap_workspace_snapshot(
                 return True
             return _repositories().node.get_root(session, int(workspace.id), tenant_key) is not None
 
-        if not has_nodes(db):
+        # The caller's session may autoflush pending host edits on a query.
+        # Inspect repository rows only on the setup connection.
+        if peek_workspace(workspace.id, tenant_key=tenant_key, scope_key=scope_key) is None:
             with _workspace_bootstrap_lock(int(workspace.id), tenant_key, scope_key), _setup_session(db) as own:
+                if synchronous_writes() or durable_background():
+                    lock_committed_session(own, int(workspace.id), tenant_key, rebuilding=True)
                 _require_committed_workspace(own, db, workspace, tenant_key)
                 if not has_nodes(own):  # nobody built it while this caller waited for the lock
                     _bulk_insert_bootstrap_nodes(
@@ -543,62 +663,81 @@ def refresh_virtual_workspace(
     include_tree: bool = True,
     tenant_id: str | None = None,
 ) -> dict[str, Any]:
+    """Replace live state with a committed snapshot, keeping the old copy if rebuilding fails."""
+    from iruka_vfs.errors import IncompleteWorkspaceSnapshot
+    from iruka_vfs.mirror.checkpoint import _clear_checkpoint_failure_state
+    from iruka_vfs.mirror.mutation import _drop_stale_copy
+
     tenant_key = assert_workspace_tenant(workspace, tenant_id)
     scope_key = workspace_scope_for_db(db)
+    workspace_id = int(workspace.id)
     persistence_binding = _assert_workspace_persistence_binding(db, workspace)
     _ensure_checkpoint_worker_for_db(db)
-    register_runtime_seed(int(workspace.id), tenant_key, workspace_seed)
     set_active_workspace_tenant(tenant_key)
     set_active_workspace_scope(scope_key)
     try:
-        current_mirror = get_workspace_mirror(
-            int(workspace.id),
-            tenant_key=tenant_key,
-            scope_key=scope_key,
-        )
-        session = _repositories().session.get_active_session(db, int(workspace.id), tenant_key)
-        if session is None:
-            delete_workspace_mirror(
-                int(workspace.id),
-                tenant_id=tenant_key,
-                scope_key=scope_key,
-            )
-            clear_cached_workspace_state(scope_key, int(workspace.id))
-            # Rows first, mirror second, as in ensure(): the session row is committed on a
-            # connection of our own before a mirror names it.
+        with _workspace_bootstrap_lock(workspace_id, tenant_key, scope_key):
+            store, ref, _ = _bootstrap_ref_key(workspace_id, tenant_key, scope_key)
+            _drop_stale_copy(store, ref)
+            if synchronous_writes():
+                state = store.peek_workspace(workspace_id, tenant_key=tenant_key, scope_key=scope_key)
+                if state is not None:
+                    require_clean(state.dirty)
+            try:
+                current = store.load_workspace_mirror(ref)
+            except IncompleteWorkspaceSnapshot:
+                if not (synchronous_writes() or durable_background()):
+                    raise
+                current = None
+            # A request may have cached old rows or made changes it will roll
+            # back. Only the setup session supplies the replacement, including
+            # a new shell session when the previous one no longer exists.
             with _setup_session(db) as own:
+                if synchronous_writes() or durable_background():
+                    lock_committed_session(own, workspace_id, tenant_key, rebuilding=True)
+                elif current is not None and current.pending_checkpoint_id:
+                    # Losing the Redis lease does not stop a SQL COMMIT. Wait
+                    # for its outcome before reading *any* replacement rows,
+                    # or refresh could publish a clean pre-commit snapshot.
+                    lock_session = getattr(_repositories().session, "lock_checkpoint_session", None)
+                    if lock_session is None:
+                        raise RuntimeError("cannot refresh a pending checkpoint without its session repository")
+                    lock_session(own, workspace_id, tenant_key)
+                    _keep_bootstrap_lock(workspace_id, tenant_key, scope_key)
                 _require_committed_workspace(own, db, workspace, tenant_key)
-                session = get_or_create_session(own, int(workspace.id))
+                session = get_or_create_repository_session(own, workspace_id, tenant_key)
                 mirror = build_workspace_mirror(own, workspace, session=session)
                 mirror.scope_key = scope_key
-                session = SimpleNamespace(id=int(session.id))
+                if persistence_binding:
+                    mirror.workspace_metadata[VIRTUAL_PERSISTENCE_BINDING_KEY] = persistence_binding
+                replace = current is None or _refresh_signature(current) != _refresh_signature(mirror)
+                if synchronous_writes() and (replace or needs_upgrade(session)):
+                    stamp_rebuilt_tree(own, session, mirror)
+                    replace = True
+                elif durable_background():
+                    replace = replace or current.history_in_sql or current.file_history != mirror.file_history
+                    if replace and not mirror.background_id:
+                        stamp_rebuilt_tree(own, session, mirror)
+                _keep_bootstrap_lock(workspace_id, tenant_key, scope_key)
                 _commit_setup(own, db)
-            set_workspace_mirror(mirror)
-        else:
-            mirror = build_workspace_mirror(db, workspace, session=session)
-            if current_mirror is None or _refresh_signature(current_mirror) != _refresh_signature(mirror):
-                delete_workspace_mirror(
-                    int(workspace.id),
-                    tenant_id=tenant_key,
-                    scope_key=scope_key,
-                )
-                clear_cached_workspace_state(scope_key, int(workspace.id))
-                set_workspace_mirror(mirror)
-            else:
-                mirror = current_mirror
 
-        metadata = dict(mirror.workspace_metadata or {})
-        if persistence_binding:
-            metadata[VIRTUAL_PERSISTENCE_BINDING_KEY] = persistence_binding
-        mirror.workspace_metadata = metadata
-        snapshot = {
-            "workspace_id": int(workspace.id),
-            "session_id": int(session.id),
-        }
-        set_cached_workspace_state(scope_key, int(workspace.id), snapshot)
-        if include_tree:
-            snapshot["tree"] = render_virtual_tree(db, int(workspace.id))
-        return snapshot
+            if replace:
+                # A replacement also replaces Redis history, which is kept
+                # separately from the file tree. Never delete the live copy
+                # first: a failed rebuild or lost lease must leave it readable.
+                mirror.history_dirty = True
+                _keep_bootstrap_lock(workspace_id, tenant_key, scope_key)
+                set_workspace_mirror(mirror)
+                store.clear_error_payload(ref)
+                if not mirror.background_id:
+                    store.clear_checkpoint_schedule(ref)
+                _clear_checkpoint_failure_state(ref)
+            register_runtime_seed(workspace_id, tenant_key, workspace_seed, scope_key=scope_key)
+            snapshot = {"workspace_id": workspace_id, "session_id": int(mirror.session_id)}
+            set_cached_workspace_state(scope_key, workspace_id, snapshot, tenant_key=tenant_key)
+            if include_tree:
+                snapshot["tree"] = render_virtual_tree(db, workspace_id)
+            return snapshot
     finally:
         set_active_workspace_tenant(None)
         set_active_workspace_scope(None)
@@ -612,6 +751,8 @@ def _refresh_signature(mirror) -> dict[str, Any]:
     payload.pop("revision", None)
     payload.pop("checkpoint_revision", None)
     payload.pop("next_temp_id", None)
+    payload.pop("content_bytes", None)
+    payload.pop("requires_node_delta", None)
     return payload
 
 def normalize_workspace_path(raw_path: str, *, require_file: bool = False) -> str:

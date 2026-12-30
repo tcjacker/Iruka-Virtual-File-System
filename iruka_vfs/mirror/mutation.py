@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import TypeVar
 
 from iruka_vfs.change_events import dispatch_pending_changes
+from iruka_vfs.mirror.durability import durable_background, execute_synchronously, staging, synchronous_writes
 from iruka_vfs.models import WorkspaceMirror
 from iruka_vfs.service_ops.state import get_workspace_state_store
 
@@ -68,6 +69,16 @@ def _renew_before_write(lock, workspace_id: int) -> None:
             f"workspace lock expired before the change to workspace {workspace_id} could be stored; "
             "nothing was written. Raise VFS_REDIS_LOCK_TIMEOUT_SECONDS if operations legitimately take this long"
         )
+
+
+def held_workspace_lock(workspace_ref):
+    key = (workspace_ref.tenant_key, int(workspace_ref.workspace_id), workspace_ref.scope_key)
+    return _HELD_WORKSPACE_LOCKS.get().get(key)
+
+
+def renew_held_lock_before_write(workspace_ref) -> None:
+    """Verify the lease of a command that publishes its own metadata."""
+    _renew_before_write(held_workspace_lock(workspace_ref), workspace_ref.workspace_id)
 
 
 def _pin_mirror(store, workspace_ref, mirror):
@@ -143,35 +154,39 @@ def mutate_workspace_mirror(
         lock = store.workspace_lock(workspace_ref=workspace_ref)
         if not lock.acquire(blocking=True):
             raise TimeoutError(f"failed to acquire workspace lock: {workspace_id}")
-        _drop_stale_copy(store, workspace_ref)
     try:
+        if needs_lock:
+            _drop_stale_copy(store, workspace_ref)
         current = store.load_workspace_mirror(workspace_ref)
         if current is None:
             return None
-        pin_token = _pin_mirror(store, workspace_ref, current)
-        with current.lock:
+        with mark_workspace_lock_held(workspace_ref, lock, current), current.lock:
+            if staging(current):
+                # Only the outer operation can publish or dispatch events.
+                # Keep temporary ids valid until the last command has run.
+                result, _ = mutate(current)
+                return result
+            if synchronous_writes() or durable_background():
+                from iruka_vfs.errors import WorkspaceDurabilityError
+
+                raise WorkspaceDurabilityError("durable mutation requires a private workspace transaction")
             try:
                 result, changed = mutate(current)
+                if changed:
+                    # A stale lease must not overwrite a newer writer's changes.
+                    renew_held_lock_before_write(workspace_ref)
+                    store_metadata = getattr(store, "set_workspace_metadata", None) if metadata_only else None
+                    (store_metadata or store.set_workspace_mirror)(current)
             except BaseException:
                 current.pending_events.clear()
-                # ``current`` may hold half of the change. Make later reads under this lock
-                # fetch the stored mirror again instead of reusing it.
-                invalidate = getattr(store, "invalidate_pinned_mirror", None)
-                if invalidate is not None:
-                    invalidate(workspace_ref)
+                _drop_stale_copy(store, workspace_ref)
                 raise
             if changed:
-                # Renewing also proves the lock is still ours. Without it, a write made
-                # after the lock expired could overwrite another caller's change.
-                _renew_before_write(lock if lock is not None else _HELD_WORKSPACE_LOCKS.get().get(ref_key), workspace_id)
-                store_metadata = getattr(store, "set_workspace_metadata", None) if metadata_only else None
-                (store_metadata or store.set_workspace_mirror)(current)
                 dispatch_pending_changes(current)
             else:
                 current.pending_events.clear()
             return result
     finally:
-        _unpin_mirror(store, locals().get("pin_token"))
         if lock is not None:
             release_workspace_lock(lock, workspace_id)
 
@@ -182,6 +197,7 @@ def execute_workspace_mirror_transaction(
     tenant_key: str | None = None,
     scope_key: str | None = None,
     execute: Callable[[WorkspaceMirror, object], T],
+    db=None,
 ) -> T | None:
     store = get_workspace_state_store()
     workspace_ref = _resolve_workspace_ref(store, workspace_id, tenant_key=tenant_key, scope_key=scope_key)
@@ -194,13 +210,20 @@ def execute_workspace_mirror_transaction(
         lock = store.workspace_lock(workspace_ref=workspace_ref)
         if not lock.acquire(blocking=True):
             raise TimeoutError(f"failed to acquire workspace lock: {workspace_id}")
-        _drop_stale_copy(store, workspace_ref)
     try:
+        if needs_lock:
+            _drop_stale_copy(store, workspace_ref)
         current = store.load_workspace_mirror(workspace_ref)
         if current is None:
             return None
         with mark_workspace_lock_held(workspace_ref, lock, current):
-            return execute(current, workspace_ref)
+            try:
+                if (synchronous_writes() or durable_background()) and not staging(current):
+                    return execute_synchronously(db, store, current, workspace_ref, execute)
+                return execute(current, workspace_ref)
+            except BaseException:
+                _drop_stale_copy(store, workspace_ref)
+                raise
     finally:
         if lock is not None:
             release_workspace_lock(lock, workspace_id)

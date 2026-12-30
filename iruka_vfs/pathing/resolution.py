@@ -5,13 +5,18 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from iruka_vfs.dependency_resolution import resolve_vfs_repositories
+from iruka_vfs.dependency_resolution import resolve_repository_backend, resolve_vfs_repositories
 
 
 def _node_model():
     from iruka_vfs.dependencies import get_vfs_dependencies
 
     return get_vfs_dependencies().VirtualFileNode
+
+
+def ends_in_dot_or_dotdot(path: str) -> bool:
+    """Check the last component before resolution erases '.' and '..'."""
+    return path.rstrip("/").rsplit("/", 1)[-1] in {".", ".."}
 
 
 def resolve_parent_for_create(
@@ -21,11 +26,10 @@ def resolve_parent_for_create(
     raw_path: str,
 ) -> tuple[Any | None, str]:
 
-    cleaned = raw_path.rstrip("/")
-    if not cleaned:
-        return None, ""
-    parent_path, _, leaf = cleaned.rpartition("/")
-    if not leaf:
+    # A trailing slash requires a directory. Only callers creating directories
+    # may strip it: otherwise a failed lookup of "file/" can overwrite "file".
+    parent_path, _, leaf = raw_path.rpartition("/")
+    if leaf in {"", ".", ".."}:
         return None, ""
     if not parent_path:
         base = "/" if raw_path.startswith("/") else "."
@@ -39,29 +43,31 @@ def resolve_parent_for_create(
 
 def resolve_path(db: Session, workspace_id: int, cwd_node_id: int, path: str) -> Any | None:
     from iruka_vfs.mirror.context import effective_tenant_key
+    from iruka_vfs.mirror.indexing import mirror_node_path_locked
     from iruka_vfs.mirror.serialization import get_workspace_mirror
     from iruka_vfs.runtime.filesystem import get_or_create_root, must_get_node
-    from iruka_vfs.service_ops.state import workspace_state_uses_redis
 
+    if not path:
+        return None
+    parts = [item for item in path.split("/") if item]
+    # "a/" walks through a directory just like "a/.". Neither may resolve
+    # to a regular file, even when the next step would go back up via "..".
+    if path.endswith("/"):
+        parts.append(".")
     tenant_key = effective_tenant_key()
-    mirror = None if workspace_state_uses_redis() else get_workspace_mirror(workspace_id, tenant_key=tenant_key)
-    if mirror is None:
-        mirror = get_workspace_mirror(workspace_id, tenant_key=tenant_key)
+    mirror = get_workspace_mirror(workspace_id, tenant_key=tenant_key)
     if mirror:
         with mirror.lock:
-            if not path:
-                return None
-            if path == "/":
-                return mirror.nodes.get(mirror.root_id)
-            if path.startswith("/"):
-                current = mirror.nodes.get(mirror.root_id)
-                parts = [item for item in path.split("/") if item]
-            else:
-                current = mirror.nodes.get(cwd_node_id)
-                parts = [item for item in path.split("/") if item]
+            current = mirror.nodes.get(mirror.root_id if path.startswith("/") else cwd_node_id)
             if not current:
                 return None
+            # Check components in order (including "file/.." and missing/..)
+            # but use the existing absolute path index instead of scanning
+            # every sibling of each directory on the way.
+            prefix = None
             for part in parts:
+                if current.node_type != "dir":
+                    return None
                 if part == ".":
                     continue
                 if part == "..":
@@ -71,40 +77,36 @@ def resolve_path(db: Session, workspace_id: int, cwd_node_id: int, path: str) ->
                     if not parent:
                         return None
                     current = parent
+                    prefix = None
                     continue
-                child = next(
-                    (
-                        mirror.nodes[child_id]
-                        for child_id in mirror.children_by_parent.get(int(current.id), [])
-                        if mirror.nodes[child_id].name == part
-                    ),
-                    None,
-                )
-                if not child:
+                if prefix is None:
+                    prefix = mirror_node_path_locked(mirror, current).rstrip("/")
+                prefix = f"{prefix}/{part}"
+                child_id = mirror.path_to_id.get(prefix)
+                child = mirror.nodes.get(child_id) if child_id is not None else None
+                if child is None or child.parent_id != current.id or child.name != part:
                     return None
                 current = child
             return current
-    if not path:
-        return None
-    if path == "/":
-        return get_or_create_root(db, workspace_id)
-
     if path.startswith("/"):
         current = get_or_create_root(db, workspace_id)
-        parts = [item for item in path.split("/") if item]
     else:
         current = must_get_node(db, cwd_node_id)
-        parts = [item for item in path.split("/") if item]
 
     repositories = resolve_vfs_repositories()
+    # In-memory profiles may receive a host Session. Its SQL tables do not
+    # hold the files, even while seeding before the mirror exists.
+    use_repository = db is None or resolve_repository_backend() == "memory"
 
     for part in parts:
+        if current.node_type != "dir":
+            return None
         if part == ".":
             continue
         if part == "..":
             if current.parent_id is None:
                 continue
-            if db is None:
+            if use_repository:
                 parent = repositories.node.get_node(db, int(current.parent_id), tenant_key)
             else:
                 node_model = _node_model()
@@ -119,7 +121,7 @@ def resolve_path(db: Session, workspace_id: int, cwd_node_id: int, path: str) ->
             current = parent
             continue
 
-        if db is None:
+        if use_repository:
             child = repositories.node.get_child(
                 db,
                 tenant_key=tenant_key,

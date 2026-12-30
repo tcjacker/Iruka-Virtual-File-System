@@ -6,7 +6,7 @@ from typing import Any
 def list_dead_letter_workspaces() -> list[dict[str, Any]]:
     """Workspaces whose background checkpoint gave up after repeated failures.
 
-    Their changes are still in the live mirror and are not in the repository. Each
+    Their changes are in the live mirror. A SQL commit may be awaiting confirmation. Each
     entry carries the workspace id, tenant, database scope, failure count, the reason,
     the last error and how often the worker has retried it since. The worker retries
     every ``VFS_CHECKPOINT_DEAD_LETTER_RETRY_SECONDS``; an entry disappears once saved.
@@ -47,7 +47,7 @@ def retry_dead_letter_workspace(
     only needed when the same workspace id is dead-lettered under several databases;
     take it from ``list_dead_letter_workspaces()``.
     """
-    from iruka_vfs.mirror.checkpoint import run_checkpoint_cycle
+    from iruka_vfs.service_ops.file_api import flush_workspace
     from iruka_vfs.service_ops.state import get_workspace_state_store
 
     store = get_workspace_state_store()
@@ -66,10 +66,11 @@ def retry_dead_letter_workspace(
         )
     workspace_ref = matches[0]
     store.clear_error_payload(workspace_ref)
-    ok, has_more_dirty = run_checkpoint_cycle(workspace_ref)
-    # A large workspace is written in batches; keep going while each batch succeeds.
-    while ok and has_more_dirty:
-        ok, has_more_dirty = run_checkpoint_cycle(workspace_ref)
+    # Apply the same SQL generation checks as an explicit handle flush.
+    # A restored retry list can point at an older Redis snapshot.
+    ok = flush_workspace(
+        workspace_ref.workspace_id, tenant_id=workspace_ref.tenant_key, scope_key=workspace_ref.scope_key,
+    )
     result: dict[str, Any] = {
         "operation": "retry_dead_letter",
         "workspace_id": int(workspace_ref.workspace_id),

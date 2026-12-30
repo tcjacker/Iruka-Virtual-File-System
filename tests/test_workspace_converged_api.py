@@ -375,7 +375,7 @@ class CloseTest(ConvergedApiTestBase):
             self.assertEqual(self._owned(state.sessions, 991), [])
             self.assertEqual(state.command_logs, {})
             self.assertNotIn(("test-tenant", 991), state.workspaces)
-            self.assertNotIn(("test-tenant", 991), runtime_state.runtime_seeds)
+            self.assertFalse(any(key[-2:] == ("test-tenant", 991) for key in runtime_state.runtime_seeds))
             self.assertFalse(any(":workspace:991" in key for key in runtime_state.local_workspace_mirrors))
             self.assertFalse(any(key[1] == 991 for key in runtime_state.local_workspace_indexes))
             self.assertFalse(any(":workspace:991" in key for key in runtime_state.local_workspace_locks))
@@ -588,10 +588,11 @@ class LimitsTest(ConvergedApiTestBase):
 
     def test_checkpoint_failures_are_logged(self) -> None:
         from iruka_vfs.service_ops.state import get_workspace_state_store
+        from tests.support import without_background_checkpoints
 
         handle = self._handle(1013)
-        with self.SessionLocal() as db:
-            handle.ensure(db, include_tree=False)
+        with without_background_checkpoints(self.SessionLocal), self.SessionLocal() as db:
+            handle.write(db, "pending", "unsaved")
             workspace_ref = get_workspace_state_store().workspace_ref(workspace_id=1013, tenant_key="test-tenant")
             with self.assertLogs("iruka_vfs.mirror.checkpoint", level="WARNING") as captured:
                 dead = False

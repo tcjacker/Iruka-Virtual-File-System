@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from iruka_vfs.configuration import RuntimeProfile
+from iruka_vfs.configuration import Durability, RuntimeProfile
 from iruka_vfs.dependencies import VFSDependencies
 from iruka_vfs.sqlalchemy_models import (
     AgentWorkspace as DefaultAgentWorkspace,
@@ -28,6 +28,7 @@ def build_profile_dependencies(
     workspace_state_store: Any | None = None,
     repository_backend: str | None = None,
     workspace_state_backend: str | None = None,
+    durability: Durability = "background",
 ) -> VFSDependencies:
     return VFSDependencies(
         settings=settings,
@@ -41,6 +42,7 @@ def build_profile_dependencies(
         runtime_profile=runtime_profile,
         repository_backend=repository_backend,
         workspace_state_backend=workspace_state_backend,
+        durability=durability,
     )
 
 
@@ -52,6 +54,7 @@ def build_profile_persistent_dependencies(
     workspace_state_store: Any | None = None,
     repository_backend: str | None = None,
     workspace_state_backend: str | None = None,
+    durability: Durability = "background",
 ) -> VFSDependencies:
     return build_profile_dependencies(
         settings=settings,
@@ -61,4 +64,5 @@ def build_profile_persistent_dependencies(
         workspace_state_store=workspace_state_store,
         repository_backend=repository_backend,
         workspace_state_backend=workspace_state_backend,
+        durability=durability,
     )

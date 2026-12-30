@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import posixpath
 from datetime import datetime
 from pathlib import PurePosixPath
 
@@ -96,11 +97,12 @@ def exec_mkdir(db: Session, session, args: list[str]) -> VirtualCommandResult:
     created: list[str] = []
     existing: list[str] = []
     for raw_path in targets:
-        resolved_target = (
-            normalize_virtual_path(db, session, raw_path)
-            if parents
-            else resolve_target_path_for_write(db, session, raw_path)
-        )
+        target = raw_path.rstrip("/") or raw_path
+        if parents:
+            absolute = normalize_virtual_path(db, session, target)
+            resolved_target = posixpath.normpath("/" + absolute.lstrip("/")) if absolute else None
+        else:
+            resolved_target = resolve_target_path_for_write(db, session, target)
         if not resolved_target:
             return VirtualCommandResult("", f"mkdir: cannot create directory '{raw_path}': invalid path", 1, {})
         allowed, deny_reason = allow_write_path(db, session, resolved_target)
@@ -108,7 +110,7 @@ def exec_mkdir(db: Session, session, args: list[str]) -> VirtualCommandResult:
             reason = deny_reason or f"path is read-only ({resolved_target})"
             return VirtualCommandResult("", f"mkdir: {reason}", 1, {"path": resolved_target})
 
-        node = resolve_path(db, session.workspace_id, session.cwd_node_id, raw_path)
+        node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
         if node:
             if node.node_type != "dir":
                 return VirtualCommandResult("", f"mkdir: cannot create directory '{raw_path}': File exists", 1, {})
@@ -123,7 +125,7 @@ def exec_mkdir(db: Session, session, args: list[str]) -> VirtualCommandResult:
             except ValueError as exc:
                 return VirtualCommandResult("", str(exc), 1, {"path": resolved_target})
         else:
-            parent, name = resolve_parent_for_create(db, session.workspace_id, session.cwd_node_id, raw_path)
+            parent, name = resolve_parent_for_create(db, session.workspace_id, session.cwd_node_id, target)
             if not parent or not name:
                 return VirtualCommandResult("", f"mkdir: cannot create directory '{raw_path}': No such file or directory", 1, {})
             dir_node = get_or_create_child_dir(db, session.workspace_id, int(parent.id), name)
@@ -178,7 +180,6 @@ def cp_single(db: Session, session, args: list[str]) -> VirtualCommandResult:
     from iruka_vfs.pathing.resolution import node_path, resolve_parent_for_create, resolve_path
     from iruka_vfs.runtime.filesystem import get_or_create_child_file
     from iruka_vfs.service_ops.file_api import allow_write_path, detect_ambiguous_create_target, format_ambiguous_create_target_message, resolve_target_path_for_write
-    from iruka_vfs.write_conflicts import build_overwrite_conflict, format_overwrite_conflict_message
 
     if len(args) != 2:
         return VirtualCommandResult("", "cp: require <source> <target>", 1, {})
@@ -187,13 +188,17 @@ def cp_single(db: Session, session, args: list[str]) -> VirtualCommandResult:
     if not source_node or source_node.node_type != "file":
         return VirtualCommandResult("", format_missing_path_error("cp", source, db=db, session=session), 1, {})
     target_node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
+    if target_node and target_node.node_type == "dir":
+        target = f"{node_path(db, target_node).rstrip('/')}/{source_node.name}"
+        target_node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
     if target_node:
-        if target_node.node_type == "dir":
-            target = f"{node_path(db, target_node).rstrip('/')}/{source_node.name}"
-            target_node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
-        else:
-            conflict = build_overwrite_conflict(node_path(db, target_node), source="redirect")
-            return VirtualCommandResult("", format_overwrite_conflict_message(node_path(db, target_node), source="redirect"), 1, conflict)
+        existing = node_path(db, target_node)
+        return VirtualCommandResult(
+            "",
+            f"cp: {existing} already exists. Choose another destination.",
+            1,
+            {"path": existing, "conflict": True, "reason": "already_exists"},
+        )
     resolved_target = resolve_target_path_for_write(db, session, target, node=target_node)
     if not resolved_target:
         return VirtualCommandResult("", f"cp: cannot create '{target}': invalid parent path", 1, {})
@@ -202,7 +207,7 @@ def cp_single(db: Session, session, args: list[str]) -> VirtualCommandResult:
         return VirtualCommandResult("", f"cp: {deny_reason}", 1, {"path": resolved_target})
     conflict = detect_ambiguous_create_target(db, session, target, node=target_node)
     if conflict is not None:
-        return VirtualCommandResult("", format_ambiguous_create_target_message(conflict, source="redirect"), 1, conflict)
+        return VirtualCommandResult("", format_ambiguous_create_target_message(conflict, source="cp"), 1, conflict)
     parent, name = resolve_parent_for_create(db, session.workspace_id, session.cwd_node_id, target)
     if not parent or not name:
         return VirtualCommandResult("", f"cp: cannot create '{target}': invalid parent path", 1, {})
@@ -225,13 +230,15 @@ def mv_single(db: Session, session, args: list[str], *, no_clobber: bool = False
     """Move or rename one file or one directory (with everything in it); an existing file is replaced."""
     from iruka_vfs.cache.ops import get_node_content
     from iruka_vfs.integrations.agent.path_guidance import format_missing_path_error
-    from iruka_vfs.pathing.resolution import node_path, resolve_parent_for_create, resolve_path
+    from iruka_vfs.pathing.resolution import ends_in_dot_or_dotdot, node_path, resolve_parent_for_create, resolve_path
     from iruka_vfs.runtime.filesystem import delete_node, move_node, write_file
     from iruka_vfs.service_ops.file_api import allow_write_path, resolve_target_path_for_write
 
     if len(args) != 2:
         return VirtualCommandResult("", "mv: require <source> <target>", 1, {})
     source, target = args
+    if ends_in_dot_or_dotdot(source):
+        return VirtualCommandResult("", f"mv: refusing to move '.' or '..': {source}", 1, {})
     source_node = resolve_path(db, session.workspace_id, session.cwd_node_id, source)
     if not source_node:
         return VirtualCommandResult("", format_missing_path_error("mv", source, db=db, session=session), 1, {})
@@ -242,7 +249,8 @@ def mv_single(db: Session, session, args: list[str], *, no_clobber: bool = False
     allowed, deny_reason = allow_write_path(db, session, source_path)
     if not allowed:
         return VirtualCommandResult("", f"mv: {deny_reason}", 1, {"path": source_path})
-    target = target.rstrip("/") or target
+    if is_dir:
+        target = target.rstrip("/") or target
     target_node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
     if target_node and target_node.node_type == "dir":
         target = f"{node_path(db, target_node).rstrip('/')}/{source_node.name}"

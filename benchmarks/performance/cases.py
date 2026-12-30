@@ -118,6 +118,11 @@ PARITY_CASES = (
     # listing and finding
     ParityCase("ls", "ls"),
     ParityCase("ls_directory", "ls docs"),
+    ParityCase("command_ls", "command ls"),
+    ParityCase("command_ls_directory", "command ls docs"),
+    ParityCase("command_ls_hidden", "command ls -a docs"),
+    ParityCase("command_ls_indicators", "command ls -pr"),
+    ParityCase("command_ls_operands", "command ls -d src docs README.md"),
     ParityCase("ls_long", "ls -l docs", by_design="type, size, version and time instead of owner and permissions"),
     ParityCase("ls_missing", "ls nowhere"),
     ParityCase("find_files", "find docs -type f"),
@@ -133,6 +138,11 @@ PARITY_CASES = (
     ParityCase("grep_count", "grep -c a docs/notes.txt docs/guide.md"),
     ParityCase("grep_context", "grep -A1 -B1 TODO docs/guide.md"),
     ParityCase("grep_directory_plain", "grep TODO docs"),
+    ParityCase("command_grep_directory", "command grep TODO docs"),
+    ParityCase("command_grep_file", "command grep -H TODO docs/guide.md"),
+    ParityCase("command_grep_recursive", "command grep -rn TODO docs | sort"),
+    ParityCase("command_grep_skip_dirs", "command grep -d skip TODO docs src/app.py"),
+    ParityCase("command_grep_stdin", "cat README.md | command grep '^$' | wc -l"),
     ParityCase("rg", "rg -n TODO docs/guide.md"),
     # text processing
     ParityCase("wc", "wc docs/guide.md"),

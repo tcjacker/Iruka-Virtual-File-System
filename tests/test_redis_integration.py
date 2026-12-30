@@ -197,6 +197,17 @@ class RedisIntegrationTest(unittest.TestCase):
             self.assertEqual(workspace.run(db, "cat /workspace/files/demo.txt")["stdout"], "line1\nline2\n")
             workspace.close(db)
 
+    def test_expired_mirror_does_not_reimport_a_renamed_seed_file(self) -> None:
+        workspace = self._workspace(13)
+        with self._without_background_checkpoints(), self.SessionLocal() as db:
+            result = workspace.bash(db, "mv files/demo.txt moved.txt")
+            self.assertEqual(result["exit_code"], 0, result["stderr"])
+            self.assertTrue(workspace.flush())
+            for key in self._workspace_keys(13):
+                self.client.delete(key)
+            self.assertEqual(workspace.read_directory(db, "."), {"/workspace/moved.txt": "line1\nline2\n"})
+            workspace.close(db)
+
     def test_write_after_the_lock_expired_is_refused(self) -> None:
         import time
         from unittest.mock import patch
@@ -216,6 +227,66 @@ class RedisIntegrationTest(unittest.TestCase):
                 with self.assertRaises(WorkspaceLockLostError):
                     execute_workspace_mirror_transaction(6, tenant_key="test-tenant", execute=slow_then_write)
             self.assertEqual(workspace.read_file(db, "/workspace/files/demo.txt"), "before")
+            workspace.close(db)
+
+    def test_expiring_base_during_delta_publication_rebuilds_the_snapshot(self) -> None:
+        from unittest.mock import patch
+
+        from iruka_vfs import workspace_state_store
+        from iruka_vfs.mirror.keys import workspace_mirror_nodes_key
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+
+        workspace = self._workspace(15)
+        with self._without_background_checkpoints(), self.SessionLocal() as db:
+            workspace.ensure(db, include_tree=False)
+            store = get_workspace_state_store()
+            ref = store.peek_workspace(15, tenant_key="test-tenant").ref
+            key = workspace_mirror_nodes_key(store._base_key(ref))
+            encode = workspace_state_store.serialize_workspace_mirror_meta
+
+            def expire_base(mirror):
+                if mirror.requires_node_delta:
+                    self.assertEqual(self.client.pexpire(key, 0), 1)
+                return encode(mirror)
+
+            with patch.object(workspace_state_store, "serialize_workspace_mirror_meta", expire_base):
+                workspace.write(db, "files/demo.txt", "new")
+            self.assertEqual(self.client.ttl(key), -1)
+            self.assertEqual(workspace.read_file(db, "files/demo.txt"), "new")
+            self.assertTrue(workspace.flush())
+            workspace.refresh(db, include_tree=False)
+            self.assertEqual(workspace.read_file(db, "files/demo.txt"), "new")
+            workspace.close(db)
+
+    def test_lost_lease_between_renewal_and_exec_cannot_publish(self) -> None:
+        from unittest.mock import patch
+
+        from iruka_vfs import workspace_state_store
+        from iruka_vfs.mirror.keys import workspace_lock_key
+        from iruka_vfs.mirror.mutation import WorkspaceLockLostError
+        from iruka_vfs.service_ops.state import get_workspace_state_store
+
+        workspace = self._workspace(14)
+        with self._without_background_checkpoints(), self.SessionLocal() as db:
+            workspace.ensure(db, include_tree=False)
+            store = get_workspace_state_store()
+            ref = store.peek_workspace(14, tenant_key="test-tenant").ref
+            key = workspace_lock_key(store._base_key(ref))
+            encode = workspace_state_store.serialize_workspace_mirror_meta
+
+            def lose_lease(mirror):
+                payload = encode(mirror)
+                # A second owner takes the lease while the first is encoding
+                # the payload. No sleeps or dependence on the machine's speed.
+                self.client.set(key, "successor", px=10_000)
+                return payload
+
+            with patch.object(workspace_state_store, "serialize_workspace_mirror_meta", lose_lease):
+                with self.assertRaises(WorkspaceLockLostError):
+                    workspace.write(db, "files/demo.txt", "stale")
+            self.assertEqual(self.client.get(key), "successor")
+            self.assertEqual(workspace.read_file(db, "files/demo.txt"), "line1\nline2\n")
+            self.client.delete(key)
             workspace.close(db)
 
     def test_each_write_renews_the_lock(self) -> None:

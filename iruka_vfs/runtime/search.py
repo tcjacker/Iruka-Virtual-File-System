@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import fnmatch
 import re
+from collections.abc import Iterable, Iterator
+from contextlib import nullcontext
 
 from sqlalchemy.orm import Session
 
@@ -10,6 +12,7 @@ from iruka_vfs.limits import check_search_deadline, check_search_pattern
 from iruka_vfs.integrations.agent.path_guidance import format_missing_path_error
 from iruka_vfs.models import VirtualCommandResult
 from iruka_vfs.runtime.char_classes import expand_char_classes
+from iruka_vfs.runtime.find_expression import FindExpression
 
 
 def safe_compile(pattern: str, *, ignore_case: bool = False) -> re.Pattern[str] | None:
@@ -105,148 +108,17 @@ def exec_find(db: Session, session, args: list[str]) -> VirtualCommandResult:
     from iruka_vfs.pathing.resolution import list_children, node_path as _node_path, resolve_path
     from iruka_vfs.runtime.executor import exec_argv
 
-    target = "."
-    name_patterns: list[str] = []
-    types: set[str] | None = None
-    printf_format: str | None = None
-    exec_tokens: list[str] | None = None
-    exec_batch = False
-    max_depth: int | None = None
-    min_depth = 0
-    delete = False
-    negate_next = False
-    predicates: list[tuple[str, str]] = []
-    predicates_all: list[tuple[str, str]] = []  # every one of these must hold
-    excluded: list[tuple[str, str]] = []
-    positional: list[str] = []
-    idx = 0
+    try:
+        expression = FindExpression(args)
+    except ValueError as exc:
+        return VirtualCommandResult("", f"find: {exc}", 1, {})
 
-    while idx < len(args):
-        token = args[idx]
-        if token in {"-name", "-iname", "-path", "-wholename"}:
-            if idx + 1 >= len(args):
-                return VirtualCommandResult("", f"find: missing pattern after {token}", 1, {})
-            kind = "path" if token in {"-path", "-wholename"} else token[1:]
-            (excluded if negate_next else predicates).append((kind, str(args[idx + 1])))
-            if token == "-name" and not negate_next:
-                name_patterns.append(str(args[idx + 1]))
-            negate_next = False
-            idx += 2
-            continue
-        if token in {"-not", "!"}:
-            negate_next = True
-            idx += 1
-            continue
-        if token == "-mindepth":
-            raw_depth = str(args[idx + 1]) if idx + 1 < len(args) else ""
-            if not raw_depth.isdigit():
-                return VirtualCommandResult("", "find: -mindepth needs a number", 1, {})
-            min_depth = int(raw_depth)
-            idx += 2
-            continue
-        if token in {"-print", "-print0"}:  # one path per line either way; xargs -0 reads lines too
-            idx += 1
-            continue
-        if token == "-empty":
-            (excluded if negate_next else predicates_all).append(("empty", ""))
-            negate_next = False
-            idx += 1
-            continue
-        if token == "-delete":
-            delete = True
-            idx += 1
-            continue
-        if token == "-type":
-            if idx + 1 >= len(args):
-                return VirtualCommandResult("", "find: missing type after -type", 1, {})
-            raw_type = str(args[idx + 1])
-            wanted = set(raw_type.split(","))
-            if not wanted <= set("fdlpsbc"):
-                return VirtualCommandResult("", f"find: unsupported -type value: {raw_type}", 1, {})
-            # The workspace holds files and directories only: l (and p, s, b, c) match nothing,
-            # so `-type f -o -type l` is the files.
-            types = (types or set()) | {"file" for kind in wanted if kind == "f"} | {"dir" for kind in wanted if kind == "d"}
-            idx += 2
-            continue
-        if token == "-printf":
-            if idx + 1 >= len(args):
-                return VirtualCommandResult("", "find: missing format after -printf", 1, {})
-            printf_format = str(args[idx + 1])
-            unknown = [found for found in re.findall(r"%(.?)", printf_format) if found not in {"p", "f", "P", "h", "%"}]
-            if unknown:
-                return VirtualCommandResult(
-                    "", f"find: unsupported -printf directive %{unknown[0]}. Supported: %p (path), %P (path below the start), %f (name), %h (directory)", 1, {}
-                )
-            idx += 2
-            continue
-        if token == "-maxdepth":
-            raw_depth = args[idx + 1] if idx + 1 < len(args) else ""
-            if not raw_depth.isdigit():
-                return VirtualCommandResult("", "find: -maxdepth needs a number, for example: find /workspace -maxdepth 2", 1, {})
-            max_depth = int(raw_depth)
-            idx += 2
-            continue
-        if token == "-exec":
-            if exec_tokens is not None:
-                return VirtualCommandResult("", "find: only a single -exec clause is supported", 1, {})
-            end_idx = idx + 1
-            while end_idx < len(args) and args[end_idx] not in {";", "+"}:
-                end_idx += 1
-            exec_batch = end_idx < len(args) and args[end_idx] == "+"
-            if end_idx >= len(args):
-                return VirtualCommandResult(
-                    "",
-                    "find: missing ';' terminator for -exec. Example: find /workspace -type f -exec grep -l TODO {} \\;",
-                    1,
-                    {},
-                )
-            exec_tokens = args[idx + 1 : end_idx]
-            if not exec_tokens:
-                return VirtualCommandResult("", "find: missing command after -exec", 1, {})
-            idx = end_idx + 1
-            continue
-        if token in {"(", ")"}:
-            idx += 1
-            continue
-        if token == "-o":
-            idx += 1
-            continue
-        if token.startswith("-"):
-            return VirtualCommandResult("", f"find: unsupported option: {token}", 1, {})
-        positional.append(token)
-        idx += 1
-
-    if positional:
-        if len(positional) > 1:
-            return VirtualCommandResult("", "find: only a single search root is supported", 1, {})
-        target = positional[0]
-
+    target = expression.target
     node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
     if not node:
         return VirtualCommandResult("", format_missing_path_error("find", target, directory_style=True, db=db, session=session), 1, {})
 
     root_path = _node_path(db, node)
-    type_filter = next(iter(types)) if types is not None and len(types) == 1 else None
-    matches = [] if types == set() else find_paths(db, session.workspace_id, node, node_type=type_filter, max_depth=max_depth)
-
-    def fits(kind: str, pattern: str, path: str) -> bool:
-        name = path.rstrip("/").rsplit("/", 1)[-1] or "/"
-        if kind == "name":
-            return fnmatch.fnmatchcase(name, pattern)
-        if kind == "iname":
-            return fnmatch.fnmatchcase(name.lower(), pattern.lower())
-        if kind == "empty":
-            found = resolve_path(db, session.workspace_id, session.cwd_node_id, path)
-            if found is None:
-                return False
-            if found.node_type == "dir":
-                return not list_children(db, session.workspace_id, int(found.id))
-            return get_node_content(db, found) == ""
-        return fnmatch.fnmatchcase(path, pattern)
-
-    def depth(path: str) -> int:
-        below = path[len(root_path.rstrip("/")) :].strip("/")
-        return len(below.split("/")) if below else 0
 
     def shown(path: str) -> str:
         # Paths are printed the way the start was written, as find does: `find src` gives
@@ -257,25 +129,34 @@ def exec_find(db: Session, session, args: list[str]) -> VirtualCommandResult:
         below = path[len(root_path.rstrip("/")) :]
         return (target.rstrip("/") or target) + below if below else target
 
-    found = [
-        (path, shown(path))
-        for path in matches
-        if depth(path) >= min_depth
-    ]
-    found = [
-        (path, text)
-        for path, text in found
-        if (not predicates or any(fits(kind, pattern, text) for kind, pattern in predicates))
-        and all(fits(kind, pattern, text) for kind, pattern in predicates_all)
-        and not any(fits(kind, pattern, text) for kind, pattern in excluded)
-    ]
-    if predicates:
-        found.sort(key=lambda item: item[1])
-    if delete:
-        # By absolute path: the checks that protect the workspace root compare against it.
-        return _run_find_delete(db, session, [path for path, _ in found])
-    matches = [text for _, text in found]
-    if printf_format is not None and exec_tokens is None:
+    def matches_entry(item, text: str, removed_ids: set[int] | None = None) -> bool:
+        def is_empty() -> bool:
+            if item.node_type == "dir":
+                children = list_children(db, session.workspace_id, int(item.id))
+                return not children if not removed_ids else all(int(child.id) in removed_ids for child in children)
+            return get_node_content(db, item) == ""
+
+        return expression.matches(text, item.node_type, is_empty)
+
+    entries = _walk_find(db, session.workspace_id, node, max_depth=expression.max_depth)
+    candidates = ((path, item) for path, item, depth in entries if depth >= expression.min_depth)
+    if expression.action == "-delete":
+        return _run_find_delete(db, session, reversed(list(candidates)), shown, matches_entry)
+
+    matches = []
+    for path, item in candidates:
+        text = shown(path)
+        if matches_entry(item, text):
+            matches.append(text)
+    if expression.sort_paths:
+        matches.sort()
+    if expression.action == "-print0":
+        return VirtualCommandResult(
+            "".join(path + "\0" for path in matches), "", 0,
+            {"path": root_path, "match_count": len(matches), "no_trailing_newline": True},
+        )
+    printf_format = expression.printf_format
+    if printf_format is not None:
         start = target.rstrip("/") or target
 
         def formatted(text: str) -> str:
@@ -292,9 +173,8 @@ def exec_find(db: Session, session, args: list[str]) -> VirtualCommandResult:
         return VirtualCommandResult(
             "".join(formatted(text) for text in matches).rstrip("\n"), "", 0, {"path": root_path, "match_count": len(matches)}
         )
-    if exec_tokens is not None and exec_batch:
-        if "{}" not in exec_tokens:
-            return VirtualCommandResult("", "find: -exec command must include {}", 1, {})
+    exec_tokens = expression.exec_tokens
+    if exec_tokens is not None and expression.exec_batch:
         if not matches:
             return VirtualCommandResult("", "", 0, {"path": root_path, "match_count": 0})
         argv: list[str] = []
@@ -307,79 +187,56 @@ def exec_find(db: Session, session, args: list[str]) -> VirtualCommandResult:
             session,
             matches,
             exec_tokens,
-            root_path=_node_path(db, node),
-            name_patterns=name_patterns,
-            type_filter=type_filter,
-        )
-    if not matches:
-        return VirtualCommandResult(
-            "",
-            "",
-            0,  # finding nothing is not a failure for find, so `find ... && next` goes on
-            {
-                "path": _node_path(db, node),
-                "match_count": 0,
-                "name_patterns": list(name_patterns),
-                "type_filter": type_filter,
-            },
+            root_path=root_path,
+            name_patterns=expression.name_patterns,
+            type_filter=expression.type_filter,
         )
     return VirtualCommandResult(
         "\n".join(matches),
         "",
-        0,
+        0,  # finding nothing is not a failure for find
         {
-            "path": _node_path(db, node),
+            "path": root_path,
             "match_count": len(matches),
-            "name_patterns": list(name_patterns),
-            "type_filter": type_filter,
+            "name_patterns": expression.name_patterns,
+            "type_filter": expression.type_filter,
         },
     )
 
 
-def _run_find_delete(db: Session, session, matches: list[str]) -> VirtualCommandResult:
-    """find -delete: the matched files, and matched directories that are empty afterwards."""
-    from iruka_vfs.pathing.resolution import list_children, resolve_path
-    from iruka_vfs.runtime.filesystem import delete_node
+def _run_find_delete(db: Session, session, candidates: Iterable[tuple[str, object]], shown, matches_entry) -> VirtualCommandResult:
+    """Plan in postorder so -empty sees earlier removals, then publish one tree."""
+    from iruka_vfs.pathing.resolution import list_children
+    from iruka_vfs.runtime.filesystem import delete_nodes
     from iruka_vfs.service_ops.file_api import allow_write_path
 
     removed: list[str] = []
+    removed_ids: set[int] = set()
+    doomed = []
     kept: list[str] = []
-    for path in sorted(matches, key=lambda item: item.count("/"), reverse=True):
-        node = resolve_path(db, session.workspace_id, session.cwd_node_id, path)
-        if node is None:
+    for path, node in candidates:
+        if not matches_entry(node, shown(path), removed_ids):
             continue
         allowed, deny_reason = allow_write_path(db, session, path)
         if not allowed or node.parent_id is None or path.rstrip("/") in ("", "/workspace"):
             kept.append(f"find: cannot delete {path}: {deny_reason or 'it is the workspace root'}")
             continue
-        if node.node_type == "dir" and list_children(db, session.workspace_id, int(node.id)):
+        if int(node.id) == int(session.cwd_node_id):
+            kept.append(f"find: cannot delete {path}: it is the current directory. Run cd /workspace first.")
+            continue
+        if node.node_type == "dir" and any(
+            int(child.id) not in removed_ids for child in list_children(db, session.workspace_id, int(node.id))
+        ):
             kept.append(f"find: cannot delete {path}: directory not empty")
             continue
-        delete_node(db, node)
+        doomed.append(node)
+        removed_ids.add(int(node.id))
         removed.append(path)
+    delete_nodes(db, doomed)
     removed.sort()
     return VirtualCommandResult(
         "\n".join(f"removed {path}" for path in removed), "\n".join(kept), 1 if kept else 0, {"removed_paths": removed}
     )
-
-
-def _resolve_find_matches(
-    db: Session, session, node, *, name_patterns: list[str], type_filter: str | None, max_depth: int | None = None
-) -> list[str]:
-    candidates: list[str] = []
-    if not name_patterns:
-        return find_paths(db, session.workspace_id, node, node_type=type_filter, max_depth=max_depth)
-    seen: set[str] = set()
-    for pattern in name_patterns:
-        for path in find_paths(
-            db, session.workspace_id, node, name_pattern=pattern, node_type=type_filter, max_depth=max_depth
-        ):
-            if path in seen:
-                continue
-            seen.add(path)
-            candidates.append(path)
-    candidates.sort()
-    return candidates
 
 
 def _run_find_exec(
@@ -394,9 +251,6 @@ def _run_find_exec(
 ) -> VirtualCommandResult:
     from iruka_vfs.runtime.executor import exec_argv
 
-    if not any("{}" in token for token in exec_tokens):
-        return VirtualCommandResult("", "find: -exec command must include {}", 1, {})
-
     stdout_lines: list[str] = []
     nested_results: list[dict[str, object]] = []
     for matched_path in matches:
@@ -404,13 +258,13 @@ def _run_find_exec(
         argv = [token.replace("{}", matched_path) for token in exec_tokens]
         result = exec_argv(db, session, argv, input_text="")
         nested_results.append({"argv": argv, "exit_code": result.exit_code, "artifacts": result.artifacts})
-        if result.exit_code == 0 and result.stdout:
-            stdout_lines.extend(line for line in result.stdout.splitlines() if line)
-            continue
         # Exit 1 with nothing on stderr is "no match in this file". Exit 1 with a message is
         # an error (an option the command does not have), and must not pass for no match.
-        if result.exit_code == 1 and not result.stderr and argv and argv[0] in {"grep", "rg"}:
-            stdout_lines.extend(line for line in result.stdout.splitlines() if line)  # grep -c prints 0
+        no_match = result.exit_code == 1 and not result.stderr and argv[0] in {"grep", "rg"}
+        if result.exit_code == 0 or no_match:
+            # A silent command still succeeded. Keep repeated lines too, e.g. grep -c
+            # prints one count for each file even when several counts are zero.
+            stdout_lines.extend(result.stdout.splitlines())
             continue
         return VirtualCommandResult(
             result.stdout,
@@ -426,18 +280,10 @@ def _run_find_exec(
             },
         )
 
-    deduped: list[str] = []
-    seen_stdout: set[str] = set()
-    for line in stdout_lines:
-        if line in seen_stdout:
-            continue
-        seen_stdout.add(line)
-        deduped.append(line)
-    exit_code = 0 if deduped or matches else 0
     return VirtualCommandResult(
-        "\n".join(deduped),
+        "\n".join(stdout_lines),
         "",
-        exit_code,
+        0,
         {
             "path": root_path,
             "match_count": len(matches),
@@ -521,21 +367,40 @@ def find_paths(
     max_depth: int | None = None,
 ) -> list[str]:
     """Paths under ``node`` (itself included, at depth 0), down to ``max_depth`` levels."""
+    return [
+        path
+        for path, item, _ in _walk_find(db, workspace_id, node, max_depth=max_depth)
+        if (not node_type or item.node_type == node_type)
+        and (name_pattern is None or fnmatch.fnmatchcase(str(item.name or ""), name_pattern))
+    ]
+
+
+def _walk_find(db: Session, workspace_id: int, node, *, max_depth: int | None) -> Iterator[tuple[str, object, int]]:
+    """Yield absolute paths, nodes and depths in tree order, without resolving each path again."""
+    from iruka_vfs.mirror.indexing import mirror_node_path_locked
     from iruka_vfs.mirror.serialization import get_workspace_mirror
+    from iruka_vfs.pathing.resolution import list_children, node_path
 
     mirror = get_workspace_mirror(workspace_id, tenant_key=getattr(node, "tenant_id", None))
-    if mirror:
-        with mirror.lock:
-            out: list[str] = []
-            start = mirror.nodes.get(int(node.id), node)
-            _collect_find_paths_locked(
-                mirror, start, out, name_pattern=name_pattern, node_type=node_type, depth_left=max_depth
-            )
-            return out
-
-    out: list[str] = []
-    _collect_find_paths(db, workspace_id, node, out, name_pattern=name_pattern, node_type=node_type, depth_left=max_depth)
-    return out
+    with mirror.lock if mirror else nullcontext():
+        if mirror:
+            node = mirror.nodes.get(int(node.id), node)
+            start = mirror_node_path_locked(mirror, node)
+        else:
+            start = node_path(db, node)
+        stack = [(start, node, 0)]
+        while stack:
+            path, item, depth = stack.pop()
+            yield path, item, depth
+            if item.node_type != "dir" or depth == max_depth:
+                continue
+            if mirror:
+                children = [mirror.nodes[key] for key in mirror.children_by_parent.get(int(item.id), [])]
+                children.sort(key=lambda child: str(child.name))
+            else:
+                children = list_children(db, workspace_id, int(item.id))
+            for child in reversed(children):
+                stack.append((f"{path.rstrip('/')}/{child.name}", child, depth + 1))
 
 
 def collect_files(db: Session, workspace_id: int, parent_id: int) -> list:
@@ -567,51 +432,3 @@ def collect_files(db: Session, workspace_id: int, parent_id: int) -> list:
             else:
                 stack.append(child.id)
     return out
-
-
-def _collect_find_paths_locked(
-    mirror, node, out: list[str], *, name_pattern: str | None, node_type: str | None, depth_left: int | None = None
-) -> None:
-    from iruka_vfs.mirror.indexing import mirror_node_path_locked
-    node_path = mirror_node_path_locked(mirror, node)
-    if _find_node_matches(node, name_pattern=name_pattern, node_type=node_type):
-        out.append(node_path)
-    if node.node_type != "dir" or depth_left == 0:
-        return
-    below = None if depth_left is None else depth_left - 1
-    child_ids = sorted(mirror.children_by_parent.get(int(node.id), []), key=lambda child_id: str(mirror.nodes[child_id].name))
-    for child_id in child_ids:
-        child = mirror.nodes[child_id]
-        _collect_find_paths_locked(
-            mirror, child, out, name_pattern=name_pattern, node_type=node_type, depth_left=below
-        )
-
-
-def _collect_find_paths(
-    db: Session,
-    workspace_id: int,
-    node,
-    out: list[str],
-    *,
-    name_pattern: str | None,
-    node_type: str | None,
-    depth_left: int | None = None,
-) -> None:
-    from iruka_vfs.pathing.resolution import list_children, node_path as _node_path
-
-    node_path = _node_path(db, node)
-    if _find_node_matches(node, name_pattern=name_pattern, node_type=node_type):
-        out.append(node_path)
-    if node.node_type != "dir" or depth_left == 0:
-        return
-    below = None if depth_left is None else depth_left - 1
-    for child in list_children(db, workspace_id, node.id):
-        _collect_find_paths(db, workspace_id, child, out, name_pattern=name_pattern, node_type=node_type, depth_left=below)
-
-
-def _find_node_matches(node, *, name_pattern: str | None, node_type: str | None) -> bool:
-    if node_type and str(getattr(node, "node_type", "") or "") != node_type:
-        return False
-    if name_pattern is None:
-        return True
-    return fnmatch.fnmatchcase(str(getattr(node, "name", "") or ""), name_pattern)

@@ -1,23 +1,17 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
 from typing import Any
 
 from sqlalchemy.orm import Session
 
-from iruka_vfs.command_parser import split_chain
-from iruka_vfs.constants import (
-    ASYNC_COMMAND_LOGGING,
-    VFS_COMMAND_LOG_MAX_ARTIFACT_CHARS,
-    VFS_COMMAND_LOG_MAX_STDERR_CHARS,
-    VFS_COMMAND_LOG_MAX_STDOUT_CHARS,
-    VFS_ROOT,
-)
+from iruka_vfs.constants import ASYNC_COMMAND_LOGGING, VFS_ROOT
+from iruka_vfs.errors import WorkspaceDurabilityError
 from iruka_vfs.memory_cache import ensure_mem_cache_worker
-from iruka_vfs.runtime import must_get_node, truncate_for_log
+from iruka_vfs.mirror import durability
+from iruka_vfs.runtime import must_get_node
 from iruka_vfs.runtime.executor import run_command_chain
-from iruka_vfs.runtime.logging_support import prepare_artifacts_for_log as prepare_log_artifacts
+from iruka_vfs.runtime.logging_support import build_command_log
 from iruka_vfs.runtime_seed import WorkspaceSeed
 from iruka_vfs.integrations.agent.guidance import (
     GUIDANCE_STATE_KEY,
@@ -99,26 +93,33 @@ def run_virtual_bash(
         raise ValueError(f"unsupported guidance mode: {guidance!r}; use one of {sorted(GUIDANCE_MODES)}")
     agent = normalize_agent_name(agent)
     scope_key = workspace_scope_for_db(db)
+    durable = durability.synchronous_writes() or durability.durable_background()
+    committed = False
     try:
         tenant_key = assert_workspace_tenant(workspace, tenant_id)
         set_active_workspace_tenant(tenant_key)
         set_active_workspace_scope(scope_key)
         set_active_agent(agent)
+        # Workers must never keep or write through a caller-owned Connection.
         bind = db.get_bind()
-        repositories = _repositories()
-        ensure_async_log_worker(bind, repositories, scope_key)
-        ensure_workspace_checkpoint_worker(bind, scope_key)
-        ensure_mem_cache_worker(bind)
+        engine = getattr(bind, "engine", bind)
+        if not durable:
+            ensure_async_log_worker(engine, _repositories(), scope_key)
+        ensure_workspace_checkpoint_worker(engine, scope_key)
+        ensure_mem_cache_worker(engine)
         ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
-        transaction = _execute_virtual_bash_transaction(db, workspace, tenant_key, scope_key, raw_cmd, agent)
+        transaction = _execute_virtual_bash_transaction(
+            db, workspace, tenant_key, scope_key, raw_cmd, agent, durable=durable
+        )
         if transaction is None:
             raise ValueError(f"workspace mirror missing for workspace {workspace.id}")
+        # Even a read-only command now has a committed log. An exception
+        # while preparing guidance must not invite replay of a saved command.
+        committed = durable
         mirror = transaction["mirror"]
         session = transaction["session"]
         result = transaction["result"]
         cwd_path = transaction["cwd_path"]
-        started_at = transaction["started_at"]
-        ended_at = transaction["ended_at"]
         task_guidance = transaction["task_guidance"]
         if result.exit_code != 0:
             logger.error(
@@ -162,36 +163,22 @@ def run_virtual_bash(
                 path_guidance=path_guidance,
                 task_guidance=task_guidance,
             )
-        log_stdout, stdout_meta = truncate_for_log(result.stdout, VFS_COMMAND_LOG_MAX_STDOUT_CHARS)
-        log_stderr, stderr_meta = truncate_for_log(result.stderr, VFS_COMMAND_LOG_MAX_STDERR_CHARS)
-        result_artifacts = shell_guidance.artifacts
-        log_artifacts = prepare_log_artifacts(
-            result_artifacts,
-            max_chars=VFS_COMMAND_LOG_MAX_ARTIFACT_CHARS,
-        )
-        log_artifacts["logging"] = {
-            "stdout": stdout_meta,
-            "stderr": stderr_meta,
-        }
-        log_payload = {
-            "tenant_id": tenant_key,
-            "session_id": session.id,
-            "raw_cmd": raw_cmd,
-            "parsed_json": {"segments": split_chain(raw_cmd), **({"agent": agent} if agent else {})},
-            "exit_code": result.exit_code,
-            "stdout_text": log_stdout,
-            "stderr_text": log_stderr,
-            "artifacts_json": log_artifacts,
-            "started_at": started_at,
-            "ended_at": ended_at,
-        }
-        if ASYNC_COMMAND_LOGGING:
+        log_payload = transaction["command_log"]
+        if durable:
+            command_id = log_payload["command_id"]
+        elif ASYNC_COMMAND_LOGGING:
             enqueue_virtual_command_log(log_payload, scope_key)
             command_id = next_ephemeral_command_id()
         else:
-            command_id = repositories.command_log.create_command_log(db, log_payload)
-    except Exception:
-        db.rollback()
+            command_id = _repositories().command_log.create_command_log(db, log_payload)
+    except Exception as exc:
+        if committed:
+            raise WorkspaceDurabilityError(
+                "SQL committed but preparing the command result failed, check the workspace before retrying",
+                committed=True,
+            ) from exc
+        if not durable:
+            db.rollback()
         raise
     finally:
         set_active_workspace_mirror(None)
@@ -206,20 +193,21 @@ def run_virtual_bash(
         "stdout": returned_stdout,
         "stderr": returned_stderr,
         "exit_code": result.exit_code,
-        "artifacts": result_artifacts,
+        "artifacts": shell_guidance.artifacts,
         "cwd": cwd_path,
         **shell_guidance.response_fields,
     }
 
 
 def _execute_virtual_bash_transaction(
-    db: Session, workspace: Any, tenant_key: str, scope_key: str | None, raw_cmd: str, agent: str | None = None
+    db: Session, workspace: Any, tenant_key: str, scope_key: str | None, raw_cmd: str, agent: str | None = None,
+    *, durable: bool,
 ):
     from iruka_vfs.service_ops.state import workspace_state_uses_redis
 
     redis_runtime = workspace_state_uses_redis()
 
-    def execute(mirror, _workspace_ref):
+    def execute(mirror, workspace_ref):
         from iruka_vfs.mirror.serialization import get_workspace_mirror, set_workspace_metadata, set_workspace_mirror
 
         session = _session_model()(
@@ -239,7 +227,7 @@ def _execute_virtual_bash_transaction(
         original_revision = int(mirror.revision)
         result = run_command_chain(db, session, raw_cmd)
         if redis_runtime:
-            # The copy the commands left behind: each change they made is already stored.
+            # Durable commands share the private copy pinned by the outer transaction.
             target = get_workspace_mirror(workspace.id, tenant_key=tenant_key, scope_key=scope_key)
             if not target:
                 raise ValueError(f"workspace mirror missing for workspace {workspace.id}")
@@ -267,29 +255,37 @@ def _execute_virtual_bash_transaction(
         if redis_runtime:
             # Only what this function changed needs storing. Writing whenever the mirror is
             # dirty would re-serialize the whole workspace after every read-only command.
-            if changed_here:
+            if changed_here and not durability.staging(target):
                 # Guidance state and working directory live in the metadata; no node changed.
+                renew_held_lock_before_write(workspace_ref)
                 set_workspace_metadata(target)
         elif int(mirror.revision) != original_revision or mirror_has_dirty_state(mirror):
             set_workspace_mirror(mirror)
         cwd_node_id = mirror_cwd_node_id(target, agent)
         cwd_node = target.nodes.get(cwd_node_id) or must_get_node(db, cwd_node_id)
+        cwd_path = node_path(db, cwd_node)
+        command_log = build_command_log(
+            tenant_key=tenant_key, session_id=int(session.id), raw_cmd=raw_cmd, agent=agent,
+            cwd=cwd_path, result=result, started_at=started_at, ended_at=utc_now(),
+        )
+        if durable:
+            target.pending_commands.append(command_log)
         return {
             "mirror": mirror,
             "session": session,
             "result": result,
-            "cwd_path": node_path(db, cwd_node),
-            "started_at": started_at,
-            "ended_at": utc_now(),
+            "cwd_path": cwd_path,
+            "command_log": command_log,
             "task_guidance": task_guidance,
         }
 
-    from iruka_vfs.mirror.mutation import execute_workspace_mirror_transaction
+    from iruka_vfs.mirror.mutation import execute_workspace_mirror_transaction, renew_held_lock_before_write
 
     return execute_workspace_mirror_transaction(
         int(workspace.id),
         tenant_key=tenant_key,
         scope_key=scope_key,
         execute=execute,
+        db=db,
     )
 __all__ = ["run_virtual_bash"]

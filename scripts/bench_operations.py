@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import statistics
 import sys
@@ -49,7 +50,7 @@ def _timed(action, repeats: int) -> dict[str, float]:
     samples.sort()
     return {
         "median_ms": round(statistics.median(samples), 3),
-        "p95_ms": round(samples[max(int(len(samples) * 0.95) - 1, 0)], 3),
+        "p95_ms": round(samples[math.ceil(len(samples) * 0.95) - 1], 3),
     }
 
 
@@ -98,11 +99,16 @@ def run(store: str, redis_url: str, files: int, guidance: str, repeats: int) -> 
         if result["exit_code"] != 0:
             raise RuntimeError(result["stderr"])
 
+    def read_directory(_index: int) -> None:
+        if len(workspace.read_directory(db, "/workspace/docs")) != files:
+            raise RuntimeError("directory read omitted files")
+
     results: dict[str, dict[str, float]] = {}
     with session_factory() as db:
         started = time.perf_counter()
         workspace.ensure(db, include_tree=False)
         results["bootstrap"] = {"median_ms": round((time.perf_counter() - started) * 1000, 1)}
+        results["host_read_directory"] = _timed(read_directory, max(repeats // 4, 1))
         with workspace.agent_session(db, guidance=guidance) as shell:
             results["cat_small_file"] = _timed(
                 lambda i: ok(shell.run(f"cat /workspace/docs/f{i % files:04d}.md")), repeats
@@ -115,7 +121,7 @@ def run(store: str, redis_url: str, files: int, guidance: str, repeats: int) -> 
                 max(repeats // 2, 1),
             )
             results["grep_tree"] = _timed(
-                lambda i: ok(shell.run("grep -l 'number 77' /workspace/docs")), max(repeats // 4, 1)
+                lambda i: ok(shell.run(f"grep -l 'number {min(77, files - 1)}' /workspace/docs")), max(repeats // 4, 1)
             )
             results["host_append_during_agent_turn"] = _timed(
                 lambda i: workspace.append(db, "/workspace/meeting/transcript.md", f"[{i}] speaker: words\n"),
@@ -128,6 +134,13 @@ def run(store: str, redis_url: str, files: int, guidance: str, repeats: int) -> 
             lambda i: ok(workspace.run(db, "cat /workspace/docs/f0001.md", guidance=guidance)),
             max(repeats // 2, 1),
         )
+        # Like bootstrap, removing the seeded tree is measured once. Exclude
+        # persistence and the subsequent correctness check from this timing.
+        started = time.perf_counter()
+        ok(workspace.bash(db, "rm -r /workspace/docs", guidance=guidance))
+        results["remove_tree"] = {"median_ms": round((time.perf_counter() - started) * 1000, 3)}
+        if not workspace.flush() or any(path.startswith("/workspace/docs/") for path in workspace.read_directory(db, ".")):
+            raise RuntimeError("recursive deletion did not persist")
         workspace.close(db)
     if store == "redis":
         import redis

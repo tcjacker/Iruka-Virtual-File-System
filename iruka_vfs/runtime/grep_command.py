@@ -1,9 +1,10 @@
 """grep and rg.
 
-One implementation for both names. Directories are always searched recursively. A match is
+One implementation for both names. Directories are normally searched recursively. A match is
 printed as ``path:line:text`` (with the line number, asked for or not), a context line as
 ``path-line-text``. When the only target is one file, or the input is piped, there is no
 path, and a line number only with ``-n``, as in a shell; ``-H`` brings the path back.
+``command grep`` omits the convenience defaults, including implicit recursion.
 """
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ from iruka_vfs.runtime.char_classes import expand_char_classes
 from iruka_vfs.runtime.search import collect_files_for_search, find_paths, search_display_path
 
 _FLAGS = set("lLcnvirRwoEFhHqxsINSUb")
-_VALUED = {"A": "after", "B": "before", "C": "context", "m": "max_count", "e": "pattern", "g": "glob", "t": "type", "f": None}
+_VALUED = {"A": "after", "B": "before", "C": "context", "m": "max_count", "e": "pattern", "g": "glob", "t": "type", "d": "directories"}
 _LONG = {
     "--ignore-case": "i", "--line-number": "n", "--count": "c", "--files-with-matches": "l", "--files-without-match": "L",
     "--invert-match": "v", "--word-regexp": "w", "--only-matching": "o", "--extended-regexp": "E", "--fixed-strings": "F",
@@ -29,7 +30,7 @@ _LONG = {
 _LONG_VALUED = {
     "--include": "include", "--exclude": "exclude", "--glob": "glob", "--type": "type", "--max-count": "max_count",
     "--after-context": "after", "--before-context": "before", "--context": "context", "--regexp": "pattern",
-    "--exclude-dir": "exclude_dir", "--color": None, "--colour": None,
+    "--exclude-dir": "exclude_dir", "--color": None, "--colour": None, "--directories": "directories",
 }
 _TYPES = {
     "py": ["*.py"], "python": ["*.py"], "js": ["*.js", "*.mjs", "*.cjs", "*.jsx"], "ts": ["*.ts", "*.tsx"], "md": ["*.md", "*.markdown"],
@@ -42,7 +43,7 @@ _TYPES = {
 def _supported(name: str) -> str:
     if name == "rg":
         return "-i -n -l -c -v -w -o -b -F -e -m N -A/-B/-C N -g GLOB -t TYPE --files"
-    return "-i -n -l -L -c -v -w -o -b -x -E -F -h -q -r -e -m N -A/-B/-C N --include=GLOB --exclude=GLOB"
+    return "-i -n -l -L -c -v -w -o -b -x -E -F -h -q -r -d read|skip|recurse -e -m N -A/-B/-C N --include=GLOB --exclude=GLOB"
 
 
 def _unsupported(name: str, flag: str) -> VirtualCommandResult:
@@ -69,11 +70,15 @@ def _parse(name: str, args: list[str]):
         if arg == "--files" and name == "rg":
             list_files = True
         elif arg.startswith("--"):
-            key, _, attached = arg.partition("=")
+            key, separator, attached = arg.partition("=")
             if arg in _LONG:
                 flags.update(_LONG[arg])
+                if arg == "--recursive":
+                    values.setdefault("directories", []).append("recurse")
             elif key in _LONG_VALUED:
-                if not attached:
+                if key == "--directories" and name != "grep":
+                    return None, _unsupported(name, key)
+                if not separator:
                     index += 1
                     if index >= len(args):
                         return None, _unsupported(name, f"{arg} (it needs a value)")
@@ -86,7 +91,7 @@ def _parse(name: str, args: list[str]):
             position = 1
             while position < len(arg):
                 flag = arg[position]
-                if flag in _VALUED and not (flag == "f"):
+                if flag in _VALUED and not (flag == "d" and name == "rg"):
                     value = arg[position + 1 :]
                     if not value:
                         index += 1
@@ -101,6 +106,8 @@ def _parse(name: str, args: list[str]):
                 if flag not in _FLAGS or (name == "rg" and flag in "rRh") or (name == "grep" and flag in "NSU"):
                     return None, _unsupported(name, f"-{flag}")
                 flags.add(flag)
+                if flag in "rR":
+                    values.setdefault("directories", []).append("recurse")
                 position += 1
         else:
             positional.append(arg)
@@ -144,15 +151,26 @@ def _name_filter(values: dict[str, list[str]]):
     return accept, unknown_type
 
 
-def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: str = "") -> VirtualCommandResult:
+def exec_grep(
+    db: Session, session, name: str, args: list[str], *, input_text: str = "", agent_defaults: bool = True
+) -> VirtualCommandResult:
     from iruka_vfs.cache.ops import get_node_content
     from iruka_vfs.integrations.agent.path_guidance import format_missing_path_error
     from iruka_vfs.pathing.resolution import resolve_path
 
     parsed, failure = _parse(name, args)
     if failure:
+        if not agent_defaults:
+            failure.exit_code = 2
         return failure
     flags, values, positional, list_files = parsed
+    directory_modes = values.get("directories", [])
+    if any(mode not in {"read", "skip", "recurse"} for mode in directory_modes):
+        return VirtualCommandResult("", "grep: --directories must be read, skip or recurse", 2, {})
+    # Only explicit recursion supplies an implicit "." when no path was
+    # given. The agent preset still reads stdin when a pipeline omits paths.
+    recursive = bool(directory_modes and directory_modes[-1] == "recurse")
+    directory_mode = directory_modes[-1] if directory_modes else ("recurse" if agent_defaults else "read")
     shown_flags = sorted(f"-{flag}" for flag in flags)
     accept, unknown_type = _name_filter(values)
     if unknown_type:
@@ -164,7 +182,7 @@ def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: s
     patterns = list(values.get("pattern", []))
     if not patterns:
         if not positional:
-            return VirtualCommandResult("", f"{name}: missing pattern", 1, {})
+            return VirtualCommandResult("", f"{name}: missing pattern", 1 if agent_defaults else 2, {})
         patterns.append(positional.pop(0))
     targets = positional
     if "l" in flags and "c" in flags:
@@ -180,7 +198,7 @@ def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: s
     pattern = patterns[0] if len(patterns) == 1 else "|".join(f"(?:{item})" for item in patterns)
     for item in patterns:
         try:
-            check_search_pattern(item if "F" in flags else expand_char_classes(item))
+            check_search_pattern(item if "F" in flags else expand_char_classes(item), literal="F" in flags)
         except WorkspaceLimitError:
             raise
         except ValueError as exc:
@@ -190,6 +208,10 @@ def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: s
     elif name == "grep" and "E" not in flags and len(patterns) == 1:
         # Basic syntax: \| \( \) \+ \? are the operators. A bare | is still read as "or", as before.
         source = re.sub(r"\\([|()+?{}])", r"\1", pattern) if "\\" in pattern else pattern
+        if source != pattern:
+            # A repetition like \(a\+\)\+ only becomes visible to Python's
+            # regex parser after basic grep syntax has been converted.
+            check_search_pattern(expand_char_classes(source))
     else:
         source = pattern
     if "F" not in flags:
@@ -201,7 +223,11 @@ def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: s
     ignore_case = "i" in flags or ("S" in flags and pattern == pattern.lower())
     try:
         regex: re.Pattern[str] | None = re.compile(source, re.IGNORECASE if ignore_case else 0)
-    except re.error:
+    except (RecursionError, OverflowError):
+        return VirtualCommandResult("", f"{name}: pattern too deeply nested or repeat count too large", 2, {})
+    except re.error as exc:
+        if not agent_defaults:
+            return VirtualCommandResult("", f"grep: {exc}", 2, {})
         regex = None  # not a regular expression: matched as text, ignoring case (as before)
     needle = pattern.lower()
     invert = "v" in flags
@@ -216,40 +242,54 @@ def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: s
             return [(max(0, line.lower().find(needle)), pattern)]
         return [(found.start(), found.group(0)) for found in regex.finditer(line) if found.group(0)]
 
-    if not targets and (input_text or name == "grep" and not flags & {"r", "R"}):
-        return _search_stdin(input_text, flags, hit, parts, before, after, max_count, shown_flags)
+    if not targets and (input_text or name == "grep" and not recursive):
+        return _search_stdin(input_text, flags, hit, parts, before, after, max_count, shown_flags, agent_defaults)
     if not targets:
         targets = ["."]
 
     seen: set[str] = set()
     outputs: list[str] = []
+    errors: list[str] = []
     match_count = 0
-    files_searched = 0
     for target in targets:
         node = resolve_path(db, session.workspace_id, session.cwd_node_id, target)
         if not node:
+            if not agent_defaults:
+                errors.append(f"grep: {target}: No such file or directory")
+                continue
             if "s" in flags:
                 continue
             return VirtualCommandResult(
                 "", format_missing_path_error(name, target, directory_style=True, db=db, session=session), 1, {}
             )
+        if node.node_type == "dir" and directory_mode != "recurse":
+            if directory_mode == "read":
+                errors.append(f"grep: {target}: Is a directory")
+            continue
         with_path = "h" not in flags and ("H" in flags or len(targets) > 1 or node.node_type != "file")
+        root = search_display_path(db, node).rstrip("/") if not agent_defaults and node.node_type == "dir" else ""
         # grep -c names the files without a match too, with a 0; rg leaves them out.
         count_zero = name == "grep" and "c" in flags
         prefilter = regex if not invert and not count_zero and "L" not in flags and "w" not in flags and "x" not in flags and "F" not in flags else None
         candidates = collect_files_for_search(db, session.workspace_id, node, pattern=pattern if prefilter else "", regex=prefilter or re.compile(""))
         for item in candidates:
             path = search_display_path(db, item)
-            if path in seen or (node.node_type != "file" and not accept(path)):
+            if (agent_defaults and path in seen) or (node.node_type != "file" and not accept(path)):
                 continue
-            seen.add(path)
-            files_searched += 1
+            if agent_defaults:
+                seen.add(path)
+            else:
+                path = target if node.node_type == "file" else target.rstrip("/") + path[len(root):]
             content = get_node_content(db, item)
             lines = content.splitlines()
             matched = [number for number, line in enumerate(lines, start=1) if hit(line)]
             if max_count:
                 matched = matched[:max_count]
             match_count += len(matched)
+            if not agent_defaults and "q" in flags:
+                if matched:
+                    return _grep_result([], errors, 0, {"match_count": match_count}, flags, agent_defaults)
+                continue
             if "L" in flags:
                 if not matched:
                     outputs.append(path)
@@ -265,14 +305,24 @@ def exec_grep(db: Session, session, name: str, args: list[str], *, input_text: s
                 label = path if with_path else ""
                 starts = _line_starts(content) if "b" in flags else None
                 outputs.extend(
-                    _render(lines, matched, label, "n" in flags or bool(label), "o" in flags, parts, before, after, bool(outputs), starts)
+                    _render(lines, matched, label, "n" in flags or (agent_defaults and bool(label)), "o" in flags,
+                            parts, before, after, bool(outputs), starts)
                 )
     artifacts = {"match_count": match_count, "pattern": pattern, "flags": shown_flags, "targets": list(targets)}
-    if "L" in flags:
-        return VirtualCommandResult("\n".join(outputs), "", 0 if outputs else 1, artifacts)
-    if not match_count:
-        return VirtualCommandResult("\n".join(outputs), "", 1, {"match_count": 0})
-    return VirtualCommandResult("\n".join(outputs), "", 0, artifacts)
+    success = bool(outputs) if "L" in flags and agent_defaults else bool(match_count)
+    status = 2 if errors else (0 if success else 1)
+    if agent_defaults and not match_count and "L" not in flags:
+        artifacts = {"match_count": 0}
+    return _grep_result(outputs, errors, status, artifacts, flags, agent_defaults)
+
+
+def _grep_result(outputs, errors, status, artifacts, flags, agent_defaults) -> VirtualCommandResult:
+    stdout = "\n".join(outputs)
+    if not agent_defaults and outputs:
+        # An empty matching line is still one line. Preserve it through pipes.
+        stdout += "\n"
+        artifacts["no_trailing_newline"] = True
+    return VirtualCommandResult(stdout, "" if "s" in flags else "\n".join(errors), status, artifacts)
 
 
 def _line_starts(content: str) -> list[int]:
@@ -312,25 +362,32 @@ def _render(lines, matched, label, numbered, only_matching, parts, before, after
     return out
 
 
-def _search_stdin(input_text, flags, hit, parts, before, after, max_count, shown_flags) -> VirtualCommandResult:
+def _search_stdin(input_text, flags, hit, parts, before, after, max_count, shown_flags, agent_defaults) -> VirtualCommandResult:
     lines = input_text.splitlines()
     matched = [number for number, line in enumerate(lines, start=1) if hit(line)]
     if max_count:
         matched = matched[:max_count]
     artifacts = {"match_count": len(matched), "source": "stdin", "flags": shown_flags}
-    if "c" in flags:
-        return VirtualCommandResult(str(len(matched)), "", 0 if matched else 1, artifacts)
-    if "L" in flags:
-        return VirtualCommandResult("" if matched else "stdin", "", 1 if matched else 0, artifacts)
-    if not matched:
-        return VirtualCommandResult("", "", 1, {**artifacts, "match_count": 0})
-    if "l" in flags:
-        return VirtualCommandResult("stdin", "", 0, {**artifacts, "match_count": 1})
-    if "q" in flags:
-        return VirtualCommandResult("", "", 0, artifacts)
-    rendered = _render(lines, matched, "", "n" in flags, "o" in flags, parts, before, after, False,
-                       _line_starts(input_text) if "b" in flags else None)
-    return VirtualCommandResult("\n".join(rendered), "", 0, artifacts)
+    status = 0 if matched else 1
+    source = "stdin" if agent_defaults else "(standard input)"
+    label = source if "H" in flags and not agent_defaults else ""
+    if "q" in flags and not agent_defaults:
+        output = []
+    elif "c" in flags:
+        output = [f"{label}:{len(matched)}" if label else str(len(matched))]
+    elif "L" in flags:
+        output = [] if matched else [source]
+        if agent_defaults:
+            status = 1 if matched else 0
+    elif "l" in flags and matched:
+        output = [source]
+        artifacts["match_count"] = 1
+    elif "q" in flags:
+        output = []
+    else:
+        output = _render(lines, matched, label, "n" in flags, "o" in flags, parts, before, after, False,
+                         _line_starts(input_text) if "b" in flags else None)
+    return _grep_result(output, [], status, artifacts, flags, agent_defaults)
 
 
 def _list_files(db: Session, session, targets: list[str], accept) -> VirtualCommandResult:

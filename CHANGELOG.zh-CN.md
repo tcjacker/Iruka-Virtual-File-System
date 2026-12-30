@@ -4,10 +4,17 @@
 
 ### 新增
 
+- **默认的 `background` 模式会先将待落盘改动提交到 SQL。** 使用内置模型、Redis 和 PostgreSQL 或文件型 SQLite 时，每个工作区在 `virtual_background_writes` 中保留一行恢复记录，后台落盘时更新正式表。需要立即更新正式表时可用 `durability="sync"`。两种模式都使用独立连接，在加载工作区时核对 SQL，Redis 丢失后仍可恢复限额内的历史版本和命名 Agent 状态。
+- **命令和日志在同一事务中提交。** 每条返回结果的命令都有正数 `command_id`，包括只读命令和退出码非零的命令。两种模式都要为每条命令提交一笔 SQL 事务，绕过异步日志队列。SQL 命令日志没有自动清理上限。重试前请先检查 `WorkspaceDurabilityError.committed`。
+- **两种模式都支持回放最近的变更。** 后台落盘前即可用 `workspace.read_changes` 和 `workspace.deliver_changes` 读取已提交的事件。请用 `event_id` 去重。实时监听和 Redis Pub/Sub 仍可能漏掉通知。每个工作区保留最近 `VFS_CHANGE_JOURNAL_MAX_EVENTS` 条事件，默认 `10000`，`0` 表示不限。待读事件已被清理时，消费者会收到 `ChangeHistoryExpired`。使用 `workspace.recover_change_cursor` 可显式恢复命名消费者的进度。
+- **Redis 镜像分片。** 使用内置节点模型的工作区达到 `4096` 个节点后，会通过带版本号的分片减少传输量。新写入的节点和路径分片可按需压缩。冷读仍取回全部分片，访问时再解码。`VFS_REDIS_SHARD_MIN_NODES` 和 `VFS_REDIS_SHARD_CACHE_BYTES` 分别控制分片写入和本地缓存。
+- **后台落盘中断后可以继续。** 下次落盘会根据 SQL 回执复用已提交的节点 ID，最后一批落盘会移除恢复记录。重试落盘不会重复写入命令日志和事件。
+- **统一升级所有进程。** 先暂停写入，用旧配置确认所有改动已落盘，再停止旧版进程。启动任一模式前都要安装五张附加表。若要导入符合条件的历史和 Agent 状态，请保留完整的 Redis 快照，并在同步模式下首次执行 `workspace.ensure(db)`。旧事件不补录。升级与降级步骤见[升级指南](docs/api-upgrade-guide.zh-CN.md)。
+- **`command ls` 和 `command grep`** 可在单次调用中关闭 agent 默认行为。`command ls` 隐藏点文件、按名称排序，`command grep -rn needle docs` 显式指定递归和行号。两者均为虚拟命令，原有 `ls` 和 `grep` 的默认行为不变。
 - **`awk` 可以运行完整的程序：** 多条规则、`BEGIN`/`END`、变量、数组、算术、`if`、循环、`printf`、`-v name=value`，以及字符串和数学函数。以前只能 print，外加三种固定写法。程序内读写文件、执行命令、`getline`、自定义函数和 `RS` 会被拒绝，并说明原因。运行超过搜索时间上限（`VFS_SEARCH_TIME_BUDGET_SECONDS`），或者文本、输出超过 `VFS_MAX_FILE_BYTES` 时会停止。算出来的非整数按六位有效数字显示，和真实的 `awk` 一样。
 - **`grep -b` / `rg -b`** 显示该行的字节偏移；加 `-o` 时是匹配处的偏移。
 - **模型评测加入 MCPMark：** `python -m benchmarks.agent_tasks --suite mcpmark` 在虚拟 shell 里运行 MCPMark 的 40 道文件系统题，用它自己的验证脚本判分。数据用 `python -m benchmarks.agent_tasks.mcpmark` 下载一次即可。见 `docs/model-benchmark.zh-CN.md`。
-- **多个 agent 共用一个 workspace。** `run`、`bash`、`agent_session`、`run_virtual_bash` 接受 `agent="名字"`。每个名字有自己的当前目录和任务引导，文件是同一份；结果里带 `"agent"`。不传名字的调用和以前一样共用一个当前目录。所有 agent 的命令和宿主写入在 workspace 锁下逐条生效，线程和进程可以同时调用。agent 的状态只存在镜像里：镜像从仓储重建后，每个 agent 都从 `/workspace` 开始；当前目录被删掉的 agent 也回到那里。
+- **多个 Agent 共用一个工作区。** `run`、`bash`、`agent_session` 和 `run_virtual_bash` 接受 `agent="名字"`。每个名字有独立的当前目录和任务引导。不传名字的调用共用一个当前目录。工作区锁保证命令和宿主写入逐条执行。当前目录被删除时，Agent 回到 `/workspace`。
 - **`cmd || other`**：只在 `cmd` 失败时执行 `other`，可以和 `&&`、`;` 像在 shell 里一样连用。以前除了 `|| true`、`|| :`、`|| help`、`|| echo text` 之外都是解析错误；这四种写法的行为和 artifacts 不变。
 - **分组：** `( a; b )` 和 `{ a; b; }` 把里面的命令当作一步执行，后面可以接 `| cmd`、`> file` 或 `>> file`。`( ... )` 里的 `cd` 不会带到分组外面。分组里的控制流仍然会在执行任何命令之前被拒绝。
 - **`awk`** 在 `print` 之外只多支持这几种固定写法：`{gsub(/re/, "text"); print}`（以及 `sub`，`&` 表示匹配到的内容）、`{n[$3]++} END {for (k in n) print k, n[k]}`（或 `n[$1] += $2`）、`{s += $2} END {print s}`。键按第一次出现的顺序输出。
@@ -18,13 +25,15 @@
 
 ### 变更
 
+- 创建或重建镜像之前，请先提交或回滚对 workspace 行 `metadata_json` 的修改。如果 SQLAlchemy 仍记录着待保存的元数据改动，`ensure(db)`、`bootstrap_snapshot(db)` 和 `refresh(db)` 会抛出 `WorkspaceNotCommittedError`，保留这些改动。
+- `refresh(db)` 在工作区锁内从已提交的数据重建镜像。读取或重建失败时，原镜像仍可读取。
 - **破坏性变更：调用 `ensure()` / `bootstrap_snapshot()` 之前先提交 workspace 行。** 初始化不再通过你传入的会话写入。目录、种子文件和 shell 会话在库自己的连接上插入并提交，提交之后才发布 workspace。那条连接看不到 workspace 行时抛 `iruka_vfs.WorkspaceNotCommittedError`。因此初始化不再随请求回滚，`ensure()` 之后 `flush()` 立即可用。见升级指南的"初始化在自己的连接上提交"。
 - 这样一来，运行中的 workspace 背后一定有已提交的行，为相反情况准备的机制随之移除：等待请求提交（`VFS_SETUP_COMMIT_GRACE_SECONDS`）、状态存储里的进程心跳（`VFS_PROCESS_HEARTBEAT_SECONDS`）、按运行中的 workspace 重新写入丢失的行（不再调用 `restore_nodes` / `restore_session`）、命令日志等待 shell 会话（`VFS_COMMAND_LOG_RETRY_SECONDS`）。
-- **运行中的 workspace 背后的行消失，按错误处理。** `flush()` 返回 `False`，落盘记录 ERROR（`WorkspaceRowsMissing`），workspace 进入死信。以前在第一次落盘之后，这种情况会被报告为已保存。
+- **后台落盘会报告缺失的行。** `flush()` 返回 `False` 并记录 `WorkspaceRowsMissing`。连续失败后，工作区进入死信列表。
 - 在 PostgreSQL 上，落盘遇到外键错误（23503）现在计为失败；只有行锁超时（55P03）仍然不计数地重试。
 - **访问模式已移除。** workspace 不再有 `host` / `agent` 模式，也不会再因为模式不对抛 `PermissionError`：`bash` 之前不需要 `enter_agent_mode`，`write`、`edit`、`restore` 在 agent 工作期间也能执行，排在两条命令之间。`enter_agent_mode`、`enter_host_mode`、`set_workspace_access_mode`、`get_workspace_access_mode` 作为已弃用的调用保留，会发出警告；前三个会保存（除非 `flush=False`），最后一个恒返回 `"host"`。`virtual_access_mode` 不再写入 workspace 元数据，旧值在下一次 `ensure` 时移除。
-- **`run` 和 `agent_session` 只在结束时保存一次**，`write` / `edit` / `restore` 自己不再保存（以前需要离开 `agent` 模式时会保存）。以前切到 `agent` 模式时也会保存，所以第一条命令执行前宿主的写入已经在数据库里。保存抛异常时：如果代码块本身也抛了异常，抛出代码块的异常并把保存的异常附为备注；代码块成功时抛出保存的异常。日志内容是 `saving the workspace after <action> failed`，取代原来的 `workspace mode recovery failed`。
-- `workspace.run` 不再付两次模式切换的开销：一条没有内容要保存的命令在本地内存上约 0.12 毫秒（原 0.44），在 Redis 上约 4.5 毫秒（原 27）。
+- 后台模式下，**`run` 和 `agent_session` 在结束时请求一次落盘**。旧版切换到 Agent 模式时还会在第一条命令前触发落盘。现在宿主的 `write`、`edit`、`restore` 由后台线程或 `flush()` 完成落盘。使用内置持久化配置时，每次改动仍在返回前提交到 SQL。若结束时落盘抛出异常，且代码块本身也抛出异常，库会抛出代码块的异常并将落盘异常附为备注。代码块成功时则抛出落盘异常。日志内容是 `saving the workspace after <action> failed`，取代原来的 `workspace mode recovery failed`。
+- `workspace.run` 不再付两次模式切换的开销。使用内存仓储时，一条没有内容要保存的命令在本地内存上约 0.12 毫秒（原 0.44），在 Redis 上约 4.5 毫秒（原 27）。
 - **`find` 按起点的写法输出路径**，和真实的 find 一致：`find src` 输出 `src/app.py`，`find .`（或不写路径）输出 `./src/app.py`，只有起点是绝对路径时才输出绝对路径。以前一律输出绝对路径，所以 `find chapters -name '*.md' | sed 's#^chapters/##'` 什么都没改。`-path` 按输出的形式匹配。`find -delete` 仍然报告它删掉的绝对路径。宿主如果从相对起点的 `find` 输出里读路径，现在拿到的是相对路径。
 - `python`、`perl`、`sh`、`bash`、`node` 等被拒绝时会给出该用哪些命令，不再只是 "Try: help"。
 - 进程替换 `<( ... )` 有了自己的解析错误（`unsupported_process_substitution`）；以前会被当成名为 `(sort` 的文件。
@@ -36,7 +45,15 @@
 
 ### 修复
 
-- **SQLite：保存较慢时不再丢命令日志。** 以前别的连接占着文件的写锁超过等待时间，后台线程就直接丢掉这批日志。现在文件忙时最多尝试三次才丢弃；其他错误仍然立即丢弃。
+- **持久化 workspace 关闭前会保存所有批次。** 如果保存失败或释放前又有写入尚未落盘，`close(db)` 会抛出异常并保留运行时状态。落盘时发现要更新的文件行丢失，也会报告失败。
+- **保存后重新打开时，已移动或删除的种子文件不再出现在原路径。** SQL 仓储可以在一次落盘中保存文件名互换、删除后同名重建等操作。Redis 增量写入也不会再使已删除的文件重现。
+- **同一租户、同一 ID 在不同数据库中的 workspace 相互隔离。** 新 handle 若只用来保存，首次要传 `workspace.flush(db)`。绑定后，`flush()` 和 `on_change` 只针对该数据库。
+- **单文件大小、节点数和总字节数限制也适用于初始文件和后续补充的种子文件。** 写入时按 UTF-8 字节数判断增长，字符数相同也可能超限。
+- **`cp a d && rm a` 遇到已存在的 `d/a` 时会停在复制这一步。** `cp -t` 和 `mv -t` 要求目标是已有目录。`rm`、`rmdir` 和 `mv` 的源路径末段不能是 `.` 或 `..`。
+- **`find` 按非、与、或的优先级短路求值，只允许一个末尾动作。** `find . -name a -o -name b -delete` 只删除匹配 `b` 的项。要同时选中两者，用 `find . \( -name a -o -name b \) -delete`。不支持的表达式会在执行动作前报错。
+- `find -print0 | xargs -0` 使用 NUL 分隔路径，保留文件名中的换行符。`grep -F` 按字面量匹配形似正则表达式的文本。
+- 本地镜像增量维护目录索引和字节数。Redis 目录读取和目录概览各使用一份一致的快照，内置节点对象按需创建。
+- 仍使用异步命令日志的配置在 SQLite 文件忙时，日志线程会尝试三次才丢弃整批日志。遇到其他写入错误时仍会立即丢弃。
 - **命名字符类**（`[[:space:]]`、`[[:digit:]]`、`[[:alpha:]]` 等）在 `grep`、`rg`、`sed`、`awk` 里可以用了。以前它们被当成一组普通字母，结果什么都匹配不到，也不报错。字母只算 ASCII，和 `tr` 一样。写了不存在的类，或者只写一对方括号的 `[:space:]`，会报错。
 - **`ls -l` 的大小按字节算，** 和 `wc -c` 一致。以前显示的是字符数，非 ASCII 文本会偏小。
 - **多线程下的内存仓储：** 另一个线程往别的 workspace 里加文件时，命令可能抛出 `dictionary changed size during iteration`。现在新增行在锁内进行，查找时遍历的是一份副本。
@@ -46,7 +63,7 @@
 - **`grep -c`** 会列出没有匹配的文件，计数为 `0`；`rg -c` 不列，和真实的 rg 一致。
 - **使用数据库仓储时，`rm` 抛 `InvalidRequestError`，而且数据库里的行从未被删除。** `rmdir`、`find -delete`、覆盖已有文件的 `mv` 同样如此。命令相关的测试都跑在内存仓储上，走的是另一条路径。现在删除先记在运行中的 workspace 里，由保存流程在库自己的连接上删除对应的行，和其他变更一样；自定义 `NodeRepository` 可以提供 `delete_nodes`（没有时，逐行加载后通过保存用的会话删除）。
 - `mv` 不再同时通过请求会话写被移动的那一行。那次写入会在请求事务里留下一个行锁，保存流程可能因此等待。
-- **改动超过 64 个文件时，`flush()` 返回 `True` 但仍有修改未保存**：它只写一批，其余留给后台线程。现在会一直写到全部保存为止。
+- **改动超过 64 个文件时，`flush()` 返回 `True` 但仍有修改未保存**：它只写一批，其余留给后台线程。现在会继续保存，达到重试上限时仍有改动则返回 `False`。
 - 未命名的调用者进入了上次保存之后新建的目录，或者它已保存的当前目录被另一个 agent 删除时，保存会因外键失败。现在会话行会写入新目录的 id，或者 `/workspace`。
 - **`patch --unified` 和 `edit --find` / `--replace` 接受以 `--` 开头的值。** 以前这些选项后面的词会被当成另一个选项，所以直接写在参数里的 unified diff（第一行是 `--- a/file`）会被拒绝并提示 "require either --unified …"，`edit f --find '--quiet' --replace '--verbose'` 则提示 "require --find and --replace"。
 - **`mv a a`** 的提示是 "redirect: file already exists … rerun the same command with >|"，这个建议对 `mv` 不适用。现在会说明两者是同一个文件。

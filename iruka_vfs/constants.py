@@ -58,7 +58,11 @@ VFS_MAX_WORKSPACE_NODES = int(os.getenv("VFS_MAX_WORKSPACE_NODES", "10000"))
 VFS_MAX_WORKSPACE_BYTES = int(os.getenv("VFS_MAX_WORKSPACE_BYTES", str(64 * 1024 * 1024)))
 # How long a clean (fully checkpointed) mirror may sit in Redis untouched. 0 keeps it forever.
 VFS_REDIS_MIRROR_TTL_SECONDS = int(os.getenv("VFS_REDIS_MIRROR_TTL_SECONDS", str(7 * 24 * 3600)))
+VFS_REDIS_SHARD_MIN_NODES = int(os.getenv("VFS_REDIS_SHARD_MIN_NODES", "4096"))
+VFS_REDIS_SHARD_CACHE_BYTES = int(os.getenv("VFS_REDIS_SHARD_CACHE_BYTES", str(32 * 1024 * 1024)))
 VFS_FAILURE_LOG_MAX_CHARS = int(os.getenv("VFS_FAILURE_LOG_MAX_CHARS", "300"))
 VFS_ROOT = "/workspace"
 VFS_ACCESS_MODE_HOST = "host"
 VFS_ACCESS_MODE_AGENT = "agent"
+# Per workspace, in SQL sequence order. Zero disables automatic trimming.
+VFS_CHANGE_JOURNAL_MAX_EVENTS = int(os.getenv("VFS_CHANGE_JOURNAL_MAX_EVENTS", "10000"))

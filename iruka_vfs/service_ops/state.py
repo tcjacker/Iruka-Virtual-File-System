@@ -27,7 +27,7 @@ from iruka_vfs.workspace_state_store import (
 logger = logging.getLogger(__name__)
 
 _workspace_cache_lock = threading.Lock()
-_workspace_cache: dict[tuple[str, int], dict[str, Any]] = {}
+_workspace_cache: dict[tuple[str, str, int], dict[str, Any]] = {}
 
 _log_lock = threading.Lock()
 _log_engine: Engine | None = None
@@ -48,32 +48,58 @@ _redis_client_lock = threading.Lock()
 _redis_client: Any | None = None
 
 
-def get_cached_workspace_state(scope_key: str, workspace_id: int) -> dict[str, Any] | None:
+def _workspace_key(scope_key: str, workspace_id: int, tenant_key: str | None) -> tuple[str, str, int]:
+    from iruka_vfs.mirror.context import effective_tenant_key
+
+    return scope_key, effective_tenant_key(tenant_key), int(workspace_id)
+
+
+def get_cached_workspace_state(scope_key: str, workspace_id: int, *, tenant_key: str | None = None) -> dict[str, Any] | None:
+    key = _workspace_key(scope_key, workspace_id, tenant_key)
     with _workspace_cache_lock:
-        item = _workspace_cache.get((scope_key, workspace_id))
+        item = _workspace_cache.get(key)
         if not item:
             return None
         return dict(item)
 
 
-def set_cached_workspace_state(scope_key: str, workspace_id: int, payload: dict[str, Any]) -> None:
+def set_cached_workspace_state(
+    scope_key: str, workspace_id: int, payload: dict[str, Any], *, tenant_key: str | None = None
+) -> None:
+    key = _workspace_key(scope_key, workspace_id, tenant_key)
     with _workspace_cache_lock:
-        _workspace_cache[(scope_key, workspace_id)] = dict(payload)
+        _workspace_cache[key] = dict(payload)
 
 
-def clear_cached_workspace_state(scope_key: str, workspace_id: int) -> None:
+def clear_cached_workspace_state(scope_key: str, workspace_id: int, *, tenant_key: str | None = None) -> None:
+    key = _workspace_key(scope_key, workspace_id, tenant_key)
     with _workspace_cache_lock:
-        _workspace_cache.pop((scope_key, workspace_id), None)
+        _workspace_cache.pop(key, None)
 
 
-def register_runtime_seed(workspace_id: int, tenant_key: str, workspace_seed: WorkspaceSeed) -> None:
+def register_runtime_seed(
+    workspace_id: int, tenant_key: str, workspace_seed: WorkspaceSeed, *, scope_key: str | None = None
+) -> None:
+    from iruka_vfs.mirror.context import effective_workspace_scope
+
+    scope = scope_key or effective_workspace_scope()
     with runtime_state.runtime_seed_lock:
-        runtime_state.runtime_seeds[(tenant_key, int(workspace_id))] = workspace_seed
+        runtime_state.runtime_seeds[(scope, tenant_key, int(workspace_id))] = workspace_seed
 
 
-def get_registered_runtime_seed(workspace_id: int, tenant_key: str) -> WorkspaceSeed | None:
+def get_registered_runtime_seed(workspace_id: int, tenant_key: str, *, scope_key: str | None = None) -> WorkspaceSeed | None:
+    from iruka_vfs.mirror.context import active_workspace_scope
+
+    scope = scope_key or active_workspace_scope()
     with runtime_state.runtime_seed_lock:
-        return runtime_state.runtime_seeds.get((tenant_key, int(workspace_id)))
+        if scope:
+            return runtime_state.runtime_seeds.get((scope, tenant_key, int(workspace_id)))
+        # Legacy callers without a database context can only resolve an unambiguous seed.
+        matches = [
+            seed for (_, tenant, number), seed in runtime_state.runtime_seeds.items()
+            if tenant == tenant_key and number == int(workspace_id)
+        ]
+        return matches[0] if len(matches) == 1 else None
 
 
 def _log_worker_current() -> bool:

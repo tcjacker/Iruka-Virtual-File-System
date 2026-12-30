@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 import queue
 import threading
+from weakref import WeakValueDictionary
 from typing import Any
 
 from sqlalchemy.engine import Engine
@@ -12,7 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 workspace_cache_lock = threading.Lock()
 workspace_cache: dict[tuple[str, int], dict[str, Any]] = {}
 runtime_seed_lock = threading.Lock()
-runtime_seeds: dict[tuple[str, int], Any] = {}
+runtime_seeds: dict[tuple[str, str, int], Any] = {}
 
 log_lock = threading.Lock()
 log_engine: Engine | None = None
@@ -47,7 +48,9 @@ active_workspace_context = threading.local()
 
 local_workspace_mirrors: dict[str, Any] = {}
 local_workspace_indexes: dict[tuple[str, int, str], str] = {}
-local_workspace_locks: dict[str, threading.Lock] = {}
+# A closing workspace and anyone already waiting to reopen it must share a lock.
+# The registry can forget it as soon as the last holder or waiter is gone.
+local_workspace_locks: WeakValueDictionary = WeakValueDictionary()
 local_checkpoint_condition = threading.Condition()
 local_checkpoint_queue = deque()
 local_checkpoint_enqueued: set[str] = set()
@@ -74,6 +77,9 @@ mem_cache_metrics: dict[str, int] = {
     "flush_error": 0,
     "checkpoint_retry": 0,
     "checkpoint_dead_letter": 0,
+    "checkpoint_recovered": 0,
+    "checkpoint_orphan_requeue": 0,
+    "checkpoint_blocked_retry": 0,
     "checkpoint_requeue": 0,
     "evicted": 0,
 }

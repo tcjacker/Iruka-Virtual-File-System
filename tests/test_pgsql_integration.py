@@ -486,6 +486,49 @@ class PostgreSQLIntegrationTest(unittest.TestCase):
 
         self._run_bounded(body)
 
+    def test_refresh_uses_committed_rows_while_the_request_has_an_open_edit(self) -> None:
+        def body() -> None:
+            with self.SessionLocal() as db:
+                workspace = self._converged_workspace(db, "runtime:refresh-isolation")
+                workspace.ensure(db, include_tree=False)
+                node = db.scalar(select(VFSFileNode).where(
+                    VFSFileNode.workspace_id == workspace.workspace_id, VFSFileNode.name == "demo.txt"
+                ))
+                node.content_text = "request-only"
+                db.flush()
+                workspace.refresh(db, include_tree=False)
+                self.assertEqual(workspace.read_file(db, "files/demo.txt"), "hello")
+                db.rollback()
+                self.assertEqual(node.content_text, "hello")
+                workspace.close(db)
+
+        self._run_bounded(body)
+
+    def test_swapped_names_and_a_recreated_path_commit_together(self) -> None:
+        from unittest.mock import patch
+
+        from iruka_vfs.mirror import checkpoint
+        from tests.support import without_background_checkpoints
+
+        def body() -> None:
+            with self.SessionLocal() as db:
+                workspace = self._converged_workspace(db, "runtime:reused-paths")
+                with without_background_checkpoints(self.SessionLocal), patch.object(checkpoint, "MEMORY_CACHE_FLUSH_BATCH", 1):
+                    workspace.write(db, "a", "A")
+                    workspace.write(db, "b", "B")
+                    self.assertTrue(workspace.flush())
+                    result = workspace.bash(
+                        db, "mv a tmp && mv b a && mv tmp b && rm files/demo.txt && echo replacement > files/demo.txt"
+                    )
+                    self.assertEqual(result["exit_code"], 0, result["stderr"])
+                    self.assertTrue(workspace.flush())
+                    self.assertEqual(self._stored_files(workspace.workspace_id), {
+                        "a": "B", "b": "A", "demo.txt": "replacement\n",
+                    })
+                    workspace.close(db)
+
+        self._run_bounded(body)
+
     def test_removed_and_moved_files_reach_the_database(self) -> None:
         def body() -> None:
             with self.SessionLocal() as db:

@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy.orm import Session
 
 from iruka_vfs.constants import VFS_ROOT
+from iruka_vfs.errors import ChangeHistoryExpired
 from iruka_vfs.runtime_seed import WorkspaceSeed
 
 logger = logging.getLogger(__name__)
+_BIND_LOCK = threading.Lock()
 
 
 def _append_save_note(exc: Exception, *, workspace_id: int, tenant_id: str, save_exc: Exception) -> None:
@@ -48,8 +51,8 @@ def _log_save_failure(
 class AgentShell:
     """Command runner handed out by ``VirtualWorkspace.agent_session``.
 
-    Commands run without a save in between; the workspace is saved once when the
-    session ends. ``agent`` names the caller: each name has its own working directory.
+    Background mode flushes on exit. Sync mode commits each command's durable
+    changes separately. Each named ``agent`` has its own working directory.
     """
 
     workspace: "VirtualWorkspace"
@@ -88,6 +91,7 @@ class VirtualWorkspace:
     tenant_id: str
     persistence_binding: str | None = None
     closed: bool = False
+    _scope_key: str | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def workspace_id(self) -> int:
@@ -202,6 +206,7 @@ class VirtualWorkspace:
         unusable afterwards; build a new one with ``create_workspace`` to reopen a
         durable workspace.
         """
+        from iruka_vfs.change_events import _remove_handle_listeners
         from iruka_vfs.service_ops.lifecycle import close_workspace
 
         if self.closed:
@@ -209,6 +214,7 @@ class VirtualWorkspace:
         self._assert_bound_db(db)
         payload = close_workspace(db, self.workspace, tenant_id=self.tenant_id)
         object.__setattr__(self, "closed", True)
+        _remove_handle_listeners(self)
         return payload
 
     def edit(
@@ -238,8 +244,9 @@ class VirtualWorkspace:
     def history(self, db: Session, path: str, *, include_content: bool = False) -> list[dict[str, Any]]:
         """Versions of a file, newest first: ``{version, current, chars, replaced_at}``.
 
-        The first entry is the current content; the rest are what the last few writes
-        replaced. History lives with the live workspace only, see ``VFS_FILE_HISTORY_*``.
+        The first entry is the current content. Sync mode stores earlier
+        versions in SQL. Background mode keeps them in the live mirror.
+        Both use the retention limits in ``VFS_FILE_HISTORY_*``.
         """
         from iruka_vfs.service_ops.file_api import get_workspace_file_history
 
@@ -267,14 +274,67 @@ class VirtualWorkspace:
             tenant_id=self.tenant_id,
         )
 
+    def _assert_journal(self, db: Session) -> None:
+        from iruka_vfs.mirror.context import assert_workspace_tenant
+        from iruka_vfs.mirror.durability import check_engine, durable_background, synchronous_writes
+        from iruka_vfs.service_ops.bootstrap import _engine_of
+
+        self._assert_bound_db(db)
+        if not (synchronous_writes() or durable_background()):
+            raise ValueError("durable change replay requires a persistent SQL repository and Redis")
+        assert_workspace_tenant(self.workspace, self.tenant_id)
+        check_engine(_engine_of(db))
+
+    def read_changes(self, db: Session, *, after: int = 0, limit: int = 100) -> list[dict[str, Any]]:
+        """Read committed events after an exclusive workspace sequence, even without Redis.
+
+        If the sequence has expired, ChangeHistoryExpired gives the retained bounds.
+        """
+        from iruka_vfs.change_journal import read_changes
+
+        self._assert_journal(db)
+        return read_changes(db, self.workspace_id, self.tenant_id, after=after, limit=limit)
+
+    def deliver_changes(
+        self, db: Session, *, consumer: str, callback: Callable[[dict[str, Any]], Any], limit: int = 100
+    ) -> int:
+        """Resume a named consumer, acknowledging each successful callback in SQL.
+
+        A callback that raises stops this page. A crash before acknowledgment
+        can repeat an event. Use its stable event_id to deduplicate effects.
+        """
+        from iruka_vfs.change_journal import deliver_changes
+
+        self._assert_journal(db)
+        return deliver_changes(db, self.workspace_id, self.tenant_id, consumer=consumer, callback=callback, limit=limit)
+
+    def recover_change_cursor(
+        self, db: Session, *, expired: ChangeHistoryExpired, resume_from: Literal["earliest", "latest"]
+    ) -> int:
+        """Explicitly accept a named consumer's gap and return its new exclusive sequence.
+
+        Pass the exception from deliver_changes. "earliest" replays all retained events.
+        After rebuilding a consumer, "latest" skips through the last event the exception
+        identified. Events committed during that rebuild are still delivered.
+        """
+        from iruka_vfs.change_journal import recover_change_cursor
+
+        self._assert_journal(db)
+        return recover_change_cursor(db, self.workspace_id, self.tenant_id, expired=expired, resume_from=resume_from)
+
     def on_change(self, callback) -> Any:
         """Call ``callback(event)`` for each change to this workspace made in this process.
 
+        Delivery starts once this handle is bound to its database. It ends when
+        the handle is closed, collected, or the subscription is removed.
         Returns a function that stops the notifications. See ``iruka_vfs.add_change_listener``.
+        For durable SQL replay use ``deliver_changes`` or ``read_changes``.
         """
-        from iruka_vfs.change_events import add_change_listener
+        from iruka_vfs.change_events import _register_listener
 
-        return add_change_listener(callback, workspace_id=self.workspace_id, tenant_id=self.tenant_id)
+        if self.closed:
+            raise RuntimeError(f"workspace handle for workspace {self.workspace_id} is closed")
+        return _register_listener(callback, workspace_id=self.workspace_id, tenant_id=self.tenant_id, owner=self)
 
     def file_tree(self, db: Session, path: str = VFS_ROOT) -> dict[str, Any]:
         """Return the nested ``{path, name, type, children}`` tree under ``path``."""
@@ -291,7 +351,7 @@ class VirtualWorkspace:
 
     @contextmanager
     def agent_session(self, db: Session, *, guidance: str = "full", agent: str | None = None) -> Iterator[AgentShell]:
-        """A batch of commands, saved once at the end.
+        """Run a batch of commands with shared guidance and agent settings.
 
         ::
 
@@ -299,8 +359,10 @@ class VirtualWorkspace:
                 shell.run("cd /workspace/files")
                 shell.run("edit a.md --find x --replace y")
 
-        The workspace is saved when the block ends, also when it raises. Other agents and
-        the host may use the workspace meanwhile. ``agent`` gives this session its own
+        The built-in SQL + Redis modes commit each command's log and changes
+        before returning. Background mode also attempts a final checkpoint
+        when the block ends, even when it raises. Other agents
+        and the host may use the workspace meanwhile. ``agent`` gives this session its own
         working directory and task guidance; sessions that share a name (or pass none)
         share them. ``guidance`` sets the default for every command in the session;
         ``"compact"`` leaves the workspace outline and path hints out of each result.
@@ -320,7 +382,14 @@ class VirtualWorkspace:
         successful body whose save raises gets the save error. A save that could not be
         completed yet (``flush`` returned False) is left to the background checkpoint.
         """
+        from iruka_vfs.mirror.durability import synchronous_writes
+
         self._assert_bound_db(db)
+        if synchronous_writes():
+            # Each command has its own commit boundary. An extra Redis probe
+            # here could fail after a successful, fully published command.
+            yield
+            return
         action_exc: Exception | None = None
         try:
             yield
@@ -344,7 +413,7 @@ class VirtualWorkspace:
             raise action_exc
 
     # ------------------------------------------------------------------
-    # Explicit tier: bash runs a command without saving, for an agent turn that
+    # In background mode bash skips the final flush, for an agent turn that
     # spans several requests or DB sessions, where no single `with
     # agent_session(...)` block can stay open. The caller calls flush() at the end.
     # ------------------------------------------------------------------
@@ -376,25 +445,30 @@ class VirtualWorkspace:
         )
 
     def flush(self, db: Session | None = None) -> bool:
-        """Write unsaved changes to the repository. False means they are still unsaved.
+        """Confirm pending changes in the repository.
 
-        ``db`` is only used to learn which database the workspace lives in, for a process
-        that has not called ``ensure`` yet (a worker that only saves what others wrote).
-        Nothing is written through it.
+        In background mode False means the save could not be confirmed. SQL
+        may have committed already. Retry flush without repeating the edit.
+        Both built-in SQL + Redis modes verify pending SQL state even if
+        the Redis queue is empty. Read back the file and version to resolve
+        an unknown commit outcome.
+
+        A new handle needs ``db`` on its first call to identify the database. Later
+        calls can omit it. Nothing is written through the caller's session.
         """
         from iruka_vfs.service_ops.file_api import flush_workspace
 
         if self.closed:
             return True
-        scope_key = None
         if db is not None:
             from iruka_vfs.service_ops.bootstrap import _ensure_checkpoint_worker_for_db
-            from iruka_vfs.workspace_mirror import workspace_scope_for_db
 
             self._assert_bound_db(db)
             _ensure_checkpoint_worker_for_db(db)
-            scope_key = workspace_scope_for_db(db)
-        return flush_workspace(self.workspace_id, tenant_id=self.tenant_id, scope_key=scope_key)
+        if self._scope_key is None:
+            logger.warning("cannot flush an unbound workspace handle; call workspace.flush(db) or ensure(db) first")
+            return False
+        return flush_workspace(self.workspace_id, tenant_id=self.tenant_id, scope_key=self._scope_key, db=db)
 
     def enter_agent_mode(self, db: Session, *, flush: bool = True) -> str:
         """Deprecated: there are no access modes. Saves if ``flush``; ``bash`` needs no call first."""
@@ -448,15 +522,29 @@ class VirtualWorkspace:
         return self.workspace_seed
 
     def _assert_bound_db(self, db: Session) -> str:
-        from iruka_vfs.service_ops.bootstrap import persistence_binding_for_db
+        from iruka_vfs.mirror.context import workspace_scope_for_db
+        from iruka_vfs.service_ops.bootstrap import _assert_workspace_persistence_binding, persistence_binding_for_db
 
         if self.closed:
             raise RuntimeError(f"workspace handle for workspace {self.workspace_id} is closed")
-        current_binding = persistence_binding_for_db(db)
+        # A freshly constructed handle may wrap a row already bound by a
+        # previous one. Check that row even if the first call is flush or close.
+        current_binding = (
+            _assert_workspace_persistence_binding(db, self.workspace)
+            if self._scope_key is None else persistence_binding_for_db(db)
+        )
+        scope_key = workspace_scope_for_db(db)
+        # Bind once even if two threads race on the handle's first call. The
+        # scope, unlike the URL, distinguishes independent in-memory databases.
+        if self._scope_key is None and current_binding:
+            with _BIND_LOCK:
+                if self._scope_key is None and self.persistence_binding in (None, "", current_binding):
+                    object.__setattr__(self, "persistence_binding", current_binding)
+                    object.__setattr__(self, "_scope_key", scope_key)
         if self.persistence_binding and self.persistence_binding != current_binding:
             raise ValueError(
                 f"workspace handle is bound to persistence target '{self.persistence_binding}', got '{current_binding}'"
             )
-        if not self.persistence_binding:
-            object.__setattr__(self, "persistence_binding", current_binding)
+        if self._scope_key is not None and self._scope_key != scope_key:
+            raise ValueError("workspace handle is bound to a different in-memory database engine")
         return current_binding

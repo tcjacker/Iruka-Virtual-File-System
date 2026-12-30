@@ -346,6 +346,7 @@ class CharacterClassTest(ShellCommandsTestBase):
                 self.assertEqual(self._out(command, self.FILES), expected)
 
     def test_text_that_only_looks_like_a_class_is_left_alone(self) -> None:
+        self.assertEqual(self._out("grep -F '(a+)+' t", {"t": "(a+)+\n"}), "(a+)+")
         files = {"/workspace/t.txt": "x[[:space:]]y\n"}
         self.assertEqual(self._out("grep -F '[[:space:]]' /workspace/t.txt", files), "x[[:space:]]y")
         self.assertEqual(self._out(r"grep -o '\[\[:space' /workspace/t.txt", files), "[[:space")

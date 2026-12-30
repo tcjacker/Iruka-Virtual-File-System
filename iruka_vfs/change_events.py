@@ -5,13 +5,38 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import weakref
 from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from iruka_vfs.sdk.workspace_handle import VirtualWorkspace
 
 logger = logging.getLogger(__name__)
 
-_listeners_lock = threading.Lock()
-_listeners: list[tuple[Callable[[dict[str, Any]], None], int | None, str | None]] = []
+
+@dataclass(frozen=True, slots=True)
+class _Listener:
+    callback: Callable[[dict[str, Any]], None]
+    workspace_id: int | None
+    tenant_id: str | None
+    owner: weakref.ReferenceType[VirtualWorkspace] | None
+
+    def matches(self, event: dict[str, Any], scope_key: str) -> bool:
+        if self.workspace_id is not None and self.workspace_id != event["workspace_id"]:
+            return False
+        if self.tenant_id is not None and self.tenant_id != event["tenant_id"]:
+            return False
+        if self.owner is None:
+            return True
+        # A handle may have subscribed before its first database call.
+        owner = self.owner()
+        return owner is not None and not owner.closed and owner._scope_key is not None and owner._scope_key == scope_key
+
+
+_listeners_lock = threading.RLock()
+_listeners: dict[object, _Listener] = {}
 
 
 def add_change_listener(
@@ -31,16 +56,43 @@ def add_change_listener(
     locked: keep it short, hand real work to a queue, and do not call back into the same
     workspace from it. An exception raised by a callback is logged and otherwise ignored.
     """
-    entry = (callback, int(workspace_id) if workspace_id is not None else None, str(tenant_id) if tenant_id else None)
-    with _listeners_lock:
-        _listeners.append(entry)
+    return _register_listener(callback, workspace_id=workspace_id, tenant_id=tenant_id)
+
+
+def _register_listener(
+    callback: Callable[[dict[str, Any]], None],
+    *,
+    workspace_id: int | None,
+    tenant_id: str | None,
+    owner: VirtualWorkspace | None = None,
+) -> Callable[[], None]:
+    # Each subscription has its own token, even when the same callback is
+    # registered twice. Neither the registry nor remove() keeps the handle alive.
+    token = object()
 
     def remove() -> None:
         with _listeners_lock:
-            if entry in _listeners:
-                _listeners.remove(entry)
+            _listeners.pop(token, None)
 
+    listener = _Listener(
+        callback,
+        int(workspace_id) if workspace_id is not None else None,
+        str(tenant_id) if tenant_id else None,
+        weakref.ref(owner, lambda _ref: remove()) if owner is not None else None,
+    )
+    with _listeners_lock:
+        if owner is not None and owner.closed:
+            raise RuntimeError(f"workspace handle for workspace {owner.workspace_id} is closed")
+        _listeners[token] = listener
     return remove
+
+
+def _remove_handle_listeners(owner: VirtualWorkspace) -> None:
+    """Release callbacks on close, including callbacks capturing the handle."""
+    with _listeners_lock:
+        for token, listener in list(_listeners.items()):
+            if listener.owner is not None and listener.owner() is owner:
+                _listeners.pop(token, None)
 
 
 def record_change(mirror, kind: str, path: str, *, node_type: str, version: int | None, old_path: str | None = None) -> None:
@@ -63,19 +115,24 @@ def encode_pending_changes(mirror) -> list[str]:
 
 
 def dispatch_pending_changes(mirror) -> None:
+    from iruka_vfs import runtime_state
+
     events, mirror.pending_events = list(mirror.pending_events), []
     if not events:
         return
     with _listeners_lock:
-        listeners = list(_listeners)
+        listeners = list(_listeners.values())
     for event in events:
-        for callback, workspace_id, tenant_id in listeners:
-            if workspace_id is not None and workspace_id != event["workspace_id"]:
+        for listener in listeners:
+            if not listener.matches(event, mirror.scope_key):
                 continue
-            if tenant_id is not None and tenant_id != event["tenant_id"]:
-                continue
+            # A callback may read another workspace. Keep its tenant, scope,
+            # agent and mirror separate from the command that is still running.
+            context = vars(runtime_state.active_workspace_context)
+            previous = context.copy()
+            context.clear()
             try:
-                callback(dict(event))
+                listener.callback(dict(event))
             except Exception:
                 logger.exception(
                     "workspace change listener failed: workspace_id=%s kind=%s path=%s",
@@ -83,6 +140,9 @@ def dispatch_pending_changes(mirror) -> None:
                     event["kind"],
                     event["path"],
                 )
+            finally:
+                context.clear()
+                context.update(previous)
 
 
 def workspace_changes_channel() -> str:

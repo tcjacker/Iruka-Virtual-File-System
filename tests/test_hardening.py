@@ -30,6 +30,40 @@ def _handle(workspace_id: int, files: dict[str, str] | None = None, *, row=None)
 
 
 class WorkspaceTotalLimitsTest(_converged.ConvergedApiTestBase):
+    def test_plain_and_bulk_bootstrap_validate_the_entire_seed_before_writing(self) -> None:
+        repositories = self.dependency_resolution.resolve_vfs_repositories()
+        with self.SessionLocal() as db:
+            for method in ("ensure", "bootstrap_snapshot"):
+                for setting, value in (("VFS_MAX_FILE_BYTES", 3), ("VFS_MAX_WORKSPACE_BYTES", 6), ("VFS_MAX_WORKSPACE_NODES", 4)):
+                    handle = self._handle(1106, {"a": "汉", "docs/b": "💻"})
+                    with self.subTest(method=method, setting=setting), patch.object(constants, setting, value):
+                        with self.assertRaisesRegex(WorkspaceLimitError, setting):
+                            getattr(handle, method)(db, include_tree=False)
+                        self.assertEqual(repositories.node.list_workspace_nodes(db, 1106, "test-tenant"), [])
+
+    def test_workspace_bytes_count_utf8_on_create_and_replace(self) -> None:
+        handle = self._handle(1104, {"/workspace/a": "abcd"})
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            with patch.object(constants, "VFS_MAX_WORKSPACE_BYTES", 5):
+                with self.assertRaises(WorkspaceLimitError):
+                    handle.write(db, "b", "好")
+                with self.assertRaises(WorkspaceLimitError):
+                    handle.write(db, "a", "你好")  # fewer characters, more bytes
+                self.assertEqual(handle.read_directory(db, "."), {"/workspace/a": "abcd"})
+                handle.write(db, "a", "😺a")
+                with self.assertRaises(WorkspaceLimitError):
+                    handle.edit(db, "a", "a", "文")
+            with patch.object(constants, "VFS_MAX_WORKSPACE_BYTES", 1):
+                handle.write(db, "a", "abcd")  # shrink while over the new limit
+                self.assertEqual(handle.read_file(db, "a"), "abcd")
+
+    def test_host_write_can_replace_an_existing_root_file_with_a_namesake(self) -> None:
+        handle = self._handle(1105, {"a": "original", "sub/a": "keep"})
+        with self.SessionLocal() as db:
+            self.assertFalse(handle.write(db, "a", "updated")["created"])
+            self.assertEqual(handle.read_directory(db, "."), {"/workspace/a": "updated", "/workspace/sub/a": "keep"})
+
     def test_node_limit_refuses_new_files_and_directories(self) -> None:
         handle = self._handle(1101)
         with self.SessionLocal() as db:
@@ -296,6 +330,19 @@ class RedisStoreHardeningTest(unittest.TestCase):
     def tearDown(self) -> None:
         _redis_harness.EphemeralRedisFlowTest.tearDown(self)
 
+    def test_deletes_survive_a_content_delta_and_checkpoint(self) -> None:
+        handle = _handle(1132, {"x": "old", "y": "remove"})
+        with self.SessionLocal() as db:
+            result = handle.bash(db, "echo new >| x && rm y")
+            self.assertEqual(result["exit_code"], 0, result["stderr"])
+            self.assertTrue(handle.flush())
+            self.assertEqual(handle.read_directory(db, "."), {"/workspace/x": "new\n"})
+            result = handle.bash(db, "touch temp && echo newer >| x && rm temp")
+            self.assertEqual(result["exit_code"], 0, result["stderr"])
+            self.assertTrue(handle.flush())
+            self.assertEqual(handle.read_directory(db, "."), {"/workspace/x": "newer\n"})
+            handle.close(db)
+
     def test_a_checkpoint_whose_queue_entry_was_lost_is_put_back(self) -> None:
         from iruka_vfs.mirror import checkpoint
         from iruka_vfs.mirror.keys import workspace_due_key, workspace_queue_key
@@ -440,6 +487,9 @@ class RedisStoreHardeningTest(unittest.TestCase):
             with patch.object(store, "workspace_lock", expiring_lock):
                 with self.assertRaisesRegex(WorkspaceLockLostError, "VFS_REDIS_LOCK_TIMEOUT_SECONDS"):
                     handle.write(db, "/workspace/files/demo.txt", "after")
+                # Even an initial read records guidance in the metadata.
+                with self.assertRaises(WorkspaceLockLostError):
+                    handle.bash(db, "cat files/demo.txt")
             self.assertEqual(handle.read_file(db, "/workspace/files/demo.txt"), "before")
             handle.close(db)
 
@@ -678,6 +728,201 @@ class DeletesReachTheDatabaseTest(unittest.TestCase):
 
             return {path(row): (row.content_text if row.node_type == "file" else None) for row in rows.values()}
 
+    def test_reopening_with_new_seed_files_checks_growth_before_writing(self) -> None:
+        with self.SessionLocal() as db:
+            first = self._workspace(db, 91, {"a": "1234", "deleted": "old"})
+            self._ok(first, db, "rm deleted")
+            first.close(db)
+            original = self._stored(91)
+            seed = {"a": "ignored", "deleted": "ignored", "d/b": "汉", "d/c": "x"}
+            for method in ("ensure", "bootstrap_snapshot"):
+                for setting, limit in (("VFS_MAX_WORKSPACE_BYTES", 7), ("VFS_MAX_WORKSPACE_NODES", 5)):
+                    with self.subTest(method=method, setting=setting), patch.object(constants, setting, limit):
+                        reopened = _handle(91, seed, row=first.workspace)
+                        with self.assertRaisesRegex(WorkspaceLimitError, setting):
+                            getattr(reopened, method)(db, include_tree=False)
+                        self.assertEqual(self._stored(91), original)
+                aliases = _handle(91, {"b": "one", "/workspace/b": "two"}, row=first.workspace)
+                with self.assertRaisesRegex(ValueError, "duplicate workspace seed path"):
+                    getattr(aliases, method)(db, include_tree=False)
+                self.assertEqual(self._stored(91), original)
+            # Directories count once, and only retained contents consume bytes.
+            with patch.object(constants, "VFS_MAX_WORKSPACE_BYTES", 8), patch.object(
+                constants, "VFS_MAX_WORKSPACE_NODES", 6
+            ):
+                final = _handle(91, seed, row=first.workspace)
+                final.ensure(db, include_tree=False)
+                self.assertEqual(final.read_directory(db, "."), {
+                    "/workspace/a": "1234", "/workspace/d/b": "汉", "/workspace/d/c": "x",
+                })
+                final.close(db)
+
+    def test_existing_files_are_not_charged_for_ignored_seed_content(self) -> None:
+        with self.SessionLocal() as db:
+            first = self._workspace(db, 92, {})
+            first.write(db, "mine", "kept")
+            first.close(db)
+            with patch.object(constants, "VFS_MAX_WORKSPACE_BYTES", 1), patch.object(
+                constants, "VFS_MAX_FILE_BYTES", 1
+            ), patch.object(constants, "VFS_MAX_WORKSPACE_NODES", 1):
+                reopened = _handle(92, {"mine": "does not replace the file"}, row=first.workspace)
+                self.assertEqual(reopened.read_file(db, "mine"), "kept")
+                reopened.close(db)
+
+    def test_path_reuse_and_swaps_are_saved_even_across_batch_boundaries(self) -> None:
+        from iruka_vfs.mirror import checkpoint
+
+        cases = [
+            ("rm a && echo new > a", {"a": "new\n", "b": "B"}),
+            ("mv a c && echo new > a", {"a": "new\n", "b": "B", "c": "A"}),
+            ("mv a c && mv b a && mv c b", {"a": "B", "b": "A"}),
+            ("rm a && mv b a", {"a": "B"}),
+            ("rm a && mkdir a && mv b a/b", {"a": None, "a/b": "B"}),
+        ]
+        with self.SessionLocal() as db, patch.object(checkpoint, "MEMORY_CACHE_FLUSH_BATCH", 1):
+            for workspace_id, (command, expected) in enumerate(cases, 81):
+                with self.subTest(command=command):
+                    handle = self._workspace(db, workspace_id, {"a": "A", "b": "B"})
+                    self._ok(handle, db, command)
+                    self.assertTrue(handle.flush())
+                    stored = {"": None, "/workspace": None}
+                    stored.update({f"/workspace/{key}": value for key, value in expected.items()})
+                    self.assertEqual(self._stored(workspace_id), stored)
+
+    def test_directory_moves_leave_a_reachable_tree_after_each_batch(self) -> None:
+        from iruka_vfs.mirror import checkpoint
+
+        with self.SessionLocal() as db, patch.object(checkpoint, "MEMORY_CACHE_FLUSH_BATCH", 1):
+            handle = self._workspace(db, 91, {"x/y/dir/a": "hello"})
+            self._ok(handle, db, "mv x/y y && mv x y/dir/x")
+            ref = checkpoint.resolve_workspace_ref_for_flush(91, tenant_key="test-tenant")
+            self.assertEqual(checkpoint.run_checkpoint_cycle(ref), (True, True))
+            stored = self._stored(91)
+            self.assertIn("/workspace/x", stored)
+            self.assertEqual(stored["/workspace/y/dir/a"], "hello")
+            self.assertTrue(handle.flush())
+            self.assertIn("/workspace/y/dir/x", self._stored(91))
+
+    def test_multi_statement_deletes_follow_the_stored_parent_links(self) -> None:
+        with self.SessionLocal() as db:
+            handle = self._workspace(db, 92, {f"x/y/a{i}": "hello" for i in range(501)})
+            self._ok(handle, db, "mv x/y y && rm -r x && rm -r y && mkdir x && echo hi > x/new")
+            self.assertTrue(handle.flush())
+            self.assertEqual(self._stored(92), {"": None, "/workspace": None, "/workspace/x": None,
+                                                "/workspace/x/new": "hi\n"})
+
+    def test_reused_row_id_in_another_workspace_is_not_overwritten(self) -> None:
+        from sqlalchemy import delete
+
+        with self.SessionLocal() as db:
+            handle = self._workspace(db, 93, {"a": "hello"})
+            handle.write(db, "a", "pending")
+            db.execute(delete(VFSFileNode).where(VFSFileNode.name == "a"))
+            db.commit()
+            self._workspace(db, 94, {"b": "world"})
+            original = self._stored(94)
+            self.assertFalse(handle.flush())
+            self.assertEqual(self._stored(94), original)
+            self.assertEqual(handle.read_file(db, "a"), "pending")
+
+    def test_staged_names_roll_back_when_writing_the_final_paths_fails(self) -> None:
+        from iruka_vfs.dependency_resolution import resolve_vfs_repositories
+
+        with self.SessionLocal() as db:
+            handle = self._workspace(db, 80, {"a": "A", "b": "B"})
+            original = self._stored(80)
+            self._ok(handle, db, "mv a c && mv b a && mv c b")
+            repository = resolve_vfs_repositories().node
+            with patch.object(type(repository), "update_node_content", side_effect=RuntimeError("offline")):
+                self.assertFalse(handle.flush())
+            self.assertEqual(self._stored(80), original)
+            self.assertTrue(handle.flush())
+            self.assertEqual(self._stored(80), {**original, "/workspace/a": "B", "/workspace/b": "A"})
+
+    def test_removed_and_renamed_seed_files_stay_gone_on_reopen(self) -> None:
+        files = {"old": "A", "docs/remove": "B"}
+        with self.SessionLocal() as db:
+            handle = self._workspace(db, 89, files)
+            self._ok(handle, db, "mv old moved && rm -r docs")
+            handle.close(db)
+            expected = {"/workspace/moved": "A"}
+            for seed in ({}, files, {**files, "added": "C"}):
+                with self.subTest(seed=seed):
+                    reopened = _handle(89, seed, row=handle.workspace)
+                    reopened.bootstrap_snapshot(db, include_tree=False)
+                    if "added" in seed:
+                        expected["/workspace/added"] = "C"
+                    self.assertEqual(reopened.read_directory(db, "."), expected)
+                    self.assertNotIn("/workspace/docs", self._stored(89))
+                    reopened.close(db)
+
+    def test_existing_node_update_does_not_succeed_when_the_row_has_disappeared(self) -> None:
+        from sqlalchemy import delete
+
+        with self.SessionLocal() as db:
+            handle = self._workspace(db, 90, {"a": "old", "b": "kept"})
+            handle.edit(db, "a", "old", "pending")
+            db.execute(delete(VFSFileNode).where(VFSFileNode.name == "a"))
+            db.commit()
+            self.assertFalse(handle.flush())
+            self.assertEqual(handle.read_file(db, "a"), "pending")
+            self.assertEqual(self._stored(90)["/workspace/b"], "kept")
+
+    def test_changed_file_missing_from_repository_stays_dirty(self) -> None:
+        from sqlalchemy import delete
+
+        with self.SessionLocal() as db:
+            handle = self._workspace(db, 86, {"a": "old"})
+            handle.write(db, "a", "unsaved")
+            handle.write(db, "b", "also pending")
+            db.execute(delete(VFSFileNode).where(VFSFileNode.name == "a"))
+            db.commit()
+            self.assertFalse(handle.flush())
+            self.assertEqual(self._stored(86), {"": None, "/workspace": None})
+            self.assertEqual(handle.read_file(db, "a"), "unsaved")
+            with self.assertRaisesRegex(RuntimeError, "could not flush"):
+                handle.close(db)
+            self.assertFalse(handle.closed)
+
+    def test_close_drains_batches_and_a_bounded_flush_cannot_report_early_success(self) -> None:
+        from iruka_vfs.mirror import checkpoint
+        from iruka_vfs.service_ops import file_api
+
+        with self.SessionLocal() as db, patch.object(checkpoint, "MEMORY_CACHE_FLUSH_BATCH", 2):
+            handle = self._workspace(db, 87, {})
+            expected = {f"/workspace/f{i}": str(i) for i in range(7)}
+            for path, value in expected.items():
+                handle.write(db, path, value)
+            with patch.object(file_api, "_MAX_FLUSH_PASSES", 1):
+                self.assertFalse(handle.flush())
+                with self.assertRaisesRegex(RuntimeError, "could not flush"):
+                    handle.close(db)
+            self.assertFalse(handle.closed)
+            self.assertTrue(handle.close(db)["released"])
+            reopened = _handle(87, {}, row=handle.workspace)
+            self.assertEqual(reopened.read_directory(db, "."), expected)
+
+    def test_close_does_not_discard_a_write_arriving_after_flush(self) -> None:
+        from iruka_vfs.mirror import checkpoint
+
+        with self.SessionLocal() as db:
+            handle = self._workspace(db, 88, {"a": "old"})
+            handle.write(db, "a", "before")
+            real_cycle = checkpoint.run_checkpoint_cycle
+
+            def write_after_save(ref):
+                outcome = real_cycle(ref)
+                handle.append(db, "a", "+after")
+                return outcome
+
+            with patch.object(checkpoint, "run_checkpoint_cycle", side_effect=write_after_save):
+                with self.assertRaisesRegex(RuntimeError, "close"):
+                    handle.close(db)
+            self.assertFalse(handle.closed)
+            self.assertEqual(handle.read_file(db, "a"), "before+after")
+            self.assertTrue(handle.close(db)["released"])
+            self.assertEqual(self._stored(88)["/workspace/a"], "before+after")
+
     def test_removed_files_and_directories_leave_the_database(self) -> None:
         files = {"/workspace/files/demo.txt": "hello", "/workspace/docs/a.md": "a", "/workspace/docs/deep/b.md": "b"}
         with self.SessionLocal() as db:
@@ -726,6 +971,7 @@ class DeletesReachTheDatabaseTest(unittest.TestCase):
             # Another agent removes it (the one inside is refused), so nobody changed directory.
             removed = handle.bash(db, "rm -r /workspace/tmp", agent="other")
             self.assertEqual((removed["exit_code"], removed["stderr"]), (0, ""))
+            self.assertEqual(handle.bash(db, "pwd")["stdout"], "/workspace")
             self.assertTrue(handle.flush())
             self.assertEqual(self._stored(55), {"": None, "/workspace": None})
             self.assertFalse(self.service_state.get_workspace_state_store().peek_workspace(55, tenant_key="test-tenant").dirty)
@@ -786,6 +1032,29 @@ class UncommittedWorkspaceRowTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         _persistent_harness.WorkspaceRefreshTest.tearDown(self)
+
+    def test_cold_setup_does_not_discard_or_commit_pending_host_metadata(self) -> None:
+        self.enterContext(without_background_checkpoints(self.SessionLocal))
+        with self.SessionLocal(autoflush=True) as db:
+            row = VFSWorkspace(id=43, tenant_id="test-tenant", runtime_key="runtime:hardening-43",
+                               metadata_json={"host": "original"})
+            db.add(row)
+            db.commit()
+            db.refresh(row)
+            handle = _handle(43, row=row)
+            row.metadata_json = {"host": "pending"}
+            for setup in (handle.ensure, handle.bootstrap_snapshot):
+                with self.assertRaisesRegex(iruka_vfs.WorkspaceNotCommittedError, "commit or roll back"):
+                    setup(db, include_tree=False)
+                self.assertIn(row, db.dirty)
+                self.assertEqual(row.metadata_json, {"host": "pending"})
+                with self.SessionLocal() as other:
+                    self.assertEqual(other.get(VFSWorkspace, 43).metadata_json, {"host": "original"})
+                    self.assertIsNone(other.scalar(select(VFSFileNode)))
+            db.commit()
+            handle.ensure(db, include_tree=False)
+            self.assertEqual(row.metadata_json["host"], "pending")
+            handle.close(db)
 
     def test_ensure_refuses_a_workspace_row_that_is_not_committed(self) -> None:
         from iruka_vfs.service_ops.state import get_workspace_state_store
@@ -1191,6 +1460,26 @@ class RedisReadReuseTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return reads
 
+    def test_host_reads_use_one_snapshot_even_for_nested_directories(self) -> None:
+        files = {f"/workspace/docs/f{index}.md": f"text {index}" for index in range(60)}
+        handle = self._handle(1430, files)
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            handle.write(db, "docs/sub/note", "unsaved")
+            reads = self._count_mirror_reads()
+            self.assertEqual(handle.read_file(db, "docs/sub/note"), "unsaved")
+            self.assertEqual(len(reads), 1)
+            reads.clear()
+            self.assertEqual(handle.read_directory(db, "docs", recursive=False), files)
+            self.assertEqual(len(reads), 1)
+            reads.clear()
+            files["/workspace/docs/sub/note"] = "unsaved"
+            directory = handle.read_directory(db, "docs")
+            self.assertEqual(directory, files)
+            self.assertEqual(list(directory), sorted(files))
+            self.assertEqual(len(reads), 1)
+            handle.close(db)
+
     def test_a_command_reads_the_mirror_a_fixed_number_of_times(self) -> None:
         files = {f"/workspace/docs/f{index}.md": f"needle {index}\n" for index in range(30)}
         handle = self._handle(1431, files)
@@ -1228,6 +1517,19 @@ class RedisReadReuseTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         return stores
+
+    def test_find_delete_publishes_a_single_tree(self) -> None:
+        store = self.service_state.get_workspace_state_store()
+        handle = self._handle(1439, {f"docs/sub/f{index}": str(index) for index in range(60)})
+        with self.SessionLocal() as db:
+            handle.ensure(db, include_tree=False)
+            stores = self._record_stores(store)
+            result = handle.bash(db, "find docs -delete")
+            self.assertEqual(result["exit_code"], 0, result["stderr"])
+            self.assertEqual(stores.count(False), 1)
+            self.assertTrue(handle.flush())
+            self.assertEqual(handle.read_directory(db, "."), {})
+            handle.close(db)
 
     def test_reading_commands_do_not_store_the_files_again(self) -> None:
         from iruka_vfs.service_ops.state import get_workspace_state_store

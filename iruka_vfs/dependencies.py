@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from iruka_vfs.configuration import RepositoryBackend, RuntimeProfile, WorkspaceStateBackend
+from iruka_vfs.configuration import Durability, RepositoryBackend, RuntimeProfile, WorkspaceStateBackend
 from iruka_vfs.sqlalchemy_models import (
     AgentWorkspace as DefaultAgentWorkspace,
     VFSFileNode,
@@ -30,6 +30,7 @@ class VFSDependencies:
     runtime_profile: RuntimeProfile = "persistent"
     repository_backend: RepositoryBackend | None = None
     workspace_state_backend: WorkspaceStateBackend | None = None
+    durability: Durability = "background"
 
 
 _dependencies: VFSDependencies | None = None
@@ -37,6 +38,22 @@ _dependencies: VFSDependencies | None = None
 
 def configure_vfs_dependencies(dependencies: VFSDependencies) -> None:
     global _dependencies
+    from iruka_vfs.dependency_resolution import resolve_repository_backend, resolve_workspace_state_backend
+
+    if dependencies.durability not in ("background", "sync"):
+        raise ValueError("durability must be 'background' or 'sync'")
+    if dependencies.durability == "sync":
+        from iruka_vfs.workspace_state_store import RedisWorkspaceStateStore
+
+        if (
+            resolve_repository_backend(dependencies) not in ("pgsql", "sqlalchemy")
+            or resolve_workspace_state_backend(dependencies) != "redis"
+        ):
+            raise ValueError("durability='sync' requires a SQL repository and Redis workspace state")
+        if dependencies.workspace_state_store is not None and not isinstance(
+            dependencies.workspace_state_store, RedisWorkspaceStateStore
+        ):
+            raise ValueError("durability='sync' requires a RedisWorkspaceStateStore with private snapshots")
     _dependencies = dependencies
     try:
         import queue
@@ -69,18 +86,7 @@ def configure_vfs_dependencies(dependencies: VFSDependencies) -> None:
         runtime_state.mem_cache_current_bytes = 0
         runtime_state.mem_cache_worker_started = False
         runtime_state.mem_cache_session_maker = None
-        runtime_state.mem_cache_metrics = {
-            "cache_hit": 0,
-            "cache_miss": 0,
-            "write_ops": 0,
-            "flush_ok": 0,
-            "flush_conflict": 0,
-            "flush_error": 0,
-            "checkpoint_retry": 0,
-            "checkpoint_dead_letter": 0,
-            "checkpoint_requeue": 0,
-            "evicted": 0,
-        }
+        runtime_state.mem_cache_metrics = dict.fromkeys(runtime_state.mem_cache_metrics, 0)
 
         runtime_state.worker_generation += 1
         runtime_state.workspace_checkpoint_worker_started = False
