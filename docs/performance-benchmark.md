@@ -50,6 +50,14 @@ The first two Redis runs use an in-memory repository to compare sharding off and
 
 The final four runs use a temporary SQLite file with foreign keys and WAL. The first three SQLite runs compare sharding off, plain JSON shards (`--legacy-shards`) and the current lazy decoder with identical history, agent and journal persistence. In synchronous mode each write includes SQL commit and Redis publication. Here `flush_ms` measures only the final check for pending changes. The last run measures foreground recovery records in background mode and times the final checkpoint separately. Both modes include SQL command logging in shell timings. Compare the same file count on the same hardware. Remote PostgreSQL latency needs a separate measurement.
 
+### Background write backlog
+
+```bash
+python scripts/bench_large_workspace.py --store redis --repository sqlite --files 350 --backlog-bytes 8192
+```
+
+With the worker paused, create distinct files and compare median latency over the first and last 50 writes. The byte count sums string parameters of recovery table INSERT and UPDATE statements. Physical disk traffic will differ. The script then deletes its own Redis namespace, times recovery and flush, and verifies every file.
+
 ## Reading the parity results
 
 | Result | Meaning |

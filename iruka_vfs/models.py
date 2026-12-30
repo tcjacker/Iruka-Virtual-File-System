@@ -42,6 +42,8 @@ class WorkspaceMirror:
     checkpoint_revision: int = 0
     dirty_content_node_ids: set[int] = field(default_factory=set)
     dirty_structure_node_ids: set[int] = field(default_factory=set)
+    # Transaction-local edits since the last foreground SQL generation.
+    changed_node_ids: set[int] = field(default_factory=set, repr=False, compare=False)
     dirty_session: bool = False
     dirty_workspace_metadata: bool = False
     next_temp_id: int = -1
@@ -89,3 +91,10 @@ class WorkspaceMirror:
     # Distinguish a known empty SQL history from legacy snapshots that
     # predate receipt tracking and therefore have no baseline to compare.
     checkpoint_baseline_known: bool = False
+
+    def mark_node_dirty(self, node_id: int, *, structure: bool) -> None:
+        """Track both work since checkpoint and edits in this SQL transaction."""
+        dirty = self.dirty_structure_node_ids if structure else self.dirty_content_node_ids
+        dirty.add(node_id)
+        if self.background_id:
+            self.changed_node_ids.add(node_id)

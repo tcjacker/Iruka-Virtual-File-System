@@ -67,7 +67,7 @@ With the built-in `persistent` profile, both modes commit changes to SQL before 
 
 | `durability` | When the operation returns successfully | When the file, history and agent tables are current |
 | --- | --- | --- |
-| `"background"` (default) | One transaction has committed the pending edits to a recovery row per workspace and written any events and command log to their own tables. | After the background checkpoint finishes or `workspace.flush(db)` returns `True`. |
+| `"background"` (default) | One transaction has committed the pending edits to a recovery manifest and any associated node rows and written any events and command log to their own tables. | After the background checkpoint finishes or `workspace.flush(db)` returns `True`. |
 | `"sync"` | SQL has committed the affected rows, events and command log together. | Immediately. |
 
 ```python
@@ -94,7 +94,7 @@ If `iruka_vfs.WorkspaceDurabilityError` is raised, check `exc.committed` before 
 
 `flush()` cannot resolve an earlier ambiguous commit.
 
-**Before upgrading either mode**, pause writes, confirm `workspace.flush(db)` on the old background version and stop all old processes. Install the five additional tables with `Base.metadata.create_all(engine)` from `iruka_vfs.sqlalchemy_models` or the [PostgreSQL migration](sql/virtual_fs_sync_postgresql.sql). To import old history and named agents, keep the complete Redis snapshot and follow the [upgrade guide](docs/api-upgrade-guide.md) before reopening workspaces.
+**Before upgrading either mode**, pause writes, confirm `workspace.flush(db)` on the old background version and stop all old processes. Install the six additional tables with `Base.metadata.create_all(engine)` from `iruka_vfs.sqlalchemy_models` or the [PostgreSQL migration](sql/virtual_fs_sync_postgresql.sql). To import old history and named agents, keep the complete Redis snapshot and follow the [upgrade guide](docs/api-upgrade-guide.md) before reopening workspaces.
 
 ## Repository Layout
 
@@ -328,7 +328,7 @@ The read-modify-write happens under the workspace lock, so an append cannot inte
 
 `workspace.close(db)` releases the live mirror and its caches. With a durable repository it saves every batch first. If saving fails or new changes are pending at release, it raises and keeps the live state. Stop writers, address any save error and retry on the same handle. With in-memory repositories (`ephemeral-local`, `ephemeral-redis`), closing discards the nodes, session and command logs. Reopen with a new handle after a successful close.
 
-SQL command logs have no automatic retention limit. Plan how to archive or remove old `virtual_shell_commands` rows. The in-memory command log keeps the newest `VFS_IN_MEMORY_COMMAND_LOG_MAX` entries (default 2000).
+Built-in SQL logs keep the newest `VFS_COMMAND_LOG_MAX_ENTRIES` commands per tenant and workspace across all sessions (default `10000`, `0` for unlimited). The next command prunes older rows in its own transaction. Archive existing logs before upgrading if you need a longer audit trail. The in-memory command log keeps the newest `VFS_IN_MEMORY_COMMAND_LOG_MAX` entries (default 2000).
 
 In background mode, a successful `ensure(db)` prepares the database connection factory used by later `workspace.flush()` calls.
 

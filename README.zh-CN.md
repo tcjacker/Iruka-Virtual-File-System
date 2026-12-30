@@ -69,7 +69,7 @@ python3 -m compileall iruka_vfs examples/standalone_sqlite_demo.py
 
 | `durability` | 操作成功返回时 | 文件、历史和 Agent 表何时更新完毕 |
 | --- | --- | --- |
-| `"background"`（默认） | SQL 中每个工作区用一行恢复记录合并待落盘改动，变更事件和命令日志也已写入各自的表。 | 后台落盘完成，或 `workspace.flush(db)` 返回 `True` 时。 |
+| `"background"`（默认） | SQL 中每个工作区用恢复清单和按需拆分的节点记录保存待落盘改动，变更事件和命令日志也已写入各自的表。 | 后台落盘完成，或 `workspace.flush(db)` 返回 `True` 时。 |
 | `"sync"` | 正式表的改动、变更事件和命令日志已在同一事务中提交。 | 立即。 |
 
 ```python
@@ -96,7 +96,7 @@ configure_vfs_dependencies(
 
 `flush()` 无法判断上一次操作是否已提交。
 
-**两种模式升级前**，都要先暂停写入，用旧版后台配置确认 `workspace.flush(db)` 返回 `True`，再停止所有旧版进程。请从 `iruka_vfs.sqlalchemy_models` 导入 `Base`，用 `Base.metadata.create_all(engine)` 或 [PostgreSQL 迁移脚本](sql/virtual_fs_sync_postgresql.sql) 安装五张附加表。若要导入旧历史和命名 Agent 状态，请保留完整的 Redis 快照，重新打开工作区前先阅读[升级指南](docs/api-upgrade-guide.zh-CN.md)。
+**两种模式升级前**，都要先暂停写入，用旧版后台配置确认 `workspace.flush(db)` 返回 `True`，再停止所有旧版进程。请从 `iruka_vfs.sqlalchemy_models` 导入 `Base`，用 `Base.metadata.create_all(engine)` 或 [PostgreSQL 迁移脚本](sql/virtual_fs_sync_postgresql.sql) 安装六张附加表。若要导入旧历史和命名 Agent 状态，请保留完整的 Redis 快照，重新打开工作区前先阅读[升级指南](docs/api-upgrade-guide.zh-CN.md)。
 
 ## 仓库结构
 
@@ -329,7 +329,7 @@ with workspace.agent_session(db) as shell:
 
 `workspace.close(db)` 会释放运行时镜像及相关缓存。使用持久化仓储时会先保存所有批次。如果保存失败，或释放前又有未保存的改动，调用会抛出异常并保留运行时状态。暂停写入、解决保存错误后，可用原 handle 重试。使用内存仓储（`ephemeral-local`、`ephemeral-redis`）时会直接丢弃节点、session 和命令日志。成功关闭后要重新打开，请新建 handle。
 
-SQL 命令日志没有自动清理上限，请自行安排 `virtual_shell_commands` 旧记录的归档或清理。内存命令日志只保留最新的 `VFS_IN_MEMORY_COMMAND_LOG_MAX` 条（默认 2000）。
+内置 SQL 命令日志按租户和工作区跨会话保留最近 `VFS_COMMAND_LOG_MAX_ENTRIES` 条记录（默认 `10000`，`0` 表示不限）。下一条命令会在同一事务内按命令 ID 清理超限记录。需要长期审计时请先归档或关闭清理。内存命令日志只保留最新的 `VFS_IN_MEMORY_COMMAND_LOG_MAX` 条（默认 2000）。
 
 后台模式下，`ensure(db)` 成功后会准备好 `workspace.flush()` 使用的数据库连接工厂。
 

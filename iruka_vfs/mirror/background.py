@@ -13,11 +13,13 @@ from sqlalchemy import delete, insert, select, update
 from iruka_vfs.errors import WorkspaceDurabilityError, WorkspaceRowsMissing
 from iruka_vfs.mirror.receipt import CheckpointReceipt
 from iruka_vfs.sqlalchemy_models import VFSBackgroundWrite as Pending, VFSFileNode
+from iruka_vfs.sqlalchemy_repo import pending_nodes
 from iruka_vfs.sqlalchemy_repo.session import checkpoint_payload
 from iruka_vfs.workspace_state_serialization import _decode_node, _serialize_node_payload
 
 
 _MARKER = "_iruka_background_v1"
+_INLINE_NODE_LIMIT = 16
 
 
 def generation(session):
@@ -69,7 +71,8 @@ def _snapshot(mirror, receipt=None):
     if receipt and not (structure or content or removed or session_dirty or metadata_dirty):
         return None
     nodes = []
-    for key in sorted(structure | content):
+    inline = not pending_nodes.is_incremental(mirror)
+    for key in (sorted(structure | content) if inline else ()):
         row = _serialize_node_payload(mirror.nodes[key])
         row["parent_id"] = remap.get(row["parent_id"], row["parent_id"])
         nodes.append(row)
@@ -103,9 +106,11 @@ def record_write(db, session, mirror):
     """Replace outstanding work under the SQL lock, before the client sees success."""
     from iruka_vfs.sqlalchemy_repo.workspace_state import validate_background_payload
 
-    token = uuid4().hex
     payload = _snapshot(mirror)
-    validate_background_payload(db, payload)
+    incremental = pending_nodes.is_incremental(mirror) or len(payload["nodes"]) > _INLINE_NODE_LIMIT
+    token = "n" + uuid4().hex[1:] if incremental else uuid4().hex
+    rows = pending_nodes.replace_nodes(db, mirror, payload) if incremental else payload["nodes"]
+    validate_background_payload(db, {**payload, "nodes": rows})
     values = dict(generation=token, session_id=session.id, payload=payload)
     if mirror.background_id:
         result = db.execute(update(Pending).where(
@@ -125,6 +130,8 @@ def advance_checkpoint(db, session, mirror, receipt):
 
     remaining = _snapshot(mirror, receipt)
     if remaining is None:
+        if pending_nodes.is_incremental(mirror):
+            pending_nodes.clear_nodes(db, mirror)
         if mirror.background_id:
             result = db.execute(delete(Pending).where(*_scope(mirror), Pending.generation == mirror.background_id))
             if result.rowcount != 1:
@@ -132,6 +139,8 @@ def advance_checkpoint(db, session, mirror, receipt):
             _marker(session, None)
         return checkpoint_auxiliary_state(db, mirror, receipt.remap)
     if mirror.background_id:
+        if pending_nodes.is_incremental(mirror):
+            pending_nodes.replace_nodes(db, mirror, remaining, receipt)
         result = db.execute(update(Pending).where(
             *_scope(mirror), Pending.generation == mirror.background_id,
         ).values(payload=remaining))
@@ -182,12 +191,13 @@ def restore_delta(db, session, mirror):
     mirror.revision = data["revision"]
     mirror.next_temp_id = data["next_temp_id"]
     expected = set(data["structure"]) | set(data["content"])
-    if len(data["nodes"]) != len(expected) or {row["id"] for row in data["nodes"]} != expected:
+    rows = pending_nodes.read_nodes(db, mirror, data)
+    if len(rows) != len(expected) or {row["id"] for row in rows} != expected:
         raise WorkspaceRowsMissing("the SQL background record has incomplete node updates")
     mirror.deleted_node_ids = data["deleted"]
     for key in data["deleted"]:
         mirror.nodes.pop(key, None)
-    for row in data["nodes"]:
+    for row in rows:
         if row["workspace_id"] != mirror.workspace_id or row["tenant_id"] != mirror.tenant_key:
             raise WorkspaceDurabilityError("background node belongs to another workspace")
         mirror.nodes[row["id"]] = _decode_node(VFSFileNode, row, mirror.tenant_key)

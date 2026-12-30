@@ -226,7 +226,7 @@ class DurableWritesIntegrationTest(unittest.TestCase):
             # Exercise the published upgrade SQL against an existing PostgreSQL
             # schema. Applying it twice must also leave all constraints usable.
             additions = {"virtual_file_versions", "virtual_named_agents", "virtual_change_events", "virtual_change_cursors",
-                         "virtual_background_writes"}
+                         "virtual_background_writes", "virtual_background_nodes"}
             prior = [table for table in Base.metadata.sorted_tables if table.name not in additions]
             Base.metadata.create_all(self.engine, tables=prior)
             migration = Path(__file__).resolve().parents[1] / "sql" / "virtual_fs_sync_postgresql.sql"

@@ -66,13 +66,22 @@ The same keyword works with `VFSDependencies` and `build_profile_persistent_depe
 
 1. Pause writes. With the old background configuration, check that `workspace.flush(db)` returns `True` for each workspace with pending changes, including dead letters. Resolve failures before proceeding. Sync refuses a dirty background mirror.
 2. Stop all old processes, including checkpoint workers. Back up SQL and the complete Redis snapshot together. To carry over history and named agents, keep the original mirror and its history key intact. Delay `close(db)`, `refresh(db)` and Redis cleanup until import is complete.
-3. Install all five additional tables before starting the new version, even if you keep the default mode. They are `virtual_background_writes`, `virtual_named_agents`, `virtual_file_versions`, `virtual_change_events` and `virtual_change_cursors`. On PostgreSQL, run the [migration](../sql/virtual_fs_sync_postgresql.sql) in one transaction in the schema containing `vfs_workspaces`. Alternatively, run the following once on your SQLAlchemy engine.
+3. Install all six additional tables before starting the new version, even if you keep the default mode. They are `virtual_background_nodes`, `virtual_background_writes`, `virtual_named_agents`, `virtual_file_versions`, `virtual_change_events` and `virtual_change_cursors`. On PostgreSQL, run the [migration](../sql/virtual_fs_sync_postgresql.sql) in one transaction in the schema containing `vfs_workspaces`. Alternatively, run the following once on your SQLAlchemy engine.
 
    ```python
    from iruka_vfs.sqlalchemy_models import Base
 
    Base.metadata.create_all(engine)
    ```
+
+   Upgrading from the five-table release adds only `virtual_background_nodes` and the command retention index. The PostgreSQL migration includes the index. When upgrading existing tables via `create_all`, run the following separately.
+
+   ```sql
+   CREATE INDEX IF NOT EXISTS idx_virtual_commands_retention
+       ON virtual_shell_commands (tenant_id, session_id, id);
+   ```
+
+   **Before running any commands**, agree on `VFS_COMMAND_LOG_MAX_ENTRIES` across processes. The first command, including a verification command in the next step, trims old rows. Set the limit to `0` or archive old logs first if you need them all.
 
 4. To migrate history and named agents held only in Redis, first run the new version in `sync` mode with other writers stopped. Call `workspace.ensure(db)` for each workspace before any background access. The first call attempts to import data from a clean old mirror whose checkpoint receipt matches SQL. Verify known versions with `workspace.history(db, path, include_content=True)` and directories with `workspace.run(db, "pwd", agent="writer")`.
 5. Before resuming writes, choose a common `VFS_CHANGE_JOURNAL_MAX_EVENTS` limit. If you have an existing journal larger than the new default of `10000`, archive older events or set the limit to `0` before the next file change if you need to keep them.
@@ -90,7 +99,7 @@ Each host write and each shell command chain commits its own transaction before 
 
 Every returned command result has a positive `command_id` identifying a committed `virtual_shell_commands` row. A read-only command also writes a log. A nonzero exit records the failure and can still commit earlier successful steps in the chain. The log, file events and any changes to the workspace commit together. If the log insert fails before commit, that transaction rolls back. Neither mode uses the async logging queue, even with `VFS_ASYNC_COMMAND_LOGGING=1`.
 
-Each log includes the command, parsed segments, agent name when supplied, exit code, timestamps, output and a summary of artifacts. `VFS_COMMAND_LOG_MAX_STDOUT_CHARS` (default `8000`) and `VFS_COMMAND_LOG_MAX_STDERR_CHARS` (default `4000`) bound logged output. `VFS_COMMAND_LOG_MAX_ARTIFACT_CHARS` (default `2000`) controls when the summary is shortened. The log uses `␀` for NUL characters. These settings leave the command response unchanged. SQL command logs have no automatic retention limit. Plan for archiving and cleanup separately from change events.
+Each log includes the command, parsed segments, agent name when supplied, exit code, timestamps, output and a summary of artifacts. `VFS_COMMAND_LOG_MAX_STDOUT_CHARS` (default `8000`) and `VFS_COMMAND_LOG_MAX_STDERR_CHARS` (default `4000`) bound logged output. `VFS_COMMAND_LOG_MAX_ARTIFACT_CHARS` (default `2000`) controls when the summary is shortened. The log uses `␀` for NUL characters. These settings leave the command response unchanged. Built-in SQL logs keep the newest `VFS_COMMAND_LOG_MAX_ENTRIES` commands per tenant and workspace across all sessions (default `10000`, `0` for unlimited). The next command trims excess rows in the same transaction, ordered by command ID. Archive existing logs before upgrading or set the limit to zero to preserve them. Expired IDs are no longer queryable. Change-event retention is independent.
 
 Both modes preserve the tree, contents, versions, retained history, workspace metadata, default working directory, named agents’ directories and task guidance. A named agent’s `cd` or verification read can change its state without emitting a file event. A deleted working directory falls back to `/workspace`. Redis provides locks and the live mirror. Live notifications are best effort.
 
@@ -104,11 +113,11 @@ A successful `flush()` cannot resolve an earlier ambiguous result. Blindly retry
 
 ### Background checkpoint recovery
 
-In `background`, each write replaces one row in `virtual_background_writes` for the workspace and tenant. The row contains pending edits, retained history and agent state. It is committed with the generation marker `_iruka_background_v1` in `VFSShellSession.env_json`, the events and any command log. Direct reads of `virtual_file_nodes`, `virtual_file_versions` and `virtual_named_agents` can lag behind the workspace API. In `sync`, the foreground transaction updates those tables directly.
+In `background`, each write replaces one row in `virtual_background_writes` for the workspace and tenant. The row tracks pending edits, retained history and agent state. Above 16 dirty nodes the foreground transaction moves pending nodes into `virtual_background_nodes`. Further writes replace only affected nodes until the last batch clears the backlog. It is committed with the generation marker `_iruka_background_v1` in `VFSShellSession.env_json`, the events and any command log. Direct reads of `virtual_file_nodes`, `virtual_file_versions` and `virtual_named_agents` can lag behind the workspace API. In `sync`, the foreground transaction updates those tables directly.
 
 The background worker records `pending_checkpoint_id` in Redis before each batch. Each SQL batch writes the file rows, updates the remaining recovery record and saves a receipt under `_iruka_checkpoint_v1` in the session. The final batch updates history and named agents and removes the recovery row and generation marker. Preserve both reserved session fields in host code. If the worker crashes after commit, the next worker can use the receipt to confirm temporary node IDs without inserting duplicates.
 
-The pending row contains only references to previous bodies already saved in `virtual_file_versions`. Outstanding edits are combined on each write, so a large backlog increases foreground work. PostgreSQL rejects names longer than 255 characters and NUL in names, file bodies or historical versions before committing the recovery record.
+The pending row contains only references to previous bodies already saved in `virtual_file_versions`. The manifest still scales with pending IDs and unsaved history. PostgreSQL rejects names longer than 255 characters and NUL in names, file bodies or historical versions before committing the recovery record.
 
 After losing Redis or restoring an old snapshot, reconnect to the same database and call `workspace.ensure(db)` or read the workspace. The library rebuilds from the checkpointed tree and the pending SQL record. To bring the file, history and agent tables up to date, check that `workspace.flush(db)` returns `True`. Retry a failed checkpoint after resolving its cause. Repeating the original command can duplicate its effects.
 

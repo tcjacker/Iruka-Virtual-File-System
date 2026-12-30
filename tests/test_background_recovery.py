@@ -14,7 +14,9 @@ from iruka_vfs import (
 )
 from iruka_vfs.errors import WorkspaceRowsMissing
 from iruka_vfs.mirror import checkpoint
-from iruka_vfs.sqlalchemy_models import VFSBackgroundWrite, VFSShellCommand, VFSShellSession, VFSWorkspace
+from iruka_vfs.sqlalchemy_models import (
+    VFSBackgroundNode, VFSBackgroundWrite, VFSShellCommand, VFSShellSession, VFSWorkspace,
+)
 from tests.support import InMemoryRedis, without_background_checkpoints
 from tests.test_durable_writes import DurableWorkspaceHarness
 
@@ -316,3 +318,36 @@ class BackgroundRecoveryTest(DurableWorkspaceHarness):
         self.assertEqual(self.store.get_dead_letter_count(), 0)
         self.assertIsNone(self._pending())
         self.assertEqual(self._stored()["demo.txt"], "seedonetwo")
+
+    def test_incremental_backlog_tracks_rewrites_moves_deletions_and_rollback(self):
+        from tests.test_redis_shards import _HashRedis
+
+        self.client = _HashRedis()
+        for i in range(35):
+            self.work.write(self.db, f"batch/item{i}", "x" * 8192)
+        self.assertTrue(self._pending().payload["incremental"])
+        self.assertNotIn("x" * 100, str(self._pending().payload))
+        self.work.bash(self.db, "mv batch/item3 moved && rm batch/item4 && touch batch/item5")
+        self.work.write(self.db, "moved", "kept")
+        with patch.object(Session, "commit", side_effect=RuntimeError("abort")):
+            with self.assertRaises(WorkspaceDurabilityError):
+                self.work.bash(self.db, "echo lost >> moved && rm batch/item6")
+        self.client = _HashRedis()
+        self.assertEqual(self._versions("moved"), ["kept", "x" * 8192])
+        self.assertEqual(self.work.read_file(self.db, "batch/item6"), "x" * 8192)
+        self.assertNotIn("/workspace/batch/item4", self.work.read_directory(self.db, "."))
+        self.assertTrue(self.work.flush())
+        self.assertEqual(self._stored()["moved"], "kept")
+        with self.harness.SessionLocal() as db:
+            self.assertIsNone(db.scalar(select(VFSBackgroundNode.node_id)))
+
+    def test_missing_incremental_node_never_recovers_as_an_empty_file(self):
+        for i in range(20):
+            self.work.write(self.db, f"item{i}", "body")
+        with self.harness.SessionLocal() as db:
+            db.execute(delete(VFSBackgroundNode).where(VFSBackgroundNode.node_id == -1))
+            db.commit()
+        self.client = InMemoryRedis()
+        with self.assertRaisesRegex(WorkspaceRowsMissing, "incomplete node updates"):
+            self.work.read_file(self.db, "item0")
+        self.assertFalse(self.work.flush())

@@ -52,3 +52,13 @@ CREATE TABLE IF NOT EXISTS virtual_background_writes (
     payload JSON NOT NULL,
     PRIMARY KEY (workspace_id, tenant_id)
 );
+
+CREATE TABLE IF NOT EXISTS virtual_background_nodes (
+    workspace_id INTEGER NOT NULL REFERENCES vfs_workspaces (id) ON DELETE CASCADE,
+    tenant_id VARCHAR(128) NOT NULL,
+    node_id INTEGER NOT NULL,
+    payload JSON NOT NULL,
+    PRIMARY KEY (workspace_id, tenant_id, node_id)
+);
+CREATE INDEX IF NOT EXISTS idx_virtual_commands_retention
+    ON virtual_shell_commands (tenant_id, session_id, id);

@@ -61,7 +61,7 @@ class VFSShellSession(Base):
 
 class VFSShellCommand(Base):
     __tablename__ = "virtual_shell_commands"
-    __table_args__ = (Index("idx_virtual_shell_commands_tenant_session", "tenant_id", "session_id"),)
+    __table_args__ = (Index("idx_virtual_commands_retention", "tenant_id", "session_id", "id"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, default="default")
@@ -165,4 +165,15 @@ class VFSBackgroundWrite(Base):
     tenant_id: Mapped[str] = mapped_column(String(128), primary_key=True)
     session_id: Mapped[int] = mapped_column(Integer, nullable=False)
     generation: Mapped[str] = mapped_column(String(32), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
+class VFSBackgroundNode(Base):
+    """Latest outstanding body per node, including negative temporary IDs."""
+
+    __tablename__ = "virtual_background_nodes"
+
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("vfs_workspaces.id", ondelete="CASCADE"), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    node_id: Mapped[int] = mapped_column(Integer, primary_key=True)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False)
