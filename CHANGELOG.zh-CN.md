@@ -4,12 +4,12 @@
 
 ### 新增
 
-- **默认的 `background` 模式会先将待落盘改动提交到 SQL。** 使用内置模型、Redis 和 PostgreSQL 或文件型 SQLite 时，每个工作区在 `virtual_background_writes` 中保留一行恢复记录，后台落盘时更新正式表。需要立即更新正式表时可用 `durability="sync"`。两种模式都使用独立连接，在加载工作区时核对 SQL，Redis 丢失后仍可恢复限额内的历史版本和命名 Agent 状态。
-- **命令和日志在同一事务中提交。** 每条返回结果的命令都有正数 `command_id`，包括只读命令和退出码非零的命令。两种模式都要为每条命令提交一笔 SQL 事务，绕过异步日志队列。SQL 命令日志没有自动清理上限。重试前请先检查 `WorkspaceDurabilityError.committed`。
+- **默认的 `background` 模式会先将待落盘改动提交到 SQL。** 使用内置模型、Redis 和 PostgreSQL 或文件型 SQLite 时，每个工作区在 `virtual_background_writes` 中保留恢复清单，积压较多时将节点拆到 `virtual_background_nodes`，后台落盘时更新正式表。需要立即更新正式表时可用 `durability="sync"`。两种模式都使用独立连接，在加载工作区时核对 SQL，Redis 丢失后仍可恢复限额内的历史版本和命名 Agent 状态。
+- **命令和日志在同一事务中提交。** 每条返回结果的命令都有正数 `command_id`，包括只读命令和退出码非零的命令。两种模式都要为每条命令提交一笔 SQL 事务，绕过异步日志队列。内置 SQL 命令日志按租户和工作区跨会话保留最近 `VFS_COMMAND_LOG_MAX_ENTRIES` 条记录（默认 `10000`，`0` 表示不限）。重试前请先检查 `WorkspaceDurabilityError.committed`。
 - **两种模式都支持回放最近的变更。** 后台落盘前即可用 `workspace.read_changes` 和 `workspace.deliver_changes` 读取已提交的事件。请用 `event_id` 去重。实时监听和 Redis Pub/Sub 仍可能漏掉通知。每个工作区保留最近 `VFS_CHANGE_JOURNAL_MAX_EVENTS` 条事件，默认 `10000`，`0` 表示不限。待读事件已被清理时，消费者会收到 `ChangeHistoryExpired`。使用 `workspace.recover_change_cursor` 可显式恢复命名消费者的进度。
 - **Redis 镜像分片。** 使用内置节点模型的工作区达到 `4096` 个节点后，会通过带版本号的分片减少传输量。新写入的节点和路径分片可按需压缩。冷读仍取回全部分片，访问时再解码。`VFS_REDIS_SHARD_MIN_NODES` 和 `VFS_REDIS_SHARD_CACHE_BYTES` 分别控制分片写入和本地缓存。
 - **后台落盘中断后可以继续。** 下次落盘会根据 SQL 回执复用已提交的节点 ID，最后一批落盘会移除恢复记录。重试落盘不会重复写入命令日志和事件。
-- **统一升级所有进程。** 先暂停写入，用旧配置确认所有改动已落盘，再停止旧版进程。启动任一模式前都要安装五张附加表。若要导入符合条件的历史和 Agent 状态，请保留完整的 Redis 快照，并在同步模式下首次执行 `workspace.ensure(db)`。旧事件不补录。升级与降级步骤见[升级指南](docs/api-upgrade-guide.zh-CN.md)。
+- **统一升级所有进程。** 先暂停写入，用旧配置确认所有改动已落盘，再停止旧版进程。启动任一模式前都要安装六张附加表。若要导入符合条件的历史和 Agent 状态，请保留完整的 Redis 快照，并在同步模式下首次执行 `workspace.ensure(db)`。旧事件不补录。升级与降级步骤见[升级指南](docs/api-upgrade-guide.zh-CN.md)。
 - **`command ls` 和 `command grep`** 可在单次调用中关闭 agent 默认行为。`command ls` 隐藏点文件、按名称排序，`command grep -rn needle docs` 显式指定递归和行号。两者均为虚拟命令，原有 `ls` 和 `grep` 的默认行为不变。
 - **`awk` 可以运行完整的程序：** 多条规则、`BEGIN`/`END`、变量、数组、算术、`if`、循环、`printf`、`-v name=value`，以及字符串和数学函数。以前只能 print，外加三种固定写法。程序内读写文件、执行命令、`getline`、自定义函数和 `RS` 会被拒绝，并说明原因。运行超过搜索时间上限（`VFS_SEARCH_TIME_BUDGET_SECONDS`），或者文本、输出超过 `VFS_MAX_FILE_BYTES` 时会停止。算出来的非整数按六位有效数字显示，和真实的 `awk` 一样。
 - **`grep -b` / `rg -b`** 显示该行的字节偏移；加 `-o` 时是匹配处的偏移。

@@ -21,6 +21,7 @@ from iruka_vfs import (
 )
 from iruka_vfs.sqlalchemy_models import (
     Base,
+    VFSBackgroundNode,
     VFSBackgroundWrite,
     VFSChangeEvent,
     VFSFileNode,
@@ -56,6 +57,10 @@ def _worker(stage, namespace, schema, workspace_id, mode):
     ))
     check = unittest.TestCase()
     with without_background_checkpoints(sessions) as stack, sessions() as db:
+        if schema:
+            # Exercise split recovery rows on PostgreSQL and legacy inline
+            # rows on SQLite with the same process-death scenarios.
+            stack.enter_context(patch("iruka_vfs.mirror.background._INLINE_NODE_LIMIT", 0))
         stack.enter_context(patch.object(shell, "ensure_async_log_worker"))
         stack.enter_context(patch.object(shell, "enqueue_virtual_command_log"))
         row = db.get(VFSWorkspace, int(workspace_id))
@@ -64,6 +69,18 @@ def _worker(stage, namespace, schema, workspace_id, mode):
         work.ensure(db, include_tree=False)
         db.commit()
 
+        if stage == "prune":
+            with patch("iruka_vfs.constants.VFS_COMMAND_LOG_MAX_ENTRIES", 2):
+                result = work.bash(db, "cat missing")
+                check.assertNotEqual(result["exit_code"], 0)
+                with sessions() as observer:
+                    logs = observer.scalars(select(VFSShellCommand).where(
+                        VFSShellCommand.session_id == result["session_id"]
+                    ).order_by(VFSShellCommand.id)).all()
+                    check.assertEqual([r.raw_cmd for r in logs], ["pwd", "cat missing"])
+                    check.assertEqual(logs[-1].id, result["command_id"])
+            print("true")
+            return
         if stage == "before_commit" and schema and mode == "background":
             # Escaped JSON can represent values that a later PostgreSQL
             # checkpoint could never put into VARCHAR(255) or TEXT.
@@ -157,6 +174,10 @@ class BackgroundWalIntegrationTest(unittest.TestCase):
             self.assertEqual(files, [(BODIES[version - 1], version)] if visible else [])
             pending = db.get(VFSBackgroundWrite, (self.workspace_id, TENANT))
             self.assertEqual(pending is None, visible)
+            split = db.scalar(select(VFSBackgroundNode.node_id).where(
+                VFSBackgroundNode.workspace_id == self.workspace_id,
+            ))
+            self.assertEqual(split is not None, bool(self.schema) and not visible)
             events = db.scalars(select(VFSChangeEvent).where(
                 VFSChangeEvent.workspace_id == self.workspace_id,
             ).order_by(VFSChangeEvent.sequence)).all()
@@ -207,6 +228,7 @@ class BackgroundWalIntegrationTest(unittest.TestCase):
                 self._lose_redis()
                 self.assertEqual(self._run_worker("reopen"), events)
                 self.assertEqual(self._observe(version=3, recoveries=2), (log_id, events))
+                self.assertTrue(self._run_worker("prune"))
 
     def test_sqlite_command_crashes_and_cache_loss(self):
         folder = self.enterContext(tempfile.TemporaryDirectory())

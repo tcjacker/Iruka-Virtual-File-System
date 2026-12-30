@@ -401,8 +401,16 @@ def plan_write(client, key, mirror, *, force_full=False, metadata_only=False):
     tables = (mirror.nodes, mirror.path_to_id, mirror.children_by_parent)
     source = mirror.nodes.snapshot if isinstance(mirror.nodes, ShardMap) else None
     minimum = constants.VFS_REDIS_SHARD_MIN_NODES
+    # A backlog may be large in bytes long before the directory is wide.
+    # Switch once while it drains. Zero still disables sharding entirely.
+    backlog = mirror.background_id and (
+        source is not None or len(mirror.dirty_structure_node_ids) >= 128
+        or ((mirror.content_bytes or 0) >= 256 * 1024 and (
+            len(mirror.dirty_structure_node_ids) + len(mirror.dirty_content_node_ids) >= 16
+        ))
+    )
     if (
-        minimum <= 0 or len(mirror.nodes) < minimum
+        minimum <= 0 or (len(mirror.nodes) < minimum and not backlog)
         or _virtual_file_node_model() is not VFSFileNode
         or not hasattr(client, "hset") or not hasattr(client, "pipeline")
     ):

@@ -257,6 +257,7 @@ def _save_changes(db: Session, mirror: WorkspaceMirror, ref, *, commands_only=Fa
         if receipt is not None:
             receipt.confirm_locked(mirror)
             mirror.committed_checkpoint_id = receipt.id
+        mirror.changed_node_ids.clear()
         mirror.pending_commands.clear()
         mirror.changed_agents.clear()
         mirror.pending_versions = None

@@ -69,7 +69,7 @@ def exec_touch(db: Session, session, args: list[str]) -> VirtualCommandResult:
 def _mutate_touch_existing_file(mirror, node):
     mirror_node = mirror.nodes.get(int(node.id), node)
     mirror_node.updated_at = utc_now()
-    mirror.dirty_content_node_ids.add(int(mirror_node.id))
+    mirror.mark_node_dirty(int(mirror_node.id), structure=False)
     mirror.revision += 1
     return True, True
 

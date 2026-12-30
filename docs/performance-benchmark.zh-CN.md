@@ -69,3 +69,11 @@ python scripts/bench_large_workspace.py --store redis --files 100000 --repeats 7
 在本机执行的命令只来自 `benchmarks/performance/cases.py`，在临时目录里运行，结束后删除。不要把模型报告里的命令喂给它：那些命令会以你的权限真的执行。路径用相对路径，这样两边的命令文本相同。
 
 `tests/test_performance_benchmark.py` 会把每个用例跑一遍，不对耗时做断言。
+
+### 大量写入积压
+
+```bash
+python scripts/bench_large_workspace.py --store redis --repository sqlite --files 350 --backlog-bytes 8192
+```
+
+暂停后台线程，连续创建指定数量的文件。脚本记录最先和最后 50 次写入的中位耗时，以及恢复表 INSERT 和 UPDATE 语句的字符串参数总字节数。该数值不代表物理磁盘写入量。最后清空本次测试的 Redis 命名空间，计时恢复和落盘，并核对所有文件。

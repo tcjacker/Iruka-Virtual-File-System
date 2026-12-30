@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import statistics
 import sys
 import tempfile
 import time
@@ -26,7 +27,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy import create_engine, event  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 from sqlalchemy.pool import StaticPool  # noqa: E402
 
@@ -111,6 +112,48 @@ def measure(workspace, db, files: int, repeats: int, *, bulk: bool):
     return operations
 
 
+def measure_backlog(workspace, db, count, size, namespace, redis_url):
+    """Time distinct writes, then discard this benchmark's Redis data and verify SQL recovery."""
+    import redis
+
+    workspace.ensure(db, include_tree=False)
+    parameter_bytes = 0
+
+    def measure_statement(_connection, _cursor, sql, parameters, _context, many):
+        nonlocal parameter_bytes
+        if "virtual_background_" in sql and sql.startswith(("INSERT", "UPDATE")):
+            for row in parameters if many else (parameters,):
+                parameter_bytes += sum(len(v.encode()) for v in row if isinstance(v, str))
+
+    body = "x" * size
+    samples = []
+    engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", measure_statement)
+    try:
+        for index in range(count):
+            start = time.perf_counter()
+            workspace.write(db, f"file{index}", body)
+            samples.append((time.perf_counter() - start) * 1000)
+    finally:
+        event.remove(engine, "before_cursor_execute", measure_statement)
+    with redis.Redis.from_url(redis_url) as client:
+        keys = list(client.scan_iter(match=f"{namespace}:*"))
+        if not keys:
+            raise RuntimeError("benchmark Redis namespace missing")
+        client.delete(*keys)
+    start = time.perf_counter()
+    if not workspace.flush(db):
+        raise RuntimeError("SQL recovery failed")
+    recovery_ms = (time.perf_counter() - start) * 1000
+    workspace.refresh(db, include_tree=False)
+    contents = workspace.read_directory(db, ".")
+    if contents != {f"/workspace/file{i}": body for i in range(count)}:
+        raise RuntimeError("backlog did not survive cache loss")
+    return dict(first_50_median_ms=statistics.median(samples[:50]),
+                last_50_median_ms=statistics.median(samples[-50:]),
+                recovery_parameter_bytes=parameter_bytes, recovery_and_flush_ms=recovery_ms)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--store", choices=["local", "redis"], default="local")
@@ -120,7 +163,12 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=20)
     parser.add_argument("--ensure", action="store_true", help="use ensure instead of bulk bootstrap")
     parser.add_argument("--legacy-shards", action="store_true", help="benchmark the original plain JSON shard format")
+    parser.add_argument("--backlog-bytes", type=int, default=0,
+                        help="write --files pending files of this size, then verify recovery after Redis loss")
     args = parser.parse_args()
+    if args.backlog_bytes and (args.backlog_bytes < 0 or args.durability != "background"
+                               or args.repository != "sqlite" or args.store != "redis"):
+        parser.error("backlog requires a positive size, background, SQLite and Redis")
     if args.files < 1 or args.repeats < 1:
         parser.error("files and repeats must be positive")
     if args.durability == "sync" and (args.repository != "sqlite" or args.store != "redis"):
@@ -156,6 +204,8 @@ def run(args, folder: Path) -> None:
     session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     files = {f"wide/f{i:06d}": "before" for i in range(args.files)}
     files["branch/sub/file"] = "retained"
+    if args.backlog_bytes:
+        files = {}
     workspace = create_workspace(
         workspace=VFSWorkspace(id=1, tenant_id="bench", runtime_key="bench", metadata_json={}),
         workspace_seed=build_workspace_seed(runtime_key="bench", tenant_id="bench", workspace_files=files),
@@ -175,7 +225,10 @@ def run(args, folder: Path) -> None:
                 db.add(workspace.workspace)
                 db.commit()
             try:
-                timings = measure(workspace, db, args.files, args.repeats, bulk=not args.ensure)
+                if args.backlog_bytes:
+                    timings = measure_backlog(workspace, db, args.files, args.backlog_bytes, namespace, settings.redis_url)
+                else:
+                    timings = measure(workspace, db, args.files, args.repeats, bulk=not args.ensure)
                 print(json.dumps({**vars(args), "operations": timings}, indent=2))
             finally:
                 workspace.close(db)

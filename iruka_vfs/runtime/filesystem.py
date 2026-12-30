@@ -142,7 +142,7 @@ def _mutate_get_or_create_child_dir(mirror, tenant_key: str, workspace_id: int, 
     mirror.nodes[int(node.id)] = node
     insert_child_locked(mirror, node)
     mirror.path_to_id[target_path] = int(node.id)
-    mirror.dirty_structure_node_ids.add(int(node.id))
+    mirror.mark_node_dirty(int(node.id), structure=True)
     mirror.revision += 1
     record_change(mirror, "created", target_path, node_type="dir", version=1)
     _cache_metric_inc("write_ops")
@@ -262,7 +262,7 @@ def _mutate_get_or_create_child_file(
     mirror.content_bytes = total
     insert_child_locked(mirror, node)
     mirror.path_to_id[target_path] = int(node.id)
-    mirror.dirty_structure_node_ids.add(int(node.id))
+    mirror.mark_node_dirty(int(node.id), structure=True)
     mirror.revision += 1
     record_change(mirror, "created", target_path, node_type="file", version=1)
     _cache_metric_inc("write_ops")
@@ -312,7 +312,7 @@ def _mutate_write_file(mirror, node, content: str):
     mirror.content_bytes = total
     mirror_node.version_no = next_version
     mirror_node.updated_at = utc_now()
-    mirror.dirty_content_node_ids.add(int(mirror_node.id))
+    mirror.mark_node_dirty(int(mirror_node.id), structure=False)
     mirror.revision += 1
     record_change(
         mirror,
@@ -352,7 +352,7 @@ def _mutate_move_node(mirror, node, *, parent_id: int, name: str):
     old_path, new_path = move_indexed_node_locked(mirror, mirror_node, int(parent_id), str(name))
     mirror_node.version_no = int(mirror_node.version_no or 1) + 1
     mirror_node.updated_at = utc_now()
-    mirror.dirty_structure_node_ids.add(int(mirror_node.id))
+    mirror.mark_node_dirty(int(mirror_node.id), structure=True)
     mirror.revision += 1
     record_change(
         mirror,
@@ -454,6 +454,8 @@ def _mutate_delete_node(mirror, node, *, affected_parents: set[int] | None = Non
         if state.get("cwd") == node_id:
             state.pop("cwd", None)
             mirror.changed_agents.add(name)
+    if mirror.background_id:
+        mirror.changed_node_ids.add(node_id)
     mirror.dirty_structure_node_ids.discard(node_id)
     mirror.dirty_content_node_ids.discard(node_id)
     if node_id > 0:

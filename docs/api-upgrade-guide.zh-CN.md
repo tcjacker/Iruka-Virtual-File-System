@@ -66,13 +66,22 @@ configure_vfs_dependencies(
 
 1. 暂停写入。使用原来的后台配置，逐个对有待保存改动的工作区调用 `workspace.flush(db)`，包括死信中的工作区，确认均返回 `True`。如有失败，先排除故障。同步模式会拒绝使用仍有待保存改动的后台镜像。
 2. 停掉所有旧版进程，包括后台落盘线程。备份同一时点的 SQL 数据和完整的 Redis 快照。若要迁移历史版本和命名 Agent 状态，请保留原镜像和历史键。完成导入之前不要调用 `close(db)`、`refresh(db)` 或清理 Redis。
-3. 启动新版之前，即使继续使用默认模式，也要安装五张附加表，包括 `virtual_background_writes`、`virtual_named_agents`、`virtual_file_versions`、`virtual_change_events` 和 `virtual_change_cursors`。已有 PostgreSQL 数据库可在 `vfs_workspaces` 所属的 schema 中，用一笔事务执行[迁移脚本](../sql/virtual_fs_sync_postgresql.sql)。也可用应用的 SQLAlchemy 引擎执行一次下列代码。
+3. 启动新版之前，即使继续使用默认模式，也要安装六张附加表，包括 `virtual_background_nodes`、`virtual_background_writes`、`virtual_named_agents`、`virtual_file_versions`、`virtual_change_events` 和 `virtual_change_cursors`。已有 PostgreSQL 数据库可在 `vfs_workspaces` 所属的 schema 中，用一笔事务执行[迁移脚本](../sql/virtual_fs_sync_postgresql.sql)。也可用应用的 SQLAlchemy 引擎执行一次下列代码。
 
    ```python
    from iruka_vfs.sqlalchemy_models import Base
 
    Base.metadata.create_all(engine)
    ```
+
+   从已有五张附加表的版本升级时，只需新增 `virtual_background_nodes` 和命令日志索引。PostgreSQL 迁移脚本已包含索引。若通过 `create_all` 升级已有表，请另行执行以下 SQL。
+
+   ```sql
+   CREATE INDEX IF NOT EXISTS idx_virtual_commands_retention
+       ON virtual_shell_commands (tenant_id, session_id, id);
+   ```
+
+   **首次执行命令之前**，请统一配置 `VFS_COMMAND_LOG_MAX_ENTRIES`。包括下一步的验证命令在内，首条命令会触发超限清理。需要保留全部旧日志时，请先设为 `0` 或完成归档。
 
 4. 如需迁移仅保存在 Redis 中的历史版本和命名 Agent 状态，先保持其他写入进程停用，以 `sync` 模式启动新版，在后台模式访问前逐个工作区调用 `workspace.ensure(db)`。只有旧镜像没有待落盘改动且回执与 SQL 相符时，首次调用才会尝试导入。用 `workspace.history(db, path, include_content=True)` 核对已知版本，用 `workspace.run(db, "pwd", agent="writer")` 核对当前目录。
 5. 恢复写入前，统一配置 `VFS_CHANGE_JOURNAL_MAX_EVENTS`。如果已有工作区的变更日志超过新版默认的 `10000` 条，且需要保留旧事件，请在下次文件变动前先归档，或将上限设为 `0`。
@@ -90,7 +99,7 @@ configure_vfs_dependencies(
 
 每条返回结果的命令都有正数 `command_id`，指向 `virtual_shell_commands` 中已提交的记录。只读命令也会记录日志。退出码非零时会记录失败，同一条链中先前成功的改动也可能已提交。命令日志、文件变更事件和工作区改动在同一事务中提交。如果提交前插入日志失败，整笔事务都会回滚。即使设置 `VFS_ASYNC_COMMAND_LOGGING=1`，两种模式也都不经过异步日志队列。
 
-每条日志包含命令、解析结果、调用时指定的 Agent 名称、退出码、时间、输出和执行结果摘要。`VFS_COMMAND_LOG_MAX_STDOUT_CHARS`（默认 `8000`）和 `VFS_COMMAND_LOG_MAX_STDERR_CHARS`（默认 `4000`）限制日志中的输出长度，`VFS_COMMAND_LOG_MAX_ARTIFACT_CHARS`（默认 `2000`）控制何时缩短摘要。日志中用 `␀` 表示 NUL 字符。这些处理不会改变命令返回值。SQL 命令日志没有自动清理上限，请将其归档和清理与变更事件分开安排。
+每条日志包含命令、解析结果、调用时指定的 Agent 名称、退出码、时间、输出和执行结果摘要。`VFS_COMMAND_LOG_MAX_STDOUT_CHARS`（默认 `8000`）和 `VFS_COMMAND_LOG_MAX_STDERR_CHARS`（默认 `4000`）限制日志中的输出长度，`VFS_COMMAND_LOG_MAX_ARTIFACT_CHARS`（默认 `2000`）控制何时缩短摘要。日志中用 `␀` 表示 NUL 字符。这些处理不会改变命令返回值。内置 SQL 命令日志按租户和工作区跨会话保留最近 `VFS_COMMAND_LOG_MAX_ENTRIES` 条记录（默认 `10000`，`0` 表示不限）。下一条命令会在同一事务内按命令 ID 清理超限记录。过期的 ID 无法再查询。请在升级前归档需要长期保留的日志，或将上限设为零。变更事件单独控制保留条数。
 
 两种模式都会保存文件树、正文和版本号、限额内的历史版本、工作区元数据、默认工作目录、命名 Agent 的当前目录与任务引导。命名 Agent 使用 `cd` 或回读验证时可能只改变自身状态，此时不产生文件事件。当前目录被删除后，Agent 会回到 `/workspace`。Redis 负责加锁和保存运行时镜像。实时通知仍可能遗漏。
 
@@ -104,11 +113,11 @@ configure_vfs_dependencies(
 
 ### 后台落盘中断后的恢复
 
-后台模式将每个租户下每个工作区的待落盘改动、限额内的历史版本和 Agent 状态合并到 `virtual_background_writes` 的一行中。每次写入都会在同一事务中更新这条记录和 `VFSShellSession.env_json` 中的版本标记 `_iruka_background_v1`，并写入对应的事件和命令日志。直接查询 `virtual_file_nodes`、`virtual_file_versions` 和 `virtual_named_agents` 可能会读到比工作区 API 旧的数据。同步模式会在前台事务中直接更新这些表。
+后台模式在 `virtual_background_writes` 中为每个租户下的每个工作区保存恢复清单、限额内的历史和 Agent 状态。当待写入节点超过 16 个时，前台事务会将它们拆到 `virtual_background_nodes`。之后只替换受影响的节点，直到最后一批落盘清空积压。每次写入都会在同一事务中更新这条记录和 `VFSShellSession.env_json` 中的版本标记 `_iruka_background_v1`，并写入对应的事件和命令日志。直接查询 `virtual_file_nodes`、`virtual_file_versions` 和 `virtual_named_agents` 可能会读到比工作区 API 旧的数据。同步模式会在前台事务中直接更新这些表。
 
 后台线程每批落盘前会在 Redis 中记录 `pending_checkpoint_id`。每批 SQL 事务同时写入文件、更新剩余的待落盘改动，并将回执写入会话的 `_iruka_checkpoint_v1` 字段。最后一批还会更新历史和命名 Agent 表，移除恢复记录和版本标记。宿主更新会话时请保留两个预留字段。后台线程如果在提交后退出，下一个线程可通过回执确认临时节点对应的数据库 ID，避免重复插入。
 
-已存入 `virtual_file_versions` 的历史正文在恢复记录里只保留引用。每次写入都会合并待落盘的改动，积压过多会增加前台开销。使用 PostgreSQL 时，库会在提交恢复记录前拒绝超过 255 个字符的文件名，以及包含 NUL 字符的文件名、正文和历史版本。
+已存入 `virtual_file_versions` 的历史正文在恢复记录里只保留引用。清单大小仍会随待落盘节点 ID 和未保存的历史正文增加。使用 PostgreSQL 时，库会在提交恢复记录前拒绝超过 255 个字符的文件名，以及包含 NUL 字符的文件名、正文和历史版本。
 
 Redis 被清空或回退到旧快照后，重新连接原数据库，调用 `workspace.ensure(db)` 或读取工作区。库会将 SQL 恢复记录中的改动合并到已落盘的目录树。需要文件、历史和 Agent 表全部更新时，请检查 `workspace.flush(db)` 是否返回 `True`。落盘失败可以排除故障后重试落盘，重复执行原命令可能造成重复写入。
 

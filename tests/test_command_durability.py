@@ -156,3 +156,35 @@ class CommandDurabilityTest(DurableWorkspaceHarness):
         self.assertEqual([row.raw_cmd for row in self._logs()], [accepted])
         with self.harness.SessionLocal() as db:
             self.assertEqual(self.harness._files(db, 919), {"demo.txt": "seedone\n"})
+
+    def test_log_retention_across_sessions_and_workspace_isolation(self):
+        from iruka_vfs.sqlalchemy_models import VFSShellSession
+
+        with patch.object(constants, "VFS_COMMAND_LOG_MAX_ENTRIES", 0):
+            first = self.work.bash(self.db, "pwd")
+            other = self.harness._workspace(self.db, 919, "other")
+            kept = other.bash(self.db, "pwd")
+            self.work.bash(self.db, "echo older")
+        with self.harness.SessionLocal() as db:
+            db.get(VFSShellSession, first["session_id"]).status = "closed"
+            db.commit()
+        self.client = InMemoryRedis()
+        with patch.object(constants, "VFS_COMMAND_LOG_MAX_ENTRIES", 2):
+            failed = self.work.bash(self.db, "cat missing")
+            self.assertNotEqual(first["session_id"], failed["session_id"])
+            self.assertEqual([r.raw_cmd for r in self._logs()], ["pwd", "echo older", "cat missing"])
+            last = self.work.bash(self.db, "pwd")
+            self.assertEqual([r.id for r in self._logs()], [r["command_id"] for r in (kept, failed, last)])
+
+    def test_background_pruning_rolls_back_with_the_command(self):
+        work = self._background_workspace()
+        with patch.object(constants, "VFS_COMMAND_LOG_MAX_ENTRIES", 1):
+            first = work.bash(self.db, "pwd")
+            with patch.object(Session, "commit", side_effect=RuntimeError("rollback")):
+                with self.assertRaises(WorkspaceDurabilityError):
+                    work.bash(self.db, "echo lost > missing")
+            self.assertEqual([r.id for r in self._logs()], [first["command_id"]])
+            self.assertEqual(work.read_changes(self.db), [])
+            last = work.bash(self.db, "echo kept > note")
+            self.assertTrue(work.flush(self.db))
+            self.assertEqual([r.id for r in self._logs()], [last["command_id"]])
