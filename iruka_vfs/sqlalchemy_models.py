@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from iruka_vfs.timeutil import utc_now
 
@@ -97,3 +97,72 @@ AgentWorkspace = VFSWorkspace
 VirtualFileNode = VFSFileNode
 VirtualShellSession = VFSShellSession
 VirtualShellCommand = VFSShellCommand
+
+
+class VFSChangeEvent(Base):
+    """Committed workspace operations in replay order, independent of shell sessions."""
+
+    __tablename__ = "virtual_change_events"
+
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("vfs_workspaces.id", ondelete="CASCADE"), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    sequence: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    event_id: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+
+class VFSChangeCursor(Base):
+    """Last successfully handled event per workspace and named consumer."""
+
+    __tablename__ = "virtual_change_cursors"
+
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("vfs_workspaces.id", ondelete="CASCADE"), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    consumer: Mapped[str] = mapped_column(String(128), primary_key=True)
+    sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class VFSFileVersion(Base):
+    """An earlier file body. Insertion order also orders workspace-wide eviction."""
+
+    __tablename__ = "virtual_file_versions"
+    __table_args__ = (
+        UniqueConstraint("node_id", "version_no", name="uq_virtual_file_version"),
+        Index("idx_virtual_versions_workspace", "workspace_id", "tenant_id", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True)
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("vfs_workspaces.id", ondelete="CASCADE"))
+    tenant_id: Mapped[str] = mapped_column(String(128))
+    node_id: Mapped[int] = mapped_column(ForeignKey("virtual_file_nodes.id", ondelete="CASCADE"))
+    version_no: Mapped[int] = mapped_column(Integer)
+    content_text: Mapped[str] = mapped_column(Text)
+    char_count: Mapped[int] = mapped_column(Integer)
+    replaced_at: Mapped[str] = mapped_column(String(40))
+
+
+class VFSNamedAgent(Base):
+    """Per-workspace agent state survives replacing the default shell session."""
+
+    __tablename__ = "virtual_named_agents"
+    __table_args__ = (Index("idx_virtual_agents_cwd", "cwd_node_id"),)
+
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("vfs_workspaces.id", ondelete="CASCADE"), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    cwd_node_id: Mapped[int | None] = mapped_column(ForeignKey("virtual_file_nodes.id", ondelete="SET NULL"))
+    guidance_json: Mapped[dict] = mapped_column(JSON)
+
+
+class VFSBackgroundWrite(Base):
+    """Latest pending delta per workspace. Removed with the last checkpoint batch."""
+
+    __tablename__ = "virtual_background_writes"
+
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("vfs_workspaces.id", ondelete="CASCADE"), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    session_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    generation: Mapped[str] = mapped_column(String(32), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)

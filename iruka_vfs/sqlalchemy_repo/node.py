@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from graphlib import TopologicalSorter
 from typing import Any
+from uuid import uuid4
 
-from sqlalchemy import delete, select, text
+from sqlalchemy import String, cast, delete, select, text, update
 from sqlalchemy.orm import Session
+
+from iruka_vfs.errors import WorkspaceRowsMissing
 
 
 @dataclass(frozen=True)
@@ -116,6 +120,65 @@ class SQLAlchemyNodeRepository:
             ).all()
         )
 
+    def require_workspace_nodes(
+        self, db: Session, *, tenant_key: str, workspace_id: int, node_ids: set[int]
+    ) -> None:
+        """Check both ends of each pending parent link before updating by id.
+
+        A deleted SQLite row's id may already belong to another workspace
+        of this tenant. Foreign keys alone would allow that cross-tree link.
+        """
+        model = self.VirtualFileNode
+        ids = sorted(node_ids)
+        for offset in range(0, len(ids), 500):
+            batch = ids[offset : offset + 500]
+            present = db.scalars(
+                select(model.id)
+                .where(model.tenant_id == tenant_key, model.workspace_id == workspace_id, model.id.in_(batch))
+                .order_by(model.id)
+                .with_for_update()
+            )
+            missing = set(batch).difference(present)
+            if missing:
+                raise WorkspaceRowsMissing(f"workspace {workspace_id} is missing node {min(missing)}")
+
+    def stage_reused_paths(
+        self,
+        db: Session,
+        *,
+        tenant_key: str,
+        workspace_id: int,
+        vacating_ids: set[int],
+        destinations: dict[tuple[int, str], int],
+    ) -> bool:
+        """Free names reused by another node in the same checkpoint transaction.
+
+        The unique constraint on sibling names is immediate. A swap has no valid
+        ordering of the two final UPDATEs. Only move rows that this checkpoint
+        will itself rename or delete, never an unrelated occupant of a path.
+        """
+        model = self.VirtualFileNode
+        owned = (model.tenant_id == tenant_key, model.workspace_id == workspace_id)
+        ids = sorted(vacating_ids)
+        staged = False
+        for offset in range(0, len(ids), 500):
+            rows = db.execute(
+                select(model.id, model.parent_id, model.name).where(*owned, model.id.in_(ids[offset : offset + 500]))
+            )
+            blockers = [
+                node_id for node_id, parent_id, name in rows
+                if destinations.get((parent_id, name), node_id) != node_id
+            ]
+            if blockers:
+                db.execute(
+                    update(model).where(*owned, model.id.in_(blockers)).values(
+                        name=f".iruka-{uuid4().hex}-" + cast(model.id, String)
+                    ),
+                    execution_options={"synchronize_session": False},
+                )
+                staged = True
+        return staged
+
     def update_node_content(
         self,
         db: Session,
@@ -127,18 +190,39 @@ class SQLAlchemyNodeRepository:
         node_type: str,
         content_text: str,
         version_no: int,
-    ) -> None:
+    ) -> bool:
         node = self.get_node(db, node_id, tenant_key)
         if not node:
-            return
+            return False
         node.parent_id = parent_id
         node.name = name
         node.node_type = node_type
         node.content_text = content_text
         node.version_no = version_no
         db.add(node)
+        return True
 
     def delete_nodes(self, db: Session, *, tenant_key: str, workspace_id: int, node_ids: list[int]) -> None:
+        if len(node_ids) > 500:
+            # An unsaved move can make the mirror's removal order differ from
+            # the foreign keys that still exist between DELETE statements.
+            model = self.VirtualFileNode
+            parents = {}
+            for offset in range(0, len(node_ids), 500):
+                rows = db.execute(
+                    select(model.id, model.parent_id).where(
+                        model.tenant_id == tenant_key,
+                        model.workspace_id == workspace_id,
+                        model.id.in_(node_ids[offset : offset + 500]),
+                    )
+                )
+                parents.update((node_id, parent_id) for node_id, parent_id in rows)
+            order = TopologicalSorter()
+            for node_id, parent_id in parents.items():
+                order.add(node_id)
+                if parent_id in parents:
+                    order.add(parent_id, node_id)
+            node_ids = list(order.static_order())
         # In order, so a directory goes in the same statement as its contents or a later one.
         for offset in range(0, len(node_ids), 500):
             db.execute(

@@ -96,11 +96,13 @@ def mirror_cwd_node_id(mirror: WorkspaceMirror, agent: str | None) -> int:
 
 
 def agent_state(mirror: WorkspaceMirror, agent: str) -> dict[str, Any]:
+    """Return mutable state for an agent whose cwd or guidance is changing."""
     state = mirror.agents.get(agent)
     if state is None:
         if len(mirror.agents) >= MAX_AGENTS_PER_WORKSPACE:
             raise ValueError(f"too many agents in one workspace (limit {MAX_AGENTS_PER_WORKSPACE})")
         state = mirror.agents[agent] = {}
+    mirror.changed_agents.add(agent)
     return state
 
 
@@ -159,10 +161,18 @@ def workspace_scope_for_db(db: Session) -> str:
     if bind is None:
         base = str(getattr(settings, "database_url", "") or "default-db")
     else:
-        url = str(bind.url.render_as_string(hide_password=True))
-        if ":memory:" in url:
-            return f"sqlite-memory-{id(bind)}"
-        base = url
+        # Session.get_bind() can return a Connection. Connections from the same
+        # engine address one target, including both spellings of in-memory SQLite.
+        engine = getattr(bind, "engine", bind)
+        url = engine.url
+        if url.get_backend_name() == "sqlite" and url.database in (None, "", ":memory:"):
+            from iruka_vfs.dependency_resolution import resolve_repository_backend
+
+            # In the ephemeral profiles a bare sqlite:// is also used as a
+            # placeholder while separate workers share the same Redis mirror.
+            if url.database == ":memory:" or resolve_repository_backend() != "memory":
+                return f"sqlite-memory-{id(engine)}"
+        base = str(url.render_as_string(hide_password=True))
     return hashlib.sha1(base.encode("utf-8")).hexdigest()[:12]
 
 

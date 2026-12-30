@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from threading import Lock
 from typing import Any
@@ -40,6 +40,9 @@ class _InMemoryRepoState:
     # async log queue, which drains within moments.
     purged_session_ids: dict[int, None] | None = None
     lock: Lock | None = None
+    # Root lookup and walking existing parents are on every seed-file write.
+    # Keep them independent of the number of nodes across all workspaces.
+    nodes_by_path: dict[tuple[str, int, int | None, str], int] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
         if self.workspaces is None:
@@ -48,6 +51,8 @@ class _InMemoryRepoState:
             self.sessions = {}
         if self.nodes is None:
             self.nodes = {}
+        for node in self.nodes.values():
+            self.index_node(node)
         if self.command_logs is None:
             self.command_logs = {}
         if self.purged_session_ids is None:
@@ -65,6 +70,16 @@ class _InMemoryRepoState:
     def all_nodes(self) -> list[Any]:
         with self.lock:
             return list(self.nodes.values())
+
+    def index_node(self, node) -> None:
+        self.nodes_by_path[(node.tenant_id, node.workspace_id, node.parent_id, node.name)] = int(node.id)
+
+    def unindex_node(self, node) -> None:
+        key = (node.tenant_id, node.workspace_id, node.parent_id, node.name)
+        # In a name swap or delete-and-recreate, the replacement may already
+        # own this key by the time the previous owner is moved or removed.
+        if self.nodes_by_path.get(key) == node.id:
+            del self.nodes_by_path[key]
 
 
 @dataclass(frozen=True)
@@ -98,7 +113,7 @@ class InMemoryWorkspaceRepository:
                 if payload.get("session_id") is not None and int(payload["session_id"]) in session_ids
             ]
             for node_id in node_ids:
-                state.nodes.pop(node_id, None)
+                state.unindex_node(state.nodes.pop(node_id))
             for session_id in session_ids:
                 state.sessions.pop(session_id, None)
             for log_id in log_ids:
@@ -187,13 +202,14 @@ class InMemorySessionRepository:
         session_id: int,
         tenant_key: str,
         cwd_node_id: int,
-    ) -> None:
+    ) -> bool:
         session = self.state.sessions.get(int(session_id))
         if not session or str(getattr(session, "tenant_id", "") or "") != tenant_key:
-            return
+            return False
         session.cwd_node_id = int(cwd_node_id)
         if hasattr(session, "updated_at"):
             session.updated_at = utc_now()
+        return True
 
 
 @dataclass(frozen=True)
@@ -202,17 +218,9 @@ class InMemoryNodeRepository:
     state: _InMemoryRepoState
 
     def get_root(self, db, workspace_id: int, tenant_key: str) -> Any | None:
-        return next(
-            (
-                node
-                for node in self.state.all_nodes()
-                if str(getattr(node, "tenant_id", "") or "") == tenant_key
-                and int(getattr(node, "workspace_id", 0)) == int(workspace_id)
-                and getattr(node, "parent_id", None) is None
-                and str(getattr(node, "name", "") or "") == ""
-            ),
-            None,
-        )
+        with self.state.lock:
+            node_id = self.state.nodes_by_path.get((tenant_key, int(workspace_id), None, ""))
+            return self.state.nodes.get(node_id) if node_id is not None else None
 
     def get_child(
         self,
@@ -224,18 +232,10 @@ class InMemoryNodeRepository:
         name: str,
         node_type: str,
     ) -> Any | None:
-        return next(
-            (
-                node
-                for node in self.state.all_nodes()
-                if str(getattr(node, "tenant_id", "") or "") == tenant_key
-                and int(getattr(node, "workspace_id", 0)) == int(workspace_id)
-                and int(getattr(node, "parent_id", -1) or -1) == int(parent_id)
-                and str(getattr(node, "name", "") or "") == name
-                and str(getattr(node, "node_type", "") or "") == node_type
-            ),
-            None,
-        )
+        with self.state.lock:
+            node_id = self.state.nodes_by_path.get((tenant_key, int(workspace_id), int(parent_id), name))
+            node = self.state.nodes.get(node_id) if node_id is not None else None
+            return node if node is not None and node.node_type == node_type else None
 
     def create_node(
         self,
@@ -268,6 +268,7 @@ class InMemoryNodeRepository:
         )
         with self.state.lock:
             self.state.nodes[int(node_id)] = node
+            self.state.index_node(node)
         return node
 
     def bulk_create_nodes(
@@ -325,23 +326,28 @@ class InMemoryNodeRepository:
         node_type: str,
         content_text: str,
         version_no: int,
-    ) -> None:
-        node = self.get_node(db, node_id, tenant_key)
-        if not node:
-            return
-        node.parent_id = parent_id
-        node.name = name
-        node.node_type = node_type
-        node.content_text = content_text
-        node.version_no = int(version_no)
-        if hasattr(node, "updated_at"):
-            node.updated_at = utc_now()
+    ) -> bool:
+        with self.state.lock:
+            node = self.get_node(db, node_id, tenant_key)
+            if not node:
+                return False
+            self.state.unindex_node(node)
+            node.parent_id = parent_id
+            node.name = name
+            node.node_type = node_type
+            node.content_text = content_text
+            node.version_no = int(version_no)
+            if hasattr(node, "updated_at"):
+                node.updated_at = utc_now()
+            self.state.index_node(node)
+        return True
 
     def delete_nodes(self, db, *, tenant_key: str, workspace_id: int, node_ids: list[int]) -> None:
         with self.state.lock:
             for node_id in node_ids:
                 node = self.state.nodes.get(int(node_id))
-                if node is not None and int(getattr(node, "workspace_id", -1)) == int(workspace_id):
+                if node is not None and node.tenant_id == tenant_key and int(node.workspace_id) == int(workspace_id):
+                    self.state.unindex_node(node)
                     self.state.nodes.pop(int(node_id), None)
 
     def touch_node(self, db, *, node: Any) -> None:
@@ -369,24 +375,30 @@ class InMemoryNodeRepository:
                 return pattern in content_text
             return True
 
-        def visit(node_id: int, rel_path: str) -> None:
-            current = nodes.get(int(node_id))
+        children = {}
+        for node in nodes.values():
+            children.setdefault(node.parent_id, []).append(node)
+        # Build the adjacency list once, then visit only the requested subtree.
+        pending = [(int(root_id), "")]
+        seen: set[int] = set()
+        while pending:
+            node_id, rel_path = pending.pop()
+            if node_id in seen:
+                from iruka_vfs.mirror.indexing import WorkspaceTreeCorruptError
+
+                raise WorkspaceTreeCorruptError(workspace_id, node_id)
+            seen.add(node_id)
+            current = nodes.get(node_id)
             if current is None:
-                return
+                continue
             if str(getattr(current, "node_type", "") or "") == "file":
                 content_text = str(getattr(current, "content_text", "") or "")
                 if matches(content_text):
                     results.append({"id": int(current.id), "rel_path": rel_path, "content_text": content_text})
-            children = [
-                node for node in nodes.values() if int(getattr(node, "parent_id", -1) or -1) == int(node_id)
-            ]
-            children.sort(key=lambda item: str(getattr(item, "name", "") or ""))
-            for child in children:
+            for child in children.get(node_id, ()):
                 name = str(getattr(child, "name", "") or "")
                 child_path = name if not rel_path else f"{rel_path}/{name}"
-                visit(int(child.id), child_path)
-
-        visit(int(root_id), "")
+                pending.append((int(child.id), child_path))
         results.sort(key=lambda item: str(item["rel_path"]))
         return results
 

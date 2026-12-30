@@ -43,6 +43,10 @@ def workspace_mirror_nodes_key(base_key: str) -> str:
     return f"{base_key}:mirror-nodes"
 
 
+def workspace_mirror_shards_key(base_key: str) -> str:
+    return f"{base_key}:mirror-shards"
+
+
 def workspace_mirror_history_key(base_key: str) -> str:
     return f"{base_key}:mirror-history"
 

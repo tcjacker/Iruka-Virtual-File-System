@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-
+from contextlib import contextmanager
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -11,8 +11,8 @@ from iruka_vfs.memory_cache import get_node_content, get_node_version
 from iruka_vfs.constants import (
     VFS_ROOT,
 )
-from iruka_vfs.pathing import list_children, node_path, path_is_under, resolve_parent_for_create, resolve_path
-from iruka_vfs.runtime import collect_files, must_get_node
+from iruka_vfs.pathing import node_path, path_is_under, resolve_parent_for_create, resolve_path
+from iruka_vfs.runtime import must_get_node
 from iruka_vfs.runtime.editing import apply_text_edit
 from iruka_vfs.runtime.filesystem import write_file
 from iruka_vfs.runtime.filesystem import get_or_create_session
@@ -23,14 +23,12 @@ from iruka_vfs.workspace_mirror import (
     active_workspace_scope,
     assert_workspace_tenant,
     effective_tenant_key,
-    flush_workspace_mirror,
     get_workspace_mirror,
     peek_workspace,
     set_active_workspace_scope,
     set_active_workspace_tenant,
     workspace_scope_for_db,
 )
-from iruka_vfs.mirror.checkpoint import run_checkpoint_cycle
 
 
 logger = logging.getLogger(__name__)
@@ -38,27 +36,78 @@ logger = logging.getLogger(__name__)
 _MAX_FLUSH_PASSES = 1000
 
 
-def flush_workspace(workspace_id: int, tenant_id: str | None = None, scope_key: str | None = None) -> bool:
+def flush_workspace(
+    workspace_id: int, tenant_id: str | None = None, scope_key: str | None = None, *, db: Session | None = None
+) -> bool:
+    from iruka_vfs.mirror.checkpoint import run_checkpoint_cycle
+    from iruka_vfs.mirror.durability import durable_background, synchronous_writes
+    from iruka_vfs.mirror.mutation import _drop_stale_copy
+    from iruka_vfs.service_ops.bootstrap import _shares_open_sqlite_transaction
+    from iruka_vfs.service_ops.state import get_workspace_state_store
+
     tenant_key = effective_tenant_key(tenant_id)
     scope_key = scope_key or active_workspace_scope()
+    store = get_workspace_state_store()
+    ref = None
+    if scope_key:
+        # A surrounding read snapshot may predate another writer's changes.
+        ref = store.workspace_ref(workspace_id=workspace_id, tenant_key=tenant_key, scope_key=scope_key)
+        _drop_stale_copy(store, ref)
     state = peek_workspace(workspace_id, tenant_key=tenant_key, scope_key=scope_key)
-    if state is None and scope_key:
-        state = peek_workspace(workspace_id, tenant_key=tenant_key)
-    if state is None:
+    if ref is None and state is not None:
+        ref = state.ref
+    durable = durable_background() or synchronous_writes()
+    if durable:
+        if ref is None:
+            logger.error("cannot verify workspace %s without its database scope", workspace_id)
+            return False
+        try:
+            state = _verify_flush_state(db, ref, state)
+        except Exception:
+            logger.exception("cannot verify outstanding SQL writes for workspace %s", workspace_id)
+            return False
+    if state is None or not state.dirty:
         return True
-    if not state.dirty:
-        # Nothing to save: skip loading the workspace, the lock and the database round trip.
-        return True
+    if synchronous_writes():
+        logger.error("cannot flush dirty background mirror %s in synchronous mode", workspace_id)
+        return False
+    if db is not None and _shares_open_sqlite_transaction(db):
+        logger.warning("cannot save workspace %s on SQLite's shared connection until the request ends its transaction", workspace_id)
+        return False
     # One cycle writes one batch of nodes. Go on until nothing is left, so that True means
     # saved; the bound only keeps a caller from being held here by others who keep writing.
-    ok, has_more_dirty = run_checkpoint_cycle(state.ref)
-    passes = 1
-    while ok and has_more_dirty and passes < _MAX_FLUSH_PASSES:
+    for _ in range(_MAX_FLUSH_PASSES):
         ok, has_more_dirty = run_checkpoint_cycle(state.ref)
-        passes += 1
-    if not ok:
-        _log_failed_flush(state.ref)
-    return ok
+        if not ok:
+            _log_failed_flush(state.ref)
+            return False
+        if not has_more_dirty:
+            if not durable:
+                return True
+            # Redis can disappear between the preflight and a batch. A
+            # missing queue entry alone is never evidence of a SQL commit.
+            try:
+                state = _verify_flush_state(db, ref, None)
+            except Exception:
+                logger.exception("cannot confirm final checkpoint for workspace %s", workspace_id)
+                return False
+            if state is None or not state.dirty:
+                return True
+    logger.warning("workspace %s still has unsaved changes after %s checkpoint passes", workspace_id, _MAX_FLUSH_PASSES)
+    return False
+
+
+def _verify_flush_state(db, ref, state):
+    from iruka_vfs.mirror.background import validate_background
+    from iruka_vfs.mirror.checkpoint import _checkpoint_session_maker_for
+
+    if db is not None:
+        return validate_background(db, ref, state, flushing=True)
+    maker = _checkpoint_session_maker_for(ref.scope_key)
+    if maker is None:
+        raise RuntimeError("cannot confirm SQL state without a database binding")
+    with maker() as binding:
+        return validate_background(binding, ref, state, flushing=True)
 
 
 def _log_failed_flush(workspace_ref) -> None:
@@ -79,7 +128,7 @@ def _log_failed_flush(workspace_ref) -> None:
     except Exception:
         error = {}
     logger.warning(
-        "flush of workspace %s (tenant %s) failed, its changes are still unsaved: %s: %s",
+        "flush of workspace %s (tenant %s) failed, save unconfirmed: %s: %s",
         workspace_ref.workspace_id,
         workspace_ref.tenant_key,
         error.get("error_type") or "unknown error",
@@ -87,7 +136,7 @@ def _log_failed_flush(workspace_ref) -> None:
     )
 
 
-def _run_locked(workspace: Any, tenant_key: str, scope_key: str | None, action):
+def _run_locked(db: Session, workspace: Any, tenant_key: str, scope_key: str | None, action):
     """Run ``action`` while holding the workspace lock (re-entrant for nested mirror mutations)."""
     from iruka_vfs.mirror.mutation import execute_workspace_mirror_transaction
 
@@ -104,6 +153,7 @@ def _run_locked(workspace: Any, tenant_key: str, scope_key: str | None, action):
         tenant_key=tenant_key,
         scope_key=scope_key,
         execute=execute,
+        db=db,
     )
     if not ran:
         raise ValueError(f"workspace mirror missing for workspace {workspace.id}")
@@ -127,21 +177,17 @@ def write_workspace_file(
         set_active_workspace_tenant(tenant_key)
         set_active_workspace_scope(scope_key)
         normalized = normalize_workspace_path(path, require_file=True)
-        session = get_or_create_session(db, int(workspace.id))
-        conflict = detect_ambiguous_create_target(db, session, normalized)
-        if conflict is not None:
-            raise FileExistsError(format_ambiguous_create_target_message(conflict, source="write_file"))
-        allowed, deny_reason = allow_write_path(db, session, normalized)
-        if not allowed:
-            raise PermissionError(f"write_file: {deny_reason}")
-        # Creating missing parents and then the file is several mirror mutations. Hold
-        # the workspace lock across them so a background checkpoint cannot remap the
-        # temporary ids of the new parents in between.
-        return _run_locked(
-            workspace,
-            tenant_key,
-            scope_key,
-            lambda: seed_workspace_file(
+
+        def apply_write():
+            session = get_or_create_session(db, int(workspace.id))
+            allowed, deny_reason = allow_write_path(db, session, normalized)
+            if not allowed:
+                raise PermissionError(f"write_file: {deny_reason}")
+            node = resolve_path(db, int(workspace.id), int(session.cwd_node_id), normalized)
+            conflict = detect_ambiguous_create_target(db, session, normalized, node=node)
+            if conflict is not None:
+                raise FileExistsError(format_ambiguous_create_target_message(conflict, source="write_file"))
+            return seed_workspace_file(
                 db,
                 int(workspace.id),
                 normalized,
@@ -149,8 +195,10 @@ def write_workspace_file(
                 op="python_write_file",
                 overwrite_existing=overwrite,
                 conflict_if_exists=True,
-            ),
-        )
+            )
+
+        # Resolve conflicts and create any parents against the same locked tree.
+        return _run_locked(db, workspace, tenant_key, scope_key, apply_write)
     finally:
         set_active_workspace_tenant(None)
         set_active_workspace_scope(None)
@@ -242,6 +290,7 @@ def append_workspace_file(
 
         outcome = execute_workspace_mirror_transaction(
             int(workspace.id),
+            db=db,
             tenant_key=tenant_key,
             scope_key=scope_key,
             execute=execute,
@@ -304,10 +353,34 @@ def tool_edit_workspace_file(
 
         # Read-modify-write under the workspace lock, so a concurrent append or a
         # background checkpoint cannot slip in between the read and the write.
-        return _run_locked(workspace, tenant_key, scope_key, apply_edit)
+        return _run_locked(db, workspace, tenant_key, scope_key, apply_edit)
     finally:
         set_active_workspace_tenant(None)
         set_active_workspace_scope(None)
+
+
+@contextmanager
+def _read_workspace_node(db, workspace, workspace_seed, tenant_id, path, *, require_file=False):
+    """Resolve a host read against one tree, including paths, contents and history.
+
+    Redis returns a private snapshot. Local mirrors are shared, so keep their lock for
+    the entire read, including any traversal of the directory.
+    """
+    from iruka_vfs.mirror.serialization import workspace_read_snapshot
+
+    tenant_key = assert_workspace_tenant(workspace, tenant_id)
+    scope_key = workspace_scope_for_db(db)
+    # Both durable profiles validate this exact copy against the SQL session.
+    # Fetching it again could read an older restore that landed in between.
+    with workspace_read_snapshot(int(workspace.id), tenant_key=tenant_key, scope_key=scope_key):
+        ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
+        normalized = normalize_workspace_path(path, require_file=require_file)
+        mirror = get_workspace_mirror(int(workspace.id), tenant_key=tenant_key, scope_key=scope_key)
+        if mirror is None:
+            raise ValueError(f"workspace mirror missing for workspace {workspace.id}")
+        with mirror.lock:
+            node_id = mirror.path_to_id.get(normalized)
+            yield mirror, mirror.nodes.get(node_id), normalized
 
 
 def get_workspace_file_history(
@@ -321,30 +394,18 @@ def get_workspace_file_history(
 ) -> list[dict[str, Any]]:
     """Versions of a file, newest first: the current one, then the remembered ones."""
     from iruka_vfs.file_history import file_versions
-    from iruka_vfs.service_ops.state import get_workspace_state_store
+    from iruka_vfs.mirror.durability import HistoryChanged
 
-    tenant_key = assert_workspace_tenant(workspace, tenant_id)
-    scope_key = workspace_scope_for_db(db)
-    try:
-        ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
-        set_active_workspace_tenant(tenant_key)
-        set_active_workspace_scope(scope_key)
-        normalized = normalize_workspace_path(path, require_file=True)
-        mirror = get_workspace_state_store().get_workspace_mirror(
-            int(workspace.id), tenant_key=tenant_key, scope_key=scope_key
-        )
-        node_id = mirror.path_to_id.get(normalized) if mirror is not None else None
-        node = mirror.nodes.get(node_id) if node_id is not None else None
-        if node is None or node.node_type != "file":
-            raise FileNotFoundError(f"history: workspace file not found: {normalized}")
-        versions = file_versions(mirror, node)
-        if not include_content:
-            for entry in versions:
-                entry.pop("content", None)
-        return versions
-    finally:
-        set_active_workspace_tenant(None)
-        set_active_workspace_scope(None)
+    for attempt in range(3):
+        with _read_workspace_node(db, workspace, workspace_seed, tenant_id, path, require_file=True) as entry:
+            mirror, node, normalized = entry
+            if node is None or node.node_type != "file":
+                raise FileNotFoundError(f"history: workspace file not found: {normalized}")
+            try:
+                return file_versions(mirror, node, db=db, include_content=include_content)
+            except HistoryChanged:
+                if attempt == 2:
+                    raise
 
 
 def restore_workspace_file(
@@ -376,7 +437,7 @@ def restore_workspace_file(
             node = mirror.nodes.get(node_id) if node_id is not None else None
             if node is None or node.node_type != "file":
                 raise FileNotFoundError(f"restore: workspace file not found: {normalized}")
-            versions = file_versions(mirror, node)
+            versions = file_versions(mirror, node, db=db)
             wanted = next((entry for entry in versions if entry["version"] == int(version)), None)
             if wanted is None:
                 available = ", ".join(str(entry["version"]) for entry in versions)
@@ -398,32 +459,35 @@ def restore_workspace_file(
                 "changed": True,
             }
 
-        return _run_locked(workspace, tenant_key, scope_key, apply_restore)
+        return _run_locked(db, workspace, tenant_key, scope_key, apply_restore)
     finally:
         set_active_workspace_tenant(None)
         set_active_workspace_scope(None)
 
 
 def _build_file_tree_from_mirror(mirror, node_id: int, current_path: str) -> dict[str, Any]:
-    node = mirror.nodes[int(node_id)]
-    payload: dict[str, Any] = {
-        "path": current_path,
-        "name": str(node.name),
-        "type": str(node.node_type),
-    }
-    if str(node.node_type) != "dir":
-        return payload
-    children: list[dict[str, Any]] = []
-    # Same order as `ls`: directories first, then by name.
-    ordered = sorted(
-        (mirror.nodes[int(child_id)] for child_id in mirror.children_by_parent.get(int(node_id), [])),
-        key=lambda child: (str(child.node_type), str(child.name)),
-    )
-    for child in ordered:
-        child_path = f"{current_path.rstrip('/')}/{child.name}" if current_path != "/" else f"/{child.name}"
-        children.append(_build_file_tree_from_mirror(mirror, int(child.id), child_path))
-    payload["children"] = children
-    return payload
+    from iruka_vfs.mirror.indexing import WorkspaceTreeCorruptError
+
+    node = mirror.nodes[node_id]
+    result: dict[str, Any] = {"path": current_path, "name": str(node.name), "type": str(node.node_type)}
+    pending = [(node_id, result)] if node.node_type == "dir" else []
+    visited = set()
+    while pending:
+        parent_id, directory = pending.pop()
+        if parent_id in visited:
+            raise WorkspaceTreeCorruptError(mirror.workspace_id, parent_id)
+        visited.add(parent_id)
+        children = []
+        directory["children"] = children
+        prefix = directory["path"].rstrip("/")
+        # The mirror maintains this list in ls order on each mutation.
+        for child_id in mirror.children_by_parent.get(parent_id, ()):
+            child = mirror.nodes[child_id]
+            item = {"path": f"{prefix}/{child.name}", "name": str(child.name), "type": str(child.node_type)}
+            children.append(item)
+            if child.node_type == "dir":
+                pending.append((child_id, item))
+    return result
 
 
 def get_workspace_file_tree(
@@ -435,29 +499,15 @@ def get_workspace_file_tree(
     tenant_id: str | None = None,
 ) -> dict[str, Any]:
     """Return the nested ``{path, name, type, children}`` tree under ``path`` from the live mirror."""
-    tenant_key = assert_workspace_tenant(workspace, tenant_id)
-    scope_key = workspace_scope_for_db(db)
     try:
-        ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
-        set_active_workspace_tenant(tenant_key)
-        set_active_workspace_scope(scope_key)
-        try:
-            normalized = normalize_workspace_path(path)
-        except ValueError as exc:
-            if "must stay under" in str(exc):
-                raise PermissionError(str(exc)) from exc
-            raise
-        mirror = get_workspace_mirror(int(workspace.id), tenant_key=tenant_key, scope_key=scope_key)
-        if not mirror:
-            raise ValueError(f"workspace mirror missing for workspace {workspace.id}")
-        with mirror.lock:
-            node_id = mirror.path_to_id.get(normalized)
-            if node_id is None:
+        with _read_workspace_node(db, workspace, workspace_seed, tenant_id, path) as (mirror, node, normalized):
+            if node is None:
                 raise FileNotFoundError(f"workspace path not found: {normalized}")
-            return _build_file_tree_from_mirror(mirror, int(node_id), normalized)
-    finally:
-        set_active_workspace_tenant(None)
-        set_active_workspace_scope(None)
+            return _build_file_tree_from_mirror(mirror, int(node.id), normalized)
+    except ValueError as exc:
+        if "must stay under" in str(exc):
+            raise PermissionError(str(exc)) from exc
+        raise
 
 
 def read_workspace_file(
@@ -468,21 +518,10 @@ def read_workspace_file(
     workspace_seed: WorkspaceSeed,
     tenant_id: str | None = None,
 ) -> str:
-    tenant_key = assert_workspace_tenant(workspace, tenant_id)
-    scope_key = workspace_scope_for_db(db)
-    try:
-        ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
-        set_active_workspace_tenant(tenant_key)
-        set_active_workspace_scope(scope_key)
-        normalized = normalize_workspace_path(path, require_file=True)
-        session = get_or_create_session(db, int(workspace.id))
-        node = resolve_path(db, int(workspace.id), int(session.cwd_node_id), normalized)
-        if not node or node.node_type != "file":
+    with _read_workspace_node(db, workspace, workspace_seed, tenant_id, path, require_file=True) as (_, node, normalized):
+        if node is None or node.node_type != "file":
             raise FileNotFoundError(f"workspace file not found: {normalized}")
-        return get_node_content(db, node)
-    finally:
-        set_active_workspace_tenant(None)
-        set_active_workspace_scope(None)
+        return node.content_text or ""
 
 
 def read_workspace_directory(
@@ -494,26 +533,21 @@ def read_workspace_directory(
     tenant_id: str | None = None,
     recursive: bool = True,
 ) -> dict[str, str]:
-    tenant_key = assert_workspace_tenant(workspace, tenant_id)
-    scope_key = workspace_scope_for_db(db)
-    try:
-        ensure_virtual_workspace(db, workspace, workspace_seed, include_tree=False, tenant_id=tenant_key)
-        set_active_workspace_tenant(tenant_key)
-        set_active_workspace_scope(scope_key)
-        normalized = normalize_workspace_path(path)
-        session = get_or_create_session(db, int(workspace.id))
-        node = resolve_path(db, int(workspace.id), int(session.cwd_node_id), normalized)
-        if not node or node.node_type != "dir":
+    with _read_workspace_node(db, workspace, workspace_seed, tenant_id, path) as (mirror, node, normalized):
+        if node is None or node.node_type != "dir":
             raise FileNotFoundError(f"workspace directory not found: {normalized}")
-        files = collect_files(db, int(workspace.id), int(node.id)) if recursive else [
-            child for child in list_children(db, int(workspace.id), int(node.id)) if child.node_type == "file"
-        ]
-        rows = [(node_path(db, item), get_node_content(db, item)) for item in files]
-        rows.sort(key=lambda item: item[0])
-        return {path_key: content_value for path_key, content_value in rows}
-    finally:
-        set_active_workspace_tenant(None)
-        set_active_workspace_scope(None)
+        pending = [(int(node.id), normalized)]
+        files = {}
+        while pending:
+            parent_id, parent_path = pending.pop()
+            for child_id in mirror.children_by_parent.get(parent_id, ()):
+                child = mirror.nodes[child_id]
+                child_path = f"{parent_path}/{child.name}"
+                if child.node_type == "file":
+                    files[child_path] = child.content_text or ""
+                elif recursive:
+                    pending.append((child_id, child_path))
+    return dict(sorted(files.items()))
 
 
 def resolve_target_path_for_write(db: Session, session: VirtualShellSession, raw_path: str, *, node=None) -> str | None:
@@ -582,7 +616,7 @@ def normalize_virtual_path(db: Session, session: VirtualShellSession, raw_path: 
         return None
     if raw_path.startswith("/"):
         return raw_path.rstrip("/") or "/"
-    cwd = must_get_node(db, session.cwd_node_id)
+    cwd = must_get_node(db, session.cwd_node_id, workspace_id=session.workspace_id)
     cwd_path = node_path(db, cwd)
     joined = f"{cwd_path.rstrip('/')}/{raw_path}" if cwd_path != "/" else f"/{raw_path}"
     return joined.rstrip("/") or "/"

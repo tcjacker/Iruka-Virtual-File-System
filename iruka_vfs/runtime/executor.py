@@ -19,14 +19,18 @@ HELP_TEXT = """Virtual workspace shell
 Supported commands:
 - pwd
 - cd <path>
-- ls [-l] [-a] [-R] [-d] [path...]
-  ls -l / ls -la also work and show type, size, version, and mtime
+- ls [-l] [-a|-A] [-R] [-d] [-r] [-t] [-p] [path...]
+  By default ls includes hidden entries and lists directories first with a trailing slash.
+  command ls sorts by name and hides dotfiles. Add -A to include them or -p to mark directories.
+  ls -l / ls -la show type, size, version, and mtime
 - cat [-n] [-A] <file...>   (-A marks each line end with $, to see whether a file ends in a newline)
 - nl [-ba] <file>
 - find [path] [-maxdepth <n>] [-mindepth <n>] [-type f|d] [-name|-iname|-path <glob>] [-not ...] [-printf <format>] [-delete]
 - rg [-i] [-l|-c|-n] <pattern> [path...]   (directories are searched recursively)
   also: -w -o -F -e <pattern> -m <n> -A/-B/-C <n> -g <glob> -t <type> --files
-- grep [-i] [-l|-c|-v|-n] <pattern> [path...]   (recursive too; -r is accepted)
+- grep [-i] [-l|-c|-v|-n] <pattern> [path...]   (recursive by default)
+  command grep requires -r to search directories and -n for line numbers.
+  Both forms accept -d read|skip|recurse or --directories=read|skip|recurse.
   also: -w -o -x -E -F -h -H -q -L -e <pattern> -m <n> -A/-B/-C <n> --include=<glob> --exclude=<glob>
   one file given: matching lines only, add -n for line numbers; otherwise path:line:text
 - status
@@ -184,8 +188,7 @@ def _run_group(db: Session, session, cmd: str, end: int) -> VirtualCommandResult
     The commands run in turn, as one step of the chain. After `( ... )` the working directory
     is what it was before, as after a subshell; `{ ... }` keeps a `cd`.
     """
-    from iruka_vfs.pathing.resolution import node_path as _node_path
-    from iruka_vfs.runtime.filesystem import must_get_node
+    from iruka_vfs.pathing.resolution import node_path as _node_path, resolve_path
 
     tail = cmd[end + 1 :].strip()
     discard_stderr = False
@@ -203,7 +206,11 @@ def _run_group(db: Session, session, cmd: str, end: int) -> VirtualCommandResult
     cwd_before = session.cwd_node_id
     result = _run_pieces(db, session, split_chain(_group_body(cmd, end)))
     if cmd.startswith("(") and session.cwd_node_id != cwd_before:
-        exec_argv(db, session, ["cd", _node_path(db, must_get_node(db, cwd_before))], input_text="")
+        # The group may have moved or removed the original directory.
+        # A bare cd takes the caller home when there is nothing to restore.
+        previous = resolve_path(db, session.workspace_id, cwd_before, ".")
+        restore = ["cd", _node_path(db, previous)] if previous is not None else ["cd"]
+        exec_argv(db, session, restore, input_text="")
     stderr = "" if discard_stderr else result.stderr
     if not tail:
         return VirtualCommandResult(result.stdout, stderr, result.exit_code, result.artifacts)
@@ -412,9 +419,18 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
 
     name = argv[0]
     args = argv[1:]
+    # "command" bypasses the two agent-friendly presets. Keep the dispatch
+    # local and bounded even for a chain of repeated command prefixes.
+    agent_defaults = name != "command"
+    if not agent_defaults:
+        if args and args[0] == "--":
+            args = args[1:]
+        if not args or args[0] not in {"ls", "grep"}:
+            return VirtualCommandResult("", "command: supported forms are command ls and command grep", 2, {})
+        name, args = args[0], args[1:]
 
     if name == "pwd":
-        cwd = must_get_node(db, session.cwd_node_id)
+        cwd = must_get_node(db, session.cwd_node_id, workspace_id=session.workspace_id)
         return VirtualCommandResult(_node_path(db, cwd), "", 0, {})
 
     if name == "cd":
@@ -438,7 +454,7 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
     if name == "ls":
         from iruka_vfs.runtime.tree_commands import exec_ls
 
-        return exec_ls(db, session, args)
+        return exec_ls(db, session, args, agent_defaults=agent_defaults)
 
     if name == "cat":
         return text_commands.exec_cat(db, session, args, input_text=input_text)
@@ -449,15 +465,17 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
     if name in {"rg", "grep"}:
         from iruka_vfs.runtime.grep_command import exec_grep
 
-        return exec_grep(db, session, name, args, input_text=input_text)
+        return exec_grep(db, session, name, args, input_text=input_text, agent_defaults=agent_defaults)
 
     if name == "xargs":
         if not args:
             return VirtualCommandResult("", "xargs: missing command", 1, {})
         placeholder = None
+        null_delimited = False
         while args and str(args[0]).startswith("-"):
             flag = str(args[0])
             if flag in {"-r", "-0", "-t", "--no-run-if-empty"}:
+                null_delimited |= flag == "-0"
                 args = args[1:]
             elif flag == "-I" and len(args) > 1:
                 placeholder, args = str(args[1]), args[2:]
@@ -469,7 +487,11 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
                 return VirtualCommandResult("", f"xargs: unsupported option: {flag}. Supported: -I NAME, -n 1", 1, {})
         if not args:
             return VirtualCommandResult("", "xargs: missing command", 1, {})
-        stdin_paths = [line.strip() for line in input_text.splitlines() if line.strip()]
+        if null_delimited:
+            # A path may itself contain spaces, quotes or line breaks.
+            stdin_paths = input_text.removesuffix("\0").split("\0") if input_text else []
+        else:
+            stdin_paths = [line.strip() for line in input_text.splitlines() if line.strip()]
         if not stdin_paths:
             return VirtualCommandResult("", "", 0, {"input_count": 0})
         if placeholder is not None:
@@ -602,6 +624,7 @@ def exec_argv(db: Session, session, argv: list[str], *, input_text: str = "") ->
                     "test",
                     "help",
                 ],
+                "command_prefixes": ["command ls", "command grep"],
                 "redirects": [">", ">|", ">>"],
                 "heredoc": {"supported": True, "pattern": "cat <<'EOF' > /workspace/file ... EOF"},
                 "compat_tails": ["2>/dev/null", "|| true", "|| :", "|| help"],
@@ -722,8 +745,9 @@ def _mutate_cd(mirror, cwd_node_id: int):
     return changed, changed
 
 
-def _format_ls_entry(node, *, long_format: bool) -> str:
-    display_name = f"{node.name}/" if node.node_type == "dir" else node.name
+def _format_ls_entry(node, *, long_format: bool, display_name: str | None = None) -> str:
+    if display_name is None:
+        display_name = f"{node.name}/" if node.node_type == "dir" else node.name
     if not long_format:
         return display_name
     type_label = "dir" if node.node_type == "dir" else "file"

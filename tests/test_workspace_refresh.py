@@ -250,6 +250,72 @@ class WorkspaceRefreshTest(unittest.TestCase):
         )
         return workspace_row, workspace
 
+    def test_failed_refresh_keeps_the_live_mirror_even_if_its_session_was_deleted(self) -> None:
+        from sqlalchemy import delete
+
+        from iruka_vfs.service_ops import bootstrap
+        from iruka_vfs.sqlalchemy_models import VFSShellSession
+        from tests.support import without_background_checkpoints
+
+        with without_background_checkpoints(self.SessionLocal), self.SessionLocal() as db:
+            _, workspace = self._durable_workspace(db, "runtime:refresh-failure")
+            workspace.write(db, "files/demo.txt", "pending")
+            db.execute(delete(VFSShellSession).where(VFSShellSession.workspace_id == workspace.workspace_id))
+            db.commit()
+            with patch.object(bootstrap, "build_workspace_mirror", side_effect=RuntimeError("read failed")):
+                with self.assertRaisesRegex(RuntimeError, "read failed"):
+                    workspace.refresh(db)
+            self.assertEqual(workspace.read_file(db, "files/demo.txt"), "pending")
+            self.assertIsNone(db.scalar(select(VFSShellSession)))
+            snapshot = workspace.refresh(db)
+            self.assertEqual(snapshot["session_id"], db.scalar(select(VFSShellSession.id)))
+            self.assertEqual(workspace.read_file(db, "files/demo.txt"), "host-seed")
+
+    def test_refresh_reads_committed_files_without_publishing_pending_request_edits(self) -> None:
+        with self.SessionLocal() as db:
+            _, workspace = self._durable_workspace(db, "runtime:refresh-isolation")
+            workspace.ensure(db)
+            node = db.scalar(select(VFSFileNode).where(VFSFileNode.name == "demo.txt"))
+            node.content_text = "uncommitted"
+            workspace.refresh(db)
+            self.assertIn(node, db.dirty)
+            db.rollback()
+            self.assertEqual(workspace.read_file(db, "files/demo.txt"), "host-seed")
+
+    def test_refresh_cannot_commit_a_flushed_write_on_a_shared_sqlite_connection(self) -> None:
+        from iruka_vfs.errors import WorkspaceNotCommittedError
+
+        with self.SessionLocal() as db:
+            _, workspace = self._durable_workspace(db, "runtime:refresh-shared")
+            workspace.ensure(db)
+            node = db.scalar(select(VFSFileNode).where(VFSFileNode.name == "demo.txt"))
+            node.content_text = "request-only"
+            db.flush()
+            with self.assertRaisesRegex(WorkspaceNotCommittedError, "SQLite"):
+                workspace.refresh(db)
+            self.assertTrue(db.connection().connection.driver_connection.in_transaction)
+            db.rollback()
+            self.assertEqual(node.content_text, "host-seed")
+            self.assertEqual(workspace.read_file(db, "files/demo.txt"), "host-seed")
+
+    def test_flush_and_close_do_not_commit_the_callers_sqlite_transaction(self) -> None:
+        from tests.support import without_background_checkpoints
+
+        with without_background_checkpoints(self.SessionLocal), self.SessionLocal() as db:
+            _, workspace = self._durable_workspace(db, "runtime:flush-shared")
+            workspace.write(db, "new", "vfs")
+            node = db.scalar(select(VFSFileNode).where(VFSFileNode.name == "demo.txt"))
+            node.content_text = "request-only"
+            db.flush()
+            self.assertFalse(workspace.flush(db))
+            with self.assertRaisesRegex(RuntimeError, "could not flush"):
+                workspace.close(db)
+            self.assertTrue(db.connection().connection.driver_connection.in_transaction)
+            db.rollback()
+            self.assertEqual(node.content_text, "host-seed")
+            self.assertTrue(workspace.flush(db))
+            self.assertEqual(workspace.read_file(db, "new"), "vfs")
+
     def test_close_flushes_to_database_and_releases_live_state(self) -> None:
         from iruka_vfs import runtime_state
 

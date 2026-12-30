@@ -40,7 +40,9 @@ class SessionRepository(Protocol):
         session_id: int,
         tenant_key: str,
         cwd_node_id: int,
-    ) -> None: ...
+    ) -> bool | None:
+        """False for a missing row. Older adapters return None on success."""
+        ...
 
 
 class NodeRepository(Protocol):
@@ -96,7 +98,9 @@ class NodeRepository(Protocol):
         node_type: str,
         content_text: str,
         version_no: int,
-    ) -> None: ...
+    ) -> bool | None:
+        """False for a missing row. Older adapters return None on success."""
+        ...
 
     def delete_nodes(self, db: Session, *, tenant_key: str, workspace_id: int, node_ids: list[int]) -> None:
         """Remove the rows with these ids; a directory comes after everything inside it. Ids without a row are ignored."""

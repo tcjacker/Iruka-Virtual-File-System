@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, create_engine, event
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, create_engine, event, func, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -216,9 +216,7 @@ def main() -> None:
         )
 
         snapshot = workspace.ensure(db)
-        # Bootstrap wrote through this session. SQLite allows one writer per file, so end
-        # the transaction before the background workers need to write. (PostgreSQL does
-        # not need this, but a request-scoped session is committed at request end anyway.)
+        # End the request transaction before the background workers need to write.
         db.commit()
         print("tree:\n", snapshot.get("tree") or "")
 
@@ -246,9 +244,23 @@ def main() -> None:
             workspace.append(db, "/workspace/meeting/transcript.md", "[00:02] B: agreed\n")
             print("tail:\n", shell.run("tail -n 1 /workspace/meeting/transcript.md")["stdout"])
 
-        workspace.flush()
-        print("final file after flush:\n", workspace.read_file(db, "/workspace/files/demo_file.md"))
+        if not workspace.flush(db):
+            raise RuntimeError("Could not confirm the save. Retry flush before closing.")
         print("close:", workspace.close(db))
+
+    # Verify the committed data without the live mirror. The four shell commands
+    # log independently, so keep this temporary database alive until they finish.
+    with SessionLocal() as check:
+        saved = check.scalar(select(DemoFileNode.content_text).where(DemoFileNode.name == "demo_file.md"))
+        if saved != "Rewritten draft line.\nSecond line.\n":
+            raise RuntimeError("The saved file does not match the edit")
+        print("final file after flush:\n", saved)
+        deadline = time.monotonic() + 5
+        while check.scalar(select(func.count()).select_from(DemoShellCommand)) < 4:
+            check.rollback()
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Timed out waiting for the four command logs")
+            time.sleep(0.01)
 
     engine.dispose()
     database_dir.cleanup()

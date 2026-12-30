@@ -5,14 +5,18 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Protocol
 
 from iruka_vfs.models import WorkspaceMirror
 from iruka_vfs.workspace_state_serialization import (
     deserialize_workspace_mirror,
+    history_in_sql,
+    redis_part_checksum,
     serialize_workspace_mirror_meta,
     serialize_workspace_nodes,
+    verify_redis_parts,
 )
 
 
@@ -37,6 +41,10 @@ class WorkspacePeek:
     workspace_metadata: dict
     dirty: bool
     session_id: int | None = None
+    committed_checkpoint_id: str | None = None
+    pending_checkpoint_id: str | None = None
+    background_id: str | None = None
+    history_in_sql: bool | None = False
 
 
 def _peek_from_mirror(mirror: WorkspaceMirror) -> WorkspacePeek:
@@ -45,6 +53,10 @@ def _peek_from_mirror(mirror: WorkspaceMirror) -> WorkspacePeek:
         workspace_metadata=dict(mirror.workspace_metadata or {}),
         dirty=_mirror_has_dirty_state(mirror),
         session_id=int(mirror.session_id) if mirror.session_id is not None else None,
+        committed_checkpoint_id=mirror.committed_checkpoint_id,
+        pending_checkpoint_id=mirror.pending_checkpoint_id,
+        background_id=mirror.background_id,
+        history_in_sql=mirror.history_in_sql,
     )
 
 
@@ -172,7 +184,8 @@ def _workspace_ref_from_token(token: str) -> WorkspaceStateRef | None:
     raw_value = str(token or "")
     if not raw_value:
         return None
-    parts = raw_value.split("|", 2)
+    # Tenant identifiers can contain the separator. The id and scope cannot.
+    parts = raw_value.rsplit("|", 2)
     if len(parts) != 3:
         return None
     try:
@@ -204,9 +217,105 @@ def _debounced_due_at(pending: float | None) -> float:
 _PINNED_MIRRORS: ContextVar[dict[str, list] | None] = ContextVar("vfs_pinned_mirrors", default=None)
 
 
+class _SnapshotExpired(Exception):
+    """An incremental write must include the base snapshot after all."""
+
+
+@contextmanager
+def _mirror_transaction(client, workspace_ref, *, keep_keys: tuple[str, ...] = (), keep_fields=None):
+    """Do not let a former lock owner publish after a pause in serialization.
+
+    Renewing the lease before constructing the pipeline cannot protect the
+    interval up to EXEC. WATCH the lease as well, checking the token on the
+    pipeline's own connection. Also watch any node keys we plan to reuse:
+    a clean snapshot can expire even while its owner holds the lock.
+    """
+    from iruka_vfs.mirror.mutation import WorkspaceLockLostError, held_workspace_lock
+
+    def check_snapshot(connection):
+        keys = keep_keys
+        if keep_fields is not None:
+            found = set(connection.hkeys(keep_keys[0]))
+            expected = set(keep_fields)
+            if found != expected:
+                if not found and lock is not None:
+                    raise _SnapshotExpired
+                raise WorkspaceLockLostError("Redis mirror was replaced before publication")
+            keys = keep_keys[1:]
+        if keys and connection is not client:
+            if connection.exists(*keys) != len(keys):
+                raise _SnapshotExpired
+        elif not all(_key_exists(connection, key) for key in keys):
+            raise _SnapshotExpired
+
+    lock = held_workspace_lock(workspace_ref)
+    writer = client.pipeline(transaction=True) if hasattr(client, "pipeline") else client
+    lease = lock is not None and hasattr(lock, "local")
+    watch_fields = keep_fields is not None and hasattr(type(writer), "watch")
+    if writer is client or not (lease or watch_fields):
+        check_snapshot(client)
+        yield writer
+        if writer is not client:
+            writer.execute()
+        return
+
+    from redis.exceptions import WatchError
+
+    message = f"workspace {workspace_ref.workspace_id} lost its Redis lease before publication"
+    try:
+        if lease:
+            writer.watch(lock.name, *keep_keys)
+            owner = writer.get(lock.name)
+            if isinstance(owner, str):
+                owner = owner.encode()
+            if owner is None or owner != lock.local.token:
+                raise WorkspaceLockLostError(message)
+        else:
+            writer.watch(*keep_keys)
+        check_snapshot(writer)
+        writer.multi()
+        yield writer
+        writer.execute()
+    except WatchError as exc:
+        # A fallback write will verify the lease again. Never replay a
+        # transaction on a connection failure alone (EXEC may have landed).
+        if keep_keys and lock is not None:
+            writer.reset()
+            if not all(_key_exists(client, key) for key in keep_keys):
+                raise _SnapshotExpired from exc
+        raise WorkspaceLockLostError(message) from exc
+    finally:
+        writer.reset()
+
+
+def _key_exists(client, key: str) -> bool:
+    # GET of a large base snapshot transfers the whole tree to answer a yes/no question.
+    return bool(client.exists(key) if hasattr(client, "exists") else client.get(key))
+
+
+def _check_missing_mirror(client, base_key: str) -> None:
+    """Keep a partial eviction from looking like an ordinary clean cache miss."""
+    from iruka_vfs.errors import IncompleteWorkspaceSnapshot
+    from iruka_vfs.mirror.keys import workspace_dirty_set_key, workspace_mirror_key
+
+    key = workspace_dirty_set_key()
+    if hasattr(client, "sismember"):
+        dirty = client.sismember(key, base_key)
+    else:
+        dirty = hasattr(client, "smembers") and base_key in client.smembers(key)
+    # A concurrent first publication may have appeared since the miss.
+    if dirty and not _key_exists(client, workspace_mirror_key(base_key)):
+        raise IncompleteWorkspaceSnapshot(
+            "Redis lost the metadata of a dirty workspace. Restore the snapshot before retrying"
+        )
+
+
 class RedisWorkspaceStateStore:
     def __init__(self, *, redis_client_factory) -> None:
+        from iruka_vfs.mirror.shards import ShardCache
+
         self._redis_client_factory = redis_client_factory
+        self._shards = ShardCache()
 
     def pin_mirror(self, workspace_ref: WorkspaceStateRef, mirror: WorkspaceMirror):
         """Serve reads of this workspace from ``mirror`` until ``unpin_mirror``.
@@ -276,6 +385,19 @@ class RedisWorkspaceStateStore:
     def _base_key(self, workspace_ref: WorkspaceStateRef) -> str:
         return _workspace_base_key(workspace_ref.tenant_key, workspace_ref.workspace_id, workspace_ref.scope_key)
 
+    def _lookup_base_key(self, tenant_key: str, workspace_id: int, scope_key: str | None) -> str:
+        # The index is only a hint for callers without a database. Expiry
+        # of that derived key must never hide a scoped writer's dirty tree.
+        from iruka_vfs.mirror.keys import workspace_latest_index_key
+
+        expected = _workspace_base_key(tenant_key, workspace_id, scope_key)
+        if scope_key:
+            return expected
+        client = self._client()
+        if client.get(_workspace_index_key(tenant_key, workspace_id, scope_key)) == expected:
+            return expected
+        return str(client.get(workspace_latest_index_key(tenant_key, workspace_id)) or expected)
+
     def get_workspace_mirror(
         self,
         workspace_id: int,
@@ -285,23 +407,15 @@ class RedisWorkspaceStateStore:
     ) -> WorkspaceMirror | None:
         from iruka_vfs import workspace_mirror as mirror_api
 
+        # Nested path lookups during bootstrap have an active database but no
+        # explicit scope argument. A miss there must stay a miss: the latest
+        # index can point at another database with the same tenant and id.
+        scope_key = scope_key or mirror_api.active_workspace_scope()
         resolved_tenant_key = mirror_api.effective_tenant_key(tenant_key)
-        resolved_scope_key = mirror_api.effective_workspace_scope(scope_key)
         pinned = self._pinned_for(int(workspace_id), resolved_tenant_key, scope_key)
         if pinned is not None:
             return pinned
-        client = self._client()
-        base_key = client.get(_workspace_index_key(resolved_tenant_key, workspace_id, resolved_scope_key))
-        if not base_key and scope_key is None:
-            from iruka_vfs.mirror.keys import workspace_latest_index_key
-
-            base_key = client.get(workspace_latest_index_key(resolved_tenant_key, workspace_id))
-        if not base_key:
-            return None
-        # Load from the key the index points at. When the lookup fell back to the
-        # latest-index (no scope given), that key belongs to the scope the mirror was
-        # stored under, which is not necessarily the default scope resolved above.
-        return self._load_mirror_at(str(base_key))
+        return self._load_mirror_at(self._lookup_base_key(resolved_tenant_key, workspace_id, scope_key))
 
     def peek_workspace(
         self,
@@ -316,23 +430,27 @@ class RedisWorkspaceStateStore:
         fetches and decodes every file of the workspace.
         """
         from iruka_vfs import workspace_mirror as mirror_api
-        from iruka_vfs.mirror.keys import workspace_mirror_key
+        from iruka_vfs.mirror.keys import workspace_mirror_key, workspace_mirror_shards_key
 
+        scope_key = scope_key or mirror_api.active_workspace_scope()
         resolved_tenant_key = mirror_api.effective_tenant_key(tenant_key)
         resolved_scope_key = mirror_api.effective_workspace_scope(scope_key)
         pinned = self._pinned_for(int(workspace_id), resolved_tenant_key, scope_key)
         if pinned is not None:
             return _peek_from_mirror(pinned)
         client = self._client()
-        base_key = client.get(_workspace_index_key(resolved_tenant_key, workspace_id, resolved_scope_key))
-        if not base_key and scope_key is None:
-            from iruka_vfs.mirror.keys import workspace_latest_index_key
+        base_key = self._lookup_base_key(resolved_tenant_key, workspace_id, scope_key)
+        if base_key in (_PINNED_MIRRORS.get() or {}):
+            from iruka_vfs.mirror.durability import durable_background
 
-            base_key = client.get(workspace_latest_index_key(resolved_tenant_key, workspace_id))
-        if not base_key:
-            return None
+            if durable_background():
+                # A read snapshot must pin the same data whose generation
+                # ensure() checks, even if a backup is restored mid-read.
+                snapshot = self._load_mirror_at(base_key)
+                return _peek_from_mirror(snapshot) if snapshot is not None else None
         raw_value = client.get(workspace_mirror_key(str(base_key)))
         if not raw_value:
+            _check_missing_mirror(client, base_key)
             return None
         payload = json.loads(raw_value)
         return WorkspacePeek(
@@ -341,19 +459,29 @@ class RedisWorkspaceStateStore:
                 workspace_id=int(payload.get("workspace_id") or workspace_id),
                 scope_key=str(payload.get("scope_key") or resolved_scope_key),
             ),
-            workspace_metadata=dict(payload.get("workspace_metadata") or {}),
+            workspace_metadata=self._shards.peek_metadata(client, workspace_mirror_shards_key(str(base_key)), payload),
             dirty=bool(
                 payload.get("dirty_content_node_ids")
                 or payload.get("dirty_structure_node_ids")
                 or payload.get("deleted_node_ids")
+                or payload.get("pending_checkpoint_id")
+                or payload.get("background_id")
                 or payload.get("dirty_session")
                 or payload.get("dirty_workspace_metadata")
             ),
             session_id=int(payload["session_id"]) if payload.get("session_id") is not None else None,
+            committed_checkpoint_id=payload.get("committed_checkpoint_id"),
+            pending_checkpoint_id=payload.get("pending_checkpoint_id"),
+            background_id=payload.get("background_id"),
+            history_in_sql=history_in_sql(payload),
         )
 
     def load_workspace_mirror(self, workspace_ref: WorkspaceStateRef) -> WorkspaceMirror | None:
         return self._load_mirror_at(self._base_key(workspace_ref))
+
+    def load_upgrade_candidate(self, workspace_ref: WorkspaceStateRef) -> WorkspaceMirror | None:
+        """Read legacy history with its tree. Never pin this copy or use it for normal writes."""
+        return self._read_mirror_at(self._base_key(workspace_ref), for_upgrade=True)
 
     def _load_mirror_at(self, base_key: str) -> WorkspaceMirror | None:
         pins = _PINNED_MIRRORS.get()
@@ -364,33 +492,66 @@ class RedisWorkspaceStateStore:
             entry[1] = self._read_mirror_at(base_key)
         return entry[1]
 
-    def _read_mirror_at(self, base_key: str) -> WorkspaceMirror | None:
+    def _read_mirror_at(self, base_key: str, *, for_upgrade: bool = False) -> WorkspaceMirror | None:
+        from iruka_vfs.errors import IncompleteWorkspaceSnapshot
         from iruka_vfs.file_history import deserialize_file_history
+        from iruka_vfs.mirror.durability import durable_background, synchronous_writes
         from iruka_vfs.mirror.keys import (
             workspace_mirror_dirty_nodes_key,
             workspace_mirror_history_key,
             workspace_mirror_key,
             workspace_mirror_nodes_key,
+            workspace_mirror_shards_key,
         )
 
         client = self._client()
+        sync = synchronous_writes() and not for_upgrade
         keys = [
             workspace_mirror_key(base_key),
             workspace_mirror_nodes_key(base_key),
             workspace_mirror_dirty_nodes_key(base_key),
-            workspace_mirror_history_key(base_key),
         ]
+        if not sync:
+            keys.append(workspace_mirror_history_key(base_key))
         # One round trip, and one consistent view of the keys a write replaces together.
         values = client.mget(keys) if hasattr(client, "mget") else [client.get(key) for key in keys]
-        raw_value, raw_nodes_value, raw_dirty_nodes_value, raw_history_value = values
+        raw_value, raw_nodes_value, raw_dirty_nodes_value = values[:3]
         if not raw_value:
+            _check_missing_mirror(client, base_key)
             return None
+        payload = json.loads(raw_value)
+        tables = None
+        if "shards_v1" in payload:
+            key = workspace_mirror_shards_key(base_key)
+            tables = self._shards.read(client, key, payload)
+            if tables is None:
+                # A concurrent writer may even have changed the format.
+                # Retry once with all keys in a single, consistent read.
+                pipe = client.pipeline(transaction=True)
+                pipe.mget(keys)
+                pipe.hgetall(key)
+                values, fields = pipe.execute()
+                raw_value, raw_nodes_value, raw_dirty_nodes_value = values[:3]
+                if not raw_value:
+                    _check_missing_mirror(client, base_key)
+                    return None
+                payload = json.loads(raw_value)
+                if "shards_v1" in payload:
+                    tables = self._shards.read(client, key, payload, all_fields=fields)
+        if tables is None and sync and not payload.get("node_snapshot_v1"):
+            raise IncompleteWorkspaceSnapshot("unversioned Redis snapshot needs a committed SQL rebuild")
+        checksums = {}
+        if not sync and (durable_background() or "redis_parts_v1" in payload):
+            checksums = verify_redis_parts(payload, raw_nodes_value, raw_dirty_nodes_value, values[3])
         mirror = deserialize_workspace_mirror(
-            raw_value,
+            payload,
             raw_nodes_value=raw_nodes_value,
             raw_dirty_nodes_value=raw_dirty_nodes_value,
+            tables=tables,
         )
-        mirror.file_history = deserialize_file_history(raw_history_value)
+        if not sync:
+            mirror.file_history = deserialize_file_history(values[3], strict=for_upgrade)
+        mirror.redis_checksums = checksums
         mirror.history_dirty = False
         return mirror
 
@@ -407,75 +568,170 @@ class RedisWorkspaceStateStore:
         return self._store_mirror(mirror, nodes_unchanged=True)
 
     def _store_mirror(self, mirror: WorkspaceMirror, *, nodes_unchanged: bool) -> WorkspaceStateRef:
+        try:
+            return self._publish_mirror(mirror, nodes_unchanged=nodes_unchanged)
+        except _SnapshotExpired:
+            # The copy loaded under the lock still has all the nodes.
+            mirror.nodes_snapshot_stale = True
+            return self._publish_mirror(mirror, nodes_unchanged=False, force_full=True)
+
+    def _publish_mirror(self, mirror: WorkspaceMirror, *, nodes_unchanged: bool, force_full=False) -> WorkspaceStateRef:
         from iruka_vfs import constants
         from iruka_vfs.change_events import encode_pending_changes, workspace_changes_channel
         from iruka_vfs.file_history import serialize_file_history
+        from iruka_vfs.mirror.durability import durable_background, synchronous_writes
         from iruka_vfs.mirror.keys import workspace_mirror_dirty_nodes_key, workspace_mirror_key, workspace_mirror_nodes_key
-        from iruka_vfs.mirror.keys import workspace_latest_index_key, workspace_mirror_history_key
+        from iruka_vfs.mirror.keys import workspace_dirty_set_key, workspace_latest_index_key, workspace_mirror_history_key
+        from iruka_vfs.mirror.keys import workspace_mirror_shards_key
+        from iruka_vfs.mirror.shards import ShardMap, plan_write
 
         client = self._client()
         workspace_ref = self.workspace_ref(mirror=mirror)
         base_key = self._base_key(workspace_ref)
+        shard_key = workspace_mirror_shards_key(base_key)
+        plan = plan_write(
+            client, shard_key, mirror, force_full=force_full,
+            metadata_only=nodes_unchanged and not mirror.nodes_snapshot_stale,
+        )
         dirty_node_ids = mirror.dirty_content_node_ids | mirror.dirty_structure_node_ids
-        use_full_snapshot = bool(getattr(mirror, "nodes_snapshot_stale", False)) or (not nodes_unchanged) and (
-            not dirty_node_ids
-            or bool(mirror.dirty_structure_node_ids)
-            or any(int(node_id) <= 0 for node_id in dirty_node_ids)
-            or not client.get(workspace_mirror_nodes_key(base_key))
+        sync = synchronous_writes()
+        background = durable_background()
+        if sync and not mirror.committed_checkpoint_id:
+            raise ValueError("cannot publish a synchronous snapshot without a committed checkpoint id")
+        # Legacy mirrors keep a base and an optional content delta. A format
+        # downgrade or SQL confirmation replaces that pair in its entirety.
+        use_full_snapshot = (
+            sync or isinstance(mirror.nodes, ShardMap) or mirror.nodes_snapshot_stale
+            or (background and "nodes" not in mirror.redis_checksums)
+            or (not nodes_unchanged and (
+                not dirty_node_ids
+                or bool(mirror.dirty_structure_node_ids)
+                or any(int(node_id) <= 0 for node_id in dirty_node_ids)
+            ))
         )
         # Everything below goes to Redis as one MULTI/EXEC, so a crash or a dropped
         # connection cannot leave the meta key and the node keys describing different states.
-        writer = client.pipeline(transaction=True) if hasattr(client, "pipeline") else client
-        writer.set(_workspace_index_key(workspace_ref.tenant_key, workspace_ref.workspace_id, workspace_ref.scope_key), base_key)
-        writer.set(workspace_latest_index_key(workspace_ref.tenant_key, workspace_ref.workspace_id), base_key)
-        writer.set(workspace_mirror_key(base_key), serialize_workspace_mirror_meta(mirror))
-        if use_full_snapshot:
-            writer.set(workspace_mirror_nodes_key(base_key), serialize_workspace_nodes(mirror.nodes))
-            writer.delete(workspace_mirror_dirty_nodes_key(base_key))
-        elif dirty_node_ids and not nodes_unchanged:
-            writer.set(
-                workspace_mirror_dirty_nodes_key(base_key),
-                _serialize_nodes_payload(mirror, dirty_node_ids),
-            )
-        if mirror.history_dirty:
-            raw_history = serialize_file_history(mirror)
-            if raw_history:
-                writer.set(workspace_mirror_history_key(base_key), raw_history)
-            else:
-                writer.delete(workspace_mirror_history_key(base_key))
         dirty = _mirror_has_dirty_state(mirror)
-        self._apply_mirror_ttl(
-            writer,
-            [
-                _workspace_index_key(workspace_ref.tenant_key, workspace_ref.workspace_id, workspace_ref.scope_key),
-                workspace_latest_index_key(workspace_ref.tenant_key, workspace_ref.workspace_id),
-                workspace_mirror_key(base_key),
-                workspace_mirror_nodes_key(base_key),
-                workspace_mirror_dirty_nodes_key(base_key),
-                workspace_mirror_history_key(base_key),
-            ],
-            dirty=dirty,
-        )
-        if constants.VFS_REDIS_PUBLISH_CHANGES and mirror.pending_events and hasattr(client, "publish"):
-            channel = workspace_changes_channel()
-            for message in encode_pending_changes(mirror):
-                writer.publish(channel, message)
-        if writer is not client:
-            writer.execute()
+        keep_keys = ()
+        keep_fields = None
+        if not force_full and isinstance(mirror.nodes, ShardMap):
+            keep_keys = (shard_key,)
+            keep_fields = mirror.nodes.snapshot.versions.values()
+        if plan is not None:
+            mirror.requires_node_delta = False
+        elif use_full_snapshot:
+            mirror.requires_node_delta = False
+        else:
+            keep_keys = (workspace_mirror_nodes_key(base_key),)
+            if dirty_node_ids and not nodes_unchanged:
+                mirror.requires_node_delta = True
+            elif mirror.requires_node_delta:
+                keep_keys += (workspace_mirror_dirty_nodes_key(base_key),)
+        write_history = not sync and (mirror.history_dirty or (background and force_full))
+        if background and not write_history and "history" in mirror.redis_checksums:
+            keep_keys += (workspace_mirror_history_key(base_key),)
+        with _mirror_transaction(client, workspace_ref, keep_keys=keep_keys, keep_fields=keep_fields) as writer:
+            writer.set(_workspace_index_key(workspace_ref.tenant_key, workspace_ref.workspace_id, workspace_ref.scope_key), base_key)
+            writer.set(workspace_latest_index_key(workspace_ref.tenant_key, workspace_ref.workspace_id), base_key)
+            # Build the new manifest alongside the values that go into this
+            # transaction. Metadata-only writes can retain all prior checksums.
+            checksums = dict(mirror.redis_checksums) if background else {}
+            if plan is not None:
+                plan.queue(writer)
+                if plan.replaced is None:
+                    writer.delete(workspace_mirror_nodes_key(base_key))
+                    writer.delete(workspace_mirror_dirty_nodes_key(base_key))
+                checksums.pop("nodes", None)
+                checksums.pop("delta", None)
+            elif use_full_snapshot:
+                raw_nodes = (
+                    serialize_workspace_nodes(mirror.nodes, committed_checkpoint_id=mirror.committed_checkpoint_id)
+                    if sync else serialize_workspace_nodes(mirror.nodes)
+                )
+                writer.set(workspace_mirror_nodes_key(base_key), raw_nodes)
+                writer.delete(workspace_mirror_dirty_nodes_key(base_key))
+                writer.delete(shard_key)
+                if background:
+                    checksums["nodes"] = redis_part_checksum(raw_nodes)
+                    checksums.pop("delta", None)
+            elif dirty_node_ids and not nodes_unchanged:
+                raw_delta = _serialize_nodes_payload(mirror, dirty_node_ids)
+                writer.set(workspace_mirror_dirty_nodes_key(base_key), raw_delta)
+                if background:
+                    checksums["delta"] = redis_part_checksum(raw_delta)
+            if sync:
+                # SQL alone owns history. Retire an older cache only after
+                # the upgrade, including any imported versions, committed.
+                writer.delete(workspace_mirror_history_key(base_key))
+            elif write_history:
+                raw_history = serialize_file_history(mirror)
+                if raw_history:
+                    writer.set(workspace_mirror_history_key(base_key), raw_history)
+                    if background:
+                        checksums["history"] = redis_part_checksum(raw_history)
+                else:
+                    writer.delete(workspace_mirror_history_key(base_key))
+                    checksums.pop("history", None)
+            meta_options = {"checksums": checksums} if background else {}
+            if plan is not None:
+                meta_options["shards"] = plan.snapshot.versions.values()
+            if sync:
+                meta_options["versioned"] = True
+            raw_meta = serialize_workspace_mirror_meta(mirror, **meta_options)
+            writer.set(workspace_mirror_key(base_key), raw_meta)
+            # Recovery scans this set if a worker dies before queueing the save.
+            # Its membership must be committed together with the new mirror.
+            if dirty:
+                writer.sadd(workspace_dirty_set_key(), base_key)
+            else:
+                from iruka_vfs.mirror import keys
+
+                writer.srem(workspace_dirty_set_key(), base_key)
+                # A crash just after a successful EXEC must not leave a
+                # retry marker blocking all future writes to this workspace.
+                writer.delete(keys.workspace_dead_letter_payload_key(base_key))
+                writer.srem(keys.workspace_dead_letter_set_key(), base_key)
+                writer.delete(keys.workspace_retry_count_key(base_key))
+                writer.delete(keys.workspace_error_key(base_key))
+            self._apply_mirror_ttl(
+                writer,
+                [
+                    _workspace_index_key(workspace_ref.tenant_key, workspace_ref.workspace_id, workspace_ref.scope_key),
+                    workspace_latest_index_key(workspace_ref.tenant_key, workspace_ref.workspace_id),
+                    workspace_mirror_key(base_key),
+                    workspace_mirror_nodes_key(base_key),
+                    workspace_mirror_dirty_nodes_key(base_key),
+                    workspace_mirror_history_key(base_key),
+                    shard_key,
+                ],
+                dirty=dirty,
+            )
+            if constants.VFS_REDIS_PUBLISH_CHANGES and mirror.pending_events and hasattr(client, "publish"):
+                channel = workspace_changes_channel()
+                for message in encode_pending_changes(mirror):
+                    writer.publish(channel, message)
+        if plan is not None:
+            self._shards.published(plan, mirror)
+        elif isinstance(mirror.nodes, ShardMap):
+            self._shards.forget(shard_key)
+            # A later command in the same pinned session now starts from
+            # the legacy format, whose hash was deleted in this transaction.
+            mirror.nodes = dict(mirror.nodes)
+            mirror.path_to_id = dict(mirror.path_to_id)
+            mirror.children_by_parent = dict(mirror.children_by_parent)
+        mirror.redis_checksums = checksums
         mirror.history_dirty = False
-        if use_full_snapshot:
+        mirror.history_in_sql = sync
+        if use_full_snapshot or plan is not None:
             mirror.nodes_snapshot_stale = False
         pins = _PINNED_MIRRORS.get()
         pinned = pins.get(self._base_key(workspace_ref)) if pins else None
         if pinned is not None:
             pinned[1] = mirror  # what was just stored is what the lock holder reads next
         if dirty:
-            self.mark_workspace_dirty(workspace_ref)
             self.enqueue_workspace_checkpoint(
                 workspace_ref, due_at=_debounced_due_at(self.get_checkpoint_due_at(workspace_ref))
             )
-        else:
-            self.clear_workspace_dirty(workspace_ref)
         return workspace_ref
 
     @staticmethod
@@ -505,44 +761,35 @@ class RedisWorkspaceStateStore:
         tenant_key: str | None = None,
         scope_key: str | None = None,
     ) -> None:
-        from iruka_vfs.mirror.keys import (
-            workspace_latest_index_key,
-            workspace_mirror_dirty_nodes_key,
-            workspace_mirror_key,
-            workspace_mirror_nodes_key,
-        )
+        from iruka_vfs.mirror import keys
 
-        from iruka_vfs import workspace_mirror as mirror_api
-        resolved_tenant_key = mirror_api.effective_tenant_key(tenant_key)
-        resolved_scope_key = mirror_api.effective_workspace_scope(scope_key)
+        ref = self.workspace_ref(workspace_id=workspace_id, tenant_key=tenant_key, scope_key=scope_key)
+        self.invalidate_pinned_mirror(ref)
         client = self._client()
-        workspace_ref = WorkspaceStateRef(
-            tenant_key=resolved_tenant_key,
-            workspace_id=int(workspace_id),
-            scope_key=resolved_scope_key,
-        )
-        self.invalidate_pinned_mirror(workspace_ref)
-        base_key = client.get(_workspace_index_key(resolved_tenant_key, workspace_id, resolved_scope_key))
-        if not base_key:
-            return
-        base_key = str(base_key)
-        writer = client.pipeline(transaction=True) if hasattr(client, "pipeline") else client
-        writer.delete(workspace_mirror_key(base_key))
-        writer.delete(workspace_mirror_nodes_key(base_key))
-        writer.delete(workspace_mirror_dirty_nodes_key(base_key))
-        writer.delete(f"{base_key}:mirror-history")
-        if writer is not client:
-            writer.execute()
-        self.clear_error_payload(workspace_ref)
-        self.clear_dead_letter_payload(workspace_ref)
-        self.remove_dead_letter(workspace_ref)
-        self.clear_retry_count(workspace_ref)
-        self.clear_checkpoint_schedule(workspace_ref)
-        client.delete(_workspace_index_key(resolved_tenant_key, workspace_id, resolved_scope_key))
-        latest_key = workspace_latest_index_key(resolved_tenant_key, workspace_id)
-        if str(client.get(latest_key) or "") == base_key:
-            client.delete(latest_key)
-        self.clear_workspace_dirty(workspace_ref)
+        base_key = self._base_key(ref)
+        index = _workspace_index_key(ref.tenant_key, workspace_id, ref.scope_key)
+        latest = keys.workspace_latest_index_key(ref.tenant_key, workspace_id)
+        remove_latest = client.get(latest) == base_key
+        with _mirror_transaction(client, ref) as writer:
+            for key in (
+                keys.workspace_mirror_key(base_key),
+                keys.workspace_mirror_nodes_key(base_key),
+                keys.workspace_mirror_dirty_nodes_key(base_key),
+                keys.workspace_mirror_history_key(base_key),
+                keys.workspace_mirror_shards_key(base_key),
+                keys.workspace_error_key(base_key),
+                keys.workspace_dead_letter_payload_key(base_key),
+                keys.workspace_retry_count_key(base_key),
+                keys.workspace_due_key(base_key),
+                index,
+            ):
+                writer.delete(key)
+            if remove_latest:
+                writer.delete(latest)
+            writer.srem(keys.workspace_dead_letter_set_key(), base_key)
+            writer.srem(keys.workspace_enqueued_key(), base_key)
+            writer.srem(keys.workspace_dirty_set_key(), base_key)
+        self._shards.forget(keys.workspace_mirror_shards_key(base_key))
 
     def workspace_lock(
         self,
@@ -563,9 +810,7 @@ class RedisWorkspaceStateStore:
             tenant_key=tenant_key,
             scope_key=scope_key,
         )
-        base_key = str(client.get(_workspace_index_key(resolved_ref.tenant_key, resolved_ref.workspace_id, resolved_ref.scope_key)) or "")
-        if not base_key:
-            base_key = self._base_key(resolved_ref)
+        base_key = self._base_key(resolved_ref)
         from iruka_vfs import constants
 
         options = {
@@ -652,7 +897,8 @@ class RedisWorkspaceStateStore:
                 continue
             raw_meta = client.get(workspace_mirror_key(base_key))
             if not raw_meta:
-                client.srem(workspace_dirty_set_key(), base_key)  # the mirror is gone
+                # The marker may be the last evidence of an unsaved write.
+                # Only a clean publication or an explicit close can remove it.
                 continue
             try:
                 payload = json.loads(raw_meta)
@@ -780,7 +1026,17 @@ class RedisWorkspaceStateStore:
         from iruka_vfs.mirror.keys import workspace_dead_letter_payload_key
 
         base_key = self._base_key(workspace_ref)
-        self._client().set(workspace_dead_letter_payload_key(base_key), json.dumps(payload, ensure_ascii=False))
+        with _mirror_transaction(self._client(), workspace_ref) as writer:
+            writer.set(workspace_dead_letter_payload_key(base_key), json.dumps(payload, ensure_ascii=False))
+
+    def publish_dead_letter(self, workspace_ref: WorkspaceStateRef, payload: dict[str, object]) -> None:
+        """Publish the failure and its retry-list membership in a single EXEC."""
+        from iruka_vfs.mirror.keys import workspace_dead_letter_payload_key, workspace_dead_letter_set_key
+
+        base_key = self._base_key(workspace_ref)
+        with _mirror_transaction(self._client(), workspace_ref) as writer:
+            writer.set(workspace_dead_letter_payload_key(base_key), json.dumps(payload, ensure_ascii=False))
+            writer.sadd(workspace_dead_letter_set_key(), base_key)
 
     def clear_dead_letter_payload(self, workspace_ref: WorkspaceStateRef) -> None:
         from iruka_vfs.mirror.keys import workspace_dead_letter_payload_key
@@ -909,11 +1165,12 @@ class LocalMemoryStateStore:
     ) -> WorkspaceMirror | None:
         from iruka_vfs import workspace_mirror as mirror_api
 
-        active = mirror_api.active_workspace_mirror(workspace_id)
-        if active:
-            return active
+        scope_key = scope_key or mirror_api.active_workspace_scope()
         resolved_tenant_key = mirror_api.effective_tenant_key(tenant_key)
         resolved_scope_key = mirror_api.effective_workspace_scope(scope_key)
+        active = mirror_api.active_workspace_mirror(workspace_id)
+        if active and active.tenant_key == resolved_tenant_key and active.scope_key == resolved_scope_key:
+            return active
         base_key = self._state.local_workspace_indexes.get((resolved_tenant_key, int(workspace_id), resolved_scope_key))
         if not base_key and scope_key is None:
             base_key = self._state.local_workspace_indexes.get((resolved_tenant_key, int(workspace_id), None))
@@ -973,7 +1230,6 @@ class LocalMemoryStateStore:
         self.clear_retry_count(workspace_ref)
         self.clear_checkpoint_schedule(workspace_ref)
         self.clear_workspace_dirty(workspace_ref)
-        self._state.local_workspace_locks.pop(base_key, None)
 
     def workspace_lock(
         self,
@@ -993,7 +1249,8 @@ class LocalMemoryStateStore:
         base_key = self._state.local_workspace_indexes.get(
             (resolved_ref.tenant_key, resolved_ref.workspace_id, resolved_ref.scope_key)
         ) or self._base_key(resolved_ref)
-        lock = self._state.local_workspace_locks.setdefault(base_key, threading.Lock())
+        with self._state.local_checkpoint_state.condition:
+            lock = self._state.local_workspace_locks.setdefault(base_key, threading.Lock())
         return _ThreadLockAdapter(lock)
 
     def enqueue_workspace_checkpoint(
